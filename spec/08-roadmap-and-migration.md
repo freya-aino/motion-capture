@@ -5,7 +5,7 @@ Status: draft · Owner: freya · Last revised: 2026-11-01
 ## Milestones
 | M | Name | Scope | Exit criteria |
 | --- | --- | --- | --- |
-| M0 | Foundation | Cargo workspace; move Python to `legacy/`; crate skeletons; CI (fmt, clippy, tests, dependency-rule check); config system | `cargo test` green on CPU; dependency rule enforced in CI |
+| M0 ✅ | Foundation | Cargo workspace; move Python to `legacy/`; crate skeletons; CI (fmt, clippy, tests, dependency-rule check); config system | `cargo test` green on CPU; dependency rule enforced in CI |
 | M1 | Burn parity | Port conv blocks, `PyramidTransformerHead`, Wise-IoU, SAM, WIDER Face reader; port ConvNeXtV2-atto weights; train face-box detector on wgpu | Forward-pass parity vs PyTorch on golden tensors; model reaches comparable val IoU; **perf gate** vs PyTorch baseline met or stack revisited |
 | M2 | Single-camera extraction | Person/body keypoints, face landmarks, tracking, smoothing; live and offline paths | Metrics on COCO/WFLW/MPII reported; latency per stage measured; Perception Stream emitted |
 | M3 | Interchange + takes | Schema in `mocap-core`, wire protocol, Take files, BVH importer, daemon skeleton, CLI record/replay | Round-trip tests; a Take replays identically; mapper can be fed from BVH |

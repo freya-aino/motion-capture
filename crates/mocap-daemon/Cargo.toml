@@ -1,0 +1,18 @@
+[package]
+name = "mocap-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mocap-core.workspace = true
+mocap-io.workspace = true
+mocap-vision.workspace = true
+mocap-train.workspace = true
+mocap-physics.workspace = true
+mocap-rl.workspace = true
+mocap-style.workspace = true
+mocap-retarget.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

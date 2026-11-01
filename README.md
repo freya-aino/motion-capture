@@ -11,13 +11,19 @@ The project is being re-founded as a Rust-native system built around two **decou
 
 A Blender addon exposes everything through a local Rust daemon.
 
-The design lives in **[spec/](spec/README.md)** (draft, iterative). Implementation has not started; milestone M0 moves the code below into `legacy/` and creates the Cargo workspace.
+The design lives in **[spec/](spec/README.md)** (draft, iterative). Milestone **M0 is done**: the Cargo workspace (`crates/`), config system, Perception Stream schema + validation, CI and the extraction/mapper dependency check (`tools/check_deps.py`) exist, and the Python prototype lives in `legacy/`. Next is M1 (Burn parity of the face-box detector).
+
+```sh
+cargo test --workspace
+python3 tools/check_deps.py
+cargo run -p mocap-cli -- check-config config/example.toml
+```
 
 ---
 
 # Legacy prototype (Python)
 
-Everything below describes the current Python/PyTorch prototype, which serves as the reference for the Rust port.
+Everything below describes the Python/PyTorch prototype in `legacy/` (paths below are relative to it), which serves as the reference for the Rust port.
 
 ## What exists today
 
@@ -63,6 +69,7 @@ Other files:
 Requirements: Python ≥ 3.14, [uv](https://docs.astral.sh/uv/), and a CUDA-capable GPU (PyTorch is pulled from the `cu130` index).
 
 ```sh
+cd legacy
 uv sync
 mkdir -p timm_models checkpoints
 

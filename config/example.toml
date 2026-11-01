@@ -1,0 +1,12 @@
+# Copy to config/local.toml (git-ignored) and adjust.
+models_dir = "models"
+checkpoints_dir = "checkpoints"
+sim_hz = 60.0
+
+[datasets]
+wider_face = "/data/datasets/WIDER-Face"
+celeba = "/data/datasets/CelebA"
+wflw = "/data/datasets/WFLW"
+coco2017 = "/data/datasets/COCO2017"
+mpii = "/data/datasets/MPII"
+hake = "/data/datasets/HAKE-large"

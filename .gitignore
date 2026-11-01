@@ -11,3 +11,7 @@ lightning_logs/
 logs/
 outputs/
 dataset_embeddings/
+
+# rust
+target/
+config/local.toml
