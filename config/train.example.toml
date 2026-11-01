@@ -1,0 +1,28 @@
+# mocap train config/train.local.toml
+data_config = "config/local.toml"   # provides [datasets] roots and checkpoints_dir
+dataset = "wider_face"
+run_name = "face-detector/run1"     # checkpoint key prefix under checkpoints_dir
+device = "flex"                     # flex (CPU) | wgpu (build with --features wgpu)
+seed = 0
+
+max_faces = 5
+epochs = 50
+batch_size = 64
+num_workers = 2
+lr = 0.1
+lr_min = 1e-5
+loss = "EIoU"
+augment = true
+resume = false
+
+[model]
+backbone = "convnextv2_atto.fcmae_ft_in1k"  # informational until pretrained import lands; training uses the YOLO-style backbone
+input_size = 224
+finetune = false
+
+[model.head]
+input_dims = 320
+input_length = 49
+output_dims = 4
+output_length = 5
+num_heads = 4

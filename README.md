@@ -11,7 +11,7 @@ The project is being re-founded as a Rust-native system built around two **decou
 
 A Blender addon exposes everything through a local Rust daemon.
 
-The design lives in **[spec/](spec/README.md)** (draft, iterative). Milestone **M0 is done**: the Cargo workspace (`crates/`), config system, Perception Stream schema + validation, CI and the extraction/mapper dependency check (`tools/check_deps.py`) exist, and the Python prototype lives in `legacy/`. Next is M1 (Burn parity of the face-box detector).
+The design lives in **[spec/](spec/README.md)** (draft, iterative). Milestone **M0 is done**: the Cargo workspace (`crates/`), config system, Perception Stream schema + validation, CI and the extraction/mapper dependency check (`tools/check_deps.py`) exist, and the Python prototype lives in `legacy/`. M1 is in progress: the framework-agnostic data model and training loop, a Burn port of the face-box detector and a `mocap train` command exist and are tested on synthetic data; real-data training waits for the datasets (S3).
 
 ```sh
 cargo test --workspace

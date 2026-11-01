@@ -109,18 +109,22 @@ impl WiderFace {
         prefix: &str,
         max_faces: usize,
     ) -> Result<WiderFace, DataError> {
-        let prefix = prefix.trim_end_matches('/');
+        let prefix = prefix.trim_matches('/');
+        let join = |rel: String| {
+            if prefix.is_empty() {
+                rel
+            } else {
+                format!("{prefix}/{rel}")
+            }
+        };
         let mut records = Vec::new();
         for split in ["train", "val"] {
-            let ann_key = format!("{prefix}/{split}/{split}_bbx_gt.txt");
+            let ann_key = join(format!("{split}/{split}_bbx_gt.txt"));
             let text = String::from_utf8(store.get(&ann_key)?).map_err(|e| DataError::Parse {
                 what: ann_key.clone(),
                 msg: e.to_string(),
             })?;
-            records.extend(parse_annotations(
-                &text,
-                &format!("{prefix}/{split}/images"),
-            )?);
+            records.extend(parse_annotations(&text, &join(format!("{split}/images")))?);
         }
         records.retain(|r| !r.boxes.is_empty() && r.boxes.len() <= max_faces);
         Ok(WiderFace { store, records })
@@ -213,6 +217,17 @@ mod tests {
         let mut out = std::io::Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Png).unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    fn empty_prefix_gives_keys_without_leading_slash() {
+        let store = Arc::new(MemoryStore::new());
+        store
+            .put("train/train_bbx_gt.txt", b"a.jpg\n1\n1 1 4 4 0 0 0 0 0 0\n")
+            .unwrap();
+        store.put("val/val_bbx_gt.txt", b"").unwrap();
+        let ds = WiderFace::open(store, "", 5).unwrap();
+        assert_eq!(ds.records()[0].key, "train/images/a.jpg");
     }
 
     #[test]

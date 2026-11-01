@@ -27,17 +27,19 @@ pub fn make_even(x: usize) -> usize {
     x + x % 2
 }
 
-/// Table for the transformer blocks, `[dims, length]` row-major, built at even sizes and
-/// cropped like the legacy `PyramidTransformer` (`pe(length, dims)[:dims, :length]` taken on the
-/// transposed table).
+/// Constant table of the transformer blocks, `[dims, length]` row-major.
+///
+/// Faithful port of the legacy `PyramidTransformer`/`LL_LM_Attention` tables:
+/// `positionalencoding1d(make_even(length), make_even(dims))[:dims, :length]`. Note the legacy
+/// argument order: `d_model` is the **length** and the sinusoid index runs over the
+/// **channels**, so frequencies depend on the sequence length. This is probably unintended but
+/// it is what the trained prototype used; changing it is a modelling decision, not a port.
 pub fn pyramid_positional_table(dims: usize, length: usize) -> Vec<f32> {
-    let (d, l) = (make_even(dims), make_even(length));
-    let pe = positional_encoding_1d(d, l).expect("make_even guarantees an even dimension"); // [l, d]
+    let (d_model, rows) = (make_even(length), make_even(dims));
+    let pe = positional_encoding_1d(d_model, rows).expect("make_even guarantees an even dimension"); // [rows, d_model]
     let mut out = vec![0f32; dims * length];
     for c in 0..dims {
-        for p in 0..length {
-            out[c * length + p] = pe[p * d + c];
-        }
+        out[c * length..(c + 1) * length].copy_from_slice(&pe[c * d_model..c * d_model + length]);
     }
     out
 }
@@ -63,10 +65,12 @@ mod tests {
     }
 
     #[test]
-    fn pyramid_table_crops_odd_sizes() {
+    fn pyramid_table_follows_legacy_argument_order_and_crops() {
         let t = pyramid_positional_table(3, 5);
         assert_eq!(t.len(), 15);
-        let full = positional_encoding_1d(4, 6).unwrap();
-        assert_eq!(t[2 * 5 + 4], full[4 * 4 + 2]); // channel 2, position 4
+        // legacy: pe(d_model = 6, length = 4), cropped to [3, 5]
+        let full = positional_encoding_1d(6, 4).unwrap();
+        assert_eq!(t[2 * 5 + 4], full[2 * 6 + 4]); // row (channel) 2, column (position) 4
+        assert_eq!(&t[0..5], &full[0..5]);
     }
 }

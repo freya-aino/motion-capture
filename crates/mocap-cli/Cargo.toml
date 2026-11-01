@@ -7,8 +7,13 @@ publish.workspace = true
 
 [dependencies]
 mocap-core.workspace = true
+mocap-data.workspace = true
 mocap-io.workspace = true
 mocap-vision.workspace = true
+mocap-burn.workspace = true
+burn = { version = "0.22", default-features = false, features = ["std"] }
+serde.workspace = true
+toml.workspace = true
 mocap-train.workspace = true
 mocap-physics.workspace = true
 mocap-rl.workspace = true
@@ -17,6 +22,11 @@ mocap-retarget.workspace = true
 mocap-daemon.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[features]
+default = ["flex"]
+flex = ["mocap-burn/flex"]
+wgpu = ["mocap-burn/wgpu"]
 
 [[bin]]
 name = "mocap"

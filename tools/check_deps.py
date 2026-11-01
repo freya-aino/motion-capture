@@ -7,7 +7,7 @@ import json
 import subprocess
 import sys
 
-EXTRACTION = {"mocap-vision", "mocap-train"}
+EXTRACTION = {"mocap-vision", "mocap-train", "mocap-burn"}
 MAPPER = {"mocap-physics", "mocap-rl", "mocap-style", "mocap-retarget"}
 # mocap-io is shared infrastructure: it must stay free of both sides.
 NEUTRAL = {"mocap-core", "mocap-io", "mocap-data"}

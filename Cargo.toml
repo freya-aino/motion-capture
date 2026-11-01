@@ -17,6 +17,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 tracing-subscriber = "0.3"
 mocap-core = { path = "crates/mocap-core" }
 mocap-data = { path = "crates/mocap-data" }
+mocap-burn = { path = "crates/mocap-burn" }
 mocap-io = { path = "crates/mocap-io" }
 mocap-vision = { path = "crates/mocap-vision" }
 mocap-train = { path = "crates/mocap-train" }
@@ -25,3 +26,7 @@ mocap-rl = { path = "crates/mocap-rl" }
 mocap-style = { path = "crates/mocap-style" }
 mocap-retarget = { path = "crates/mocap-retarget" }
 mocap-daemon = { path = "crates/mocap-daemon" }
+
+# Dependencies (Burn kernels in particular) are far too slow unoptimised for tests.
+[profile.dev.package."*"]
+opt-level = 2

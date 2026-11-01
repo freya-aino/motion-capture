@@ -73,6 +73,12 @@ impl HeadConfig {
                 self.input_length
             ));
         }
+        if side < 5 {
+            // The initial predictor applies two kernel-size-2 C2f blocks, each shrinking the map by 1x2.
+            return invalid(format!(
+                "feature map side {side} is too small (need at least 5)"
+            ));
+        }
         for d in [self.input_dims / 2, self.input_dims / 4] {
             if !d.is_multiple_of(self.num_heads) {
                 return invalid(format!(
@@ -195,6 +201,9 @@ mod tests {
         assert!(h.validate().is_err());
         let mut h = HeadConfig::prototype();
         h.num_heads = 3;
+        assert!(h.validate().is_err());
+        let mut h = HeadConfig::prototype();
+        h.input_length = 16; // 4x4 map: too small for the initial predictor
         assert!(h.validate().is_err());
     }
 

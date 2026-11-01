@@ -25,8 +25,9 @@ The current Python code moves to `legacy/` at M0; the workspace lives at the rep
 | Crate | Responsibility | May depend on |
 | --- | --- | --- |
 | `mocap-core` | Math (quaternions, dual quaternions, transforms), shared types, the Perception Stream schema and (de)serialisation, units/coordinate conventions | std libs only |
+| `mocap-data` | Framework-agnostic data model: primitive tensors/images/boxes, `Dataset` and `ObjectStore` traits, dataset readers, preprocessing, loader | core |
 | `mocap-io` | Camera capture, video decode, take files, BVH/FBX import (via external crate or converter) | core |
-| `mocap-vision` | Backbones, detection/landmark heads, tracking, multi-camera fusion, inference engine | core, io |
+| `mocap-vision` | Architecture configs/validation and constant tables; later tracking and multi-camera fusion | core, data, io |
 | `mocap-train` | Dataset readers, augmentation, losses, optimizers (SAM), training loops, checkpointing | core, io, vision |
 | `mocap-physics` | Physical Body definition, `PhysicsBackend` trait, Rapier backend, later GPU sim | core |
 | `mocap-rl` | Environments, PPO, policy networks, reward terms, training harness | core, physics |

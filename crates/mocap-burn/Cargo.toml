@@ -1,0 +1,21 @@
+[package]
+name = "mocap-burn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["flex"]
+# Pure-Rust CPU backend: used by tests and as the reference.
+flex = ["burn/flex"]
+# Vendor-agnostic GPU backend (Vulkan / Metal / DX12) via CubeCL.
+wgpu = ["burn/wgpu"]
+
+[dependencies]
+mocap-core.workspace = true
+mocap-data.workspace = true
+mocap-train.workspace = true
+mocap-vision.workspace = true
+thiserror.workspace = true
+burn = { version = "0.22", default-features = false, features = ["std", "autodiff", "optim"] }

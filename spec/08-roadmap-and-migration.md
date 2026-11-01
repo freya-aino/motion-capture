@@ -6,7 +6,7 @@ Status: draft · Owner: freya · Last revised: 2026-11-01
 | M | Name | Scope | Exit criteria |
 | --- | --- | --- | --- |
 | M0 ✅ | Foundation | Cargo workspace; move Python to `legacy/`; crate skeletons; CI (fmt, clippy, tests, dependency-rule check); config system | `cargo test` green on CPU; dependency rule enforced in CI |
-| M1 | Burn parity | Port conv blocks, `PyramidTransformerHead`, Wise-IoU, SAM, WIDER Face reader; port ConvNeXtV2-atto weights; train face-box detector on wgpu | Forward-pass parity vs PyTorch on golden tensors; model reaches comparable val IoU; **perf gate** vs PyTorch baseline met or stack revisited |
+| M1 🟡 | Burn parity | Port conv blocks, `PyramidTransformerHead`, Wise-IoU, SAM, WIDER Face reader; port ConvNeXtV2-atto weights; train face-box detector on wgpu | Forward-pass parity vs PyTorch on golden tensors; model reaches comparable val IoU; **perf gate** vs PyTorch baseline met or stack revisited |
 | M2 | Single-camera extraction | Person/body keypoints, face landmarks, tracking, smoothing; live and offline paths | Metrics on COCO/WFLW/MPII reported; latency per stage measured; Perception Stream emitted |
 | M3 | Interchange + takes | Schema in `mocap-core`, wire protocol, Take files, BVH importer, daemon skeleton, CLI record/replay | Round-trip tests; a Take replays identically; mapper can be fed from BVH |
 | M4 | Physical Body + policy | Body model, `PhysicsBackend` + Rapier, PPO imitation on clean mocap | Policy tracks walk/run clips with low fall rate; deterministic eval |
@@ -17,6 +17,10 @@ Status: draft · Owner: freya · Last revised: 2026-11-01
 | M9 | GPU sim | wgpu parallel articulated simulator validated against Rapier; large-scale RL | Equivalent policy quality, large speed-up |
 
 Milestones M2 and M4 can proceed in parallel after M3 since the two systems are decoupled; synthetic and BVH-based Perception Streams let the mapper be developed before extraction is good.
+
+### M1 status
+Done (CPU, synthetic data): framework-free data model and training loop, Burn port of conv blocks, attention, `PyramidTransformerHead` and a from-scratch YOLO-style backbone, IoU-family losses verified against the oracle, `BurnTrainer`, checkpoint/resume, `mocap train`.
+Not done: demonstrating that the detector learns to localise (see the output-scale finding in spec 04), real-data training (datasets pending, S3), `S3Store`, pretrained ConvNeXtV2 import, SAM optimizer (plain SGD+momentum for now), numeric parity against PyTorch golden tensors (needs a Python environment with weights), the wgpu throughput gate (needs a GPU run).
 
 ## Mapping from the previous README roadmap
 | Old | New |
