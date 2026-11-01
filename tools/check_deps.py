@@ -10,7 +10,7 @@ import sys
 EXTRACTION = {"mocap-vision", "mocap-train"}
 MAPPER = {"mocap-physics", "mocap-rl", "mocap-style", "mocap-retarget"}
 # mocap-io is shared infrastructure: it must stay free of both sides.
-NEUTRAL = {"mocap-core", "mocap-io"}
+NEUTRAL = {"mocap-core", "mocap-io", "mocap-data"}
 
 
 def main() -> int:

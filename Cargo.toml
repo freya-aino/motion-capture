@@ -13,8 +13,10 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 thiserror = "2"
 tracing = "0.1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tracing-subscriber = "0.3"
 mocap-core = { path = "crates/mocap-core" }
+mocap-data = { path = "crates/mocap-data" }
 mocap-io = { path = "crates/mocap-io" }
 mocap-vision = { path = "crates/mocap-vision" }
 mocap-train = { path = "crates/mocap-train" }

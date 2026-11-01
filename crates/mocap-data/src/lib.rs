@@ -1,0 +1,24 @@
+//! Framework-agnostic data model (spec 04).
+//!
+//! Everything here is plain Rust buffers and traits: no tensor library, no DL framework.
+//! A training backend only ever sees [`Batch`] / [`TensorF32`], so the framework behind the
+//! `TrainBackend` trait in `mocap-train` can be swapped without touching datasets, storage,
+//! transforms or the training loop.
+
+pub mod augment;
+pub mod batch;
+pub mod dataset;
+pub mod error;
+pub mod rng;
+pub mod sample;
+pub mod store;
+pub mod tensor;
+pub mod transform;
+pub mod wider_face;
+
+pub use batch::{Batch, DataLoader};
+pub use dataset::{Dataset, Subset};
+pub use error::DataError;
+pub use sample::{BBox, Example, ImageBuf, Sample};
+pub use store::{LocalStore, MemoryStore, ObjectStore};
+pub use tensor::TensorF32;

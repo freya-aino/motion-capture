@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 mocap-core.workspace = true
+mocap-data.workspace = true
 mocap-io.workspace = true
 mocap-vision.workspace = true
 tracing.workspace = true
+thiserror.workspace = true
