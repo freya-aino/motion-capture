@@ -10,8 +10,11 @@
 
 pub mod backend;
 pub mod blocks;
+pub mod checkpoint;
 pub mod convert;
+pub mod error;
 pub mod sam;
 
 /// Re-exported so dependants never declare their own `burn` version.
 pub use burn;
+pub use error::NnError;
