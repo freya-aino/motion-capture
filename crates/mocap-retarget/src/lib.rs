@@ -8,9 +8,10 @@
 //! 3. [`effectors::resolve_effectors`] - effector re-solve with `mocap_rig::solver::WholeBody`.
 //! 4. [`hands::transfer_hands`] - five-digit chains and fingertip IK.
 //! 5. [`face::map_face`] - ARKit-52 weights to the target's shapes.
+//! 6. [`cleanup::cleanup`] - the target's own limits, penetration relief, contacts preserved.
 //!
-//! Stage 6 (limit and penetration cleanup) and the learned residual stage are not implemented;
-//! their seams are [`Residual`] / [`NoResidual`] and [`RetargetOut`].
+//! The learned residual stage is not implemented; its seam is [`Residual`] / [`NoResidual`]
+//! behind [`RetargetOut`].
 //!
 //! A target skeleton is described by [`TargetRig`], built from a canonical-to-target bone
 //! [`mapping`] (auto-mapped by [`mapping::automap`]) and checked by [`conformance::conformance`].
@@ -20,6 +21,8 @@
 //! loaded with). [`joint_index`] scans `Rig::joints` instead.
 
 pub mod align;
+pub mod cleanup;
+pub mod collision;
 pub mod conformance;
 pub mod effectors;
 pub mod face;
@@ -37,7 +40,9 @@ pub use face::{FaceMap, map_face};
 pub use mapping::automap;
 pub use target::TargetRig;
 
+use cleanup::{CleanupOptions, CleanupReport};
 use mocap_core::pose::{Pose, PoseFrame};
+use mocap_physics::Body;
 use mocap_rig::kinematics::{WorldPose, fk_into, rest_pose};
 use mocap_rig::rig::Rig;
 use mocap_rig::solver::{SolveOptions, SolveReport, WholeBody};
@@ -87,33 +92,67 @@ pub struct IkRetarget {
     target: TargetRig,
     solver: WholeBody,
     options: SolveOptions,
+    cleanup: CleanupOptions,
+    /// The target's collision stand-in and its collidable link pairs, built once at setup,
+    /// with the source's own stand-in alongside it: stage 6 relieves only the penetration the
+    /// retarget added, so it needs to measure both sides (see [`cleanup`]).
+    body: Body,
+    source_body: Body,
+    pairs: Vec<(usize, usize)>,
+    source_pairs: Vec<(usize, usize)>,
     world: WorldPose,
     pose: Pose,
     report: SolveReport,
+    cleanup_report: CleanupReport,
 }
 
 impl IkRetarget {
-    pub fn new(canonical: Rig, target: TargetRig, options: SolveOptions) -> IkRetarget {
+    pub fn new(
+        canonical: Rig,
+        target: TargetRig,
+        options: SolveOptions,
+        cleanup: CleanupOptions,
+    ) -> IkRetarget {
         let solver = WholeBody::new(&target.rig);
+        let body = collision::target_body(&target);
+        let pairs = collision::collidable_pairs(&body);
+        let source_body = collision::source_body(&canonical);
+        let source_pairs = collision::collidable_pairs(&source_body);
         IkRetarget {
             world: WorldPose::new(canonical.len()),
             pose: rest_pose(&target.rig),
             canonical,
             solver,
             options,
+            cleanup,
+            body,
+            source_body,
+            pairs,
+            source_pairs,
             target,
             report: SolveReport::default(),
+            cleanup_report: CleanupReport::default(),
         }
     }
 
     /// Transfer mode: the converging effector solve.
     pub fn transfer(canonical: Rig, target: TargetRig) -> IkRetarget {
-        IkRetarget::new(canonical, target, effectors::transfer_options())
+        IkRetarget::new(
+            canonical,
+            target,
+            effectors::transfer_options(),
+            cleanup::transfer_options(),
+        )
     }
 
     /// Live mode: the same stages at the causal iteration budget.
     pub fn live(canonical: Rig, target: TargetRig) -> IkRetarget {
-        IkRetarget::new(canonical, target, effectors::live_options())
+        IkRetarget::new(
+            canonical,
+            target,
+            effectors::live_options(),
+            cleanup::live_options(),
+        )
     }
 
     pub fn target(&self) -> &TargetRig {
@@ -123,6 +162,20 @@ impl IkRetarget {
     /// Report of the last frame's effector solve.
     pub fn report(&self) -> &SolveReport {
         &self.report
+    }
+
+    /// Report of the last frame's stage 6 (limits and cleanup).
+    pub fn cleanup_report(&self) -> &CleanupReport {
+        &self.cleanup_report
+    }
+
+    /// The target's collision stand-in (see [`collision`]).
+    pub fn body(&self) -> &Body {
+        &self.body
+    }
+
+    pub fn pairs(&self) -> &[(usize, usize)] {
+        &self.pairs
     }
 }
 
@@ -148,6 +201,22 @@ impl RetargetOut for IkRetarget {
             &self.options,
         );
         hands::transfer_hands(&self.canonical, &self.target, &self.world, &mut self.pose);
+        // 6. Limits and cleanup, against the contact track already in the target's world.
+        let sc = root::root_scale(&self.canonical, &self.target);
+        let contacts = root::scale_contacts(sc, &p.contacts);
+        let budget =
+            collision::self_penetration(&self.source_body, &self.world, &self.source_pairs);
+        self.cleanup_report = cleanup::cleanup(
+            &self.canonical,
+            &self.target,
+            &self.body,
+            &self.pairs,
+            &mut self.solver,
+            &contacts,
+            budget,
+            &mut self.pose,
+            &self.cleanup,
+        );
         // 5. Face.
         self.pose.face = map_face(&self.target.face, &p.pose.face);
         // Channels the target does not declare are simply ignored.
@@ -158,7 +227,6 @@ impl RetargetOut for IkRetarget {
             .filter(|(k, _)| self.target.channels.contains(*k))
             .map(|(k, v)| (k.clone(), *v))
             .collect();
-        let sc = root::root_scale(&self.canonical, &self.target);
         PoseFrame {
             track_id: p.track_id,
             frame_index: p.frame_index,
@@ -167,7 +235,7 @@ impl RetargetOut for IkRetarget {
             face_set: (!self.pose.face.is_empty()).then(|| self.target.face.set.clone()),
             pose: self.pose.clone(),
             confidence: self.confidence(&p.confidence),
-            contacts: root::scale_contacts(sc, &p.contacts),
+            contacts,
         }
     }
 }
@@ -241,6 +309,11 @@ mod tests {
             );
         }
         assert!(r.report().position_rms < 1e-4, "residual");
+        assert!(
+            r.cleanup_report().is_noop(),
+            "stage 6 must not touch a clean frame: {:?}",
+            r.cleanup_report()
+        );
     }
 
     #[test]

@@ -172,12 +172,33 @@ pub fn effector_tasks(
         }
     }
     // Contacts: strict, at the scaled world point the source is locked to.
-    for c in contacts {
-        if let Some((t, point)) = contact_point(canonical, target, &c.effector) {
-            tasks.push(Task::contact(t, point, scale(c.position, sc.root)));
+    push_contact_tasks(
+        canonical,
+        target,
+        contacts
+            .iter()
+            .map(|c| (c.effector.as_str(), scale(c.position, sc.root))),
+        &mut tasks,
+    );
+    tasks
+}
+
+/// Strict contact tasks for `(effector name, world point)` pairs, appended to `tasks`.
+///
+/// The points are already in the target's world (see [`crate::root::scale_contacts`]). An
+/// effector the mapping does not reach is skipped rather than mis-solved. Stage 6 re-uses this
+/// so its penetration relaxation keeps the feet exactly where stage 3 planted them.
+pub fn push_contact_tasks<'a>(
+    canonical: &Rig,
+    target: &TargetRig,
+    contacts: impl IntoIterator<Item = (&'a str, Vec3)>,
+    tasks: &mut Vec<Task>,
+) {
+    for (effector, position) in contacts {
+        if let Some((t, point)) = contact_point(canonical, target, effector) {
+            tasks.push(Task::contact(t, point, position));
         }
     }
-    tasks
 }
 
 /// Orientation task at the rest-aligned source rotation (exactly what stage 1 produced).
