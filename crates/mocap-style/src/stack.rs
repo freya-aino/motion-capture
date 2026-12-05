@@ -21,6 +21,7 @@ pub fn procedural_operators() -> Vec<Box<dyn Operator>> {
         Box::new(crate::timing::Anticipation),
         Box::new(crate::timing::FollowThrough),
         Box::new(crate::exaggerate::Exaggerate::default()),
+        Box::new(crate::arcs::Arcs::default()),
     ]
 }
 
@@ -87,7 +88,7 @@ impl Stack {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testwin::random_window;
+    use crate::testwin::{extreme_window, random_window};
     use mocap_rig::Rig;
     use mocap_rig::testutil::Lcg;
 
@@ -109,7 +110,13 @@ mod tests {
         let n = procedural_operators().len();
         assert!(n > 0, "the procedural stack must not be empty");
         for seed in 0..20u64 {
-            let input = random_window(&rig, &mut Lcg(seed * 977 + 1), 9);
+            // Both a well-behaved window and one the rig's limits do not contain, so that an
+            // operator cannot pass by re-clamping into agreement.
+            let input = if seed % 2 == 0 {
+                random_window(&rig, &mut Lcg(seed * 977 + 1), 9)
+            } else {
+                extreme_window(&rig, &mut Lcg(seed * 977 + 1), 9)
+            };
             for mask in 0..(1u32 << n) {
                 let ops: Vec<Box<dyn Operator>> = procedural_operators()
                     .into_iter()

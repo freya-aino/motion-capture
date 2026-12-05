@@ -6,13 +6,12 @@
 //! rotation is what makes the identity exact: at `s = 0` the offset is bitwise zero, and a zero
 //! offset is left alone rather than put through the exp map, which would perturb the stored bits.
 
-use mocap_core::math::{Quat, Vec3, length, scale};
-use std::f32::consts::PI;
-
+use mocap_core::math::{length, scale};
 use mocap_core::pose::{Pose, PoseFrame};
 use mocap_rig::{Group, Rig};
+use std::f32::consts::PI;
 
-use crate::params::{Operator, OperatorContext, Window};
+use crate::params::{Operator, OperatorContext, Window, offset_rotation};
 
 /// Per-group exaggeration gain: how much of the deviation from neutral is added again at `s = 1`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,18 +72,6 @@ impl GroupGains {
     }
 }
 
-/// Compose a rotation offset onto `q`, or leave `q` exactly as it is when the offset is zero.
-///
-/// The guard is on the offset, not on the temperature: a zero offset means this joint has
-/// nothing to say, and putting it through `from_rotation_vector` and a quaternion product would
-/// only move its bits.
-fn offset_rotation(q: Quat, offset: Vec3) -> Quat {
-    if offset == [0.0; 3] {
-        return q;
-    }
-    (Quat::from_rotation_vector(offset) * q).normalized()
-}
-
 /// Amplify `pose`'s deviation from `neutral` by `1 + gain(group) * s`, per joint, then clamp to
 /// the joint's hard limits.
 ///
@@ -109,8 +96,13 @@ pub fn exaggerate(rig: &Rig, pose: &mut Pose, neutral: &Pose, gain: impl Fn(Grou
             0.0
         };
         let k = (gain(joint.group) * s).min(headroom);
-        let q = offset_rotation(pose.rotations[i], scale(deviation, k));
-        pose.rotations[i] = joint.hard.clamp(q);
+        let offset = scale(deviation, k);
+        // Nothing to add means nothing to clamp either: re-clamping a joint this pass did not
+        // touch would quietly move a rotation the caller put there deliberately.
+        if offset == [0.0; 3] {
+            continue;
+        }
+        pose.rotations[i] = joint.hard.clamp(offset_rotation(pose.rotations[i], offset));
     }
 }
 
@@ -154,6 +146,7 @@ impl Operator for Exaggerate {
 mod tests {
     use super::*;
     use crate::testwin::random_window;
+    use mocap_core::math::Quat;
     use mocap_rig::kinematics::{mirror, rest_pose};
     use mocap_rig::testutil::{Lcg, random_pose};
 
@@ -176,6 +169,20 @@ mod tests {
             let mut out = pose.clone();
             exaggerate(&rig, &mut out, &other, |_| 2.0, 0.0);
             assert_eq!(out, pose);
+            // A pose the limits do not contain must come back untouched too: at `s = 0` this
+            // pass writes nothing, so it must not clamp anything either.
+            let mut wild = pose.clone();
+            for q in wild.rotations.iter_mut() {
+                let v = [
+                    rng.range(-2.0, 2.0),
+                    rng.range(-2.0, 2.0),
+                    rng.range(-2.0, 2.0),
+                ];
+                *q = (Quat::from_rotation_vector(v) * *q).normalized();
+            }
+            let mut out = wild.clone();
+            exaggerate(&rig, &mut out, &neutral, |_| 1.0, 0.0);
+            assert_eq!(out, wild);
         }
     }
 

@@ -7,6 +7,7 @@
 //!
 //! Mapper crate: depends on `mocap-core` and `mocap-rig` only.
 
+pub mod arcs;
 pub mod exaggerate;
 pub mod params;
 pub mod stack;
@@ -20,6 +21,7 @@ pub use stack::Stack;
 #[cfg(test)]
 pub(crate) mod testwin {
     use crate::params::Window;
+    use mocap_core::math::Quat;
     use mocap_core::pose::PoseFrame;
     use mocap_rig::Rig;
     use mocap_rig::testutil::{Lcg, random_pose};
@@ -44,5 +46,23 @@ pub(crate) mod testwin {
             })
             .collect();
         Window::new(f)
+    }
+
+    /// A window the rig's limits do not contain: every joint is thrown well past its hard range.
+    /// This is what catches an operator that re-clamps a pose it has not written to, which looks
+    /// like an identity on well-behaved input and is not one.
+    pub(crate) fn extreme_window(rig: &Rig, rng: &mut Lcg, frames: usize) -> Window {
+        let mut w = random_window(rig, rng, frames);
+        for f in &mut w.frames {
+            for q in f.pose.rotations.iter_mut() {
+                let v = [
+                    rng.range(-2.0, 2.0),
+                    rng.range(-2.0, 2.0),
+                    rng.range(-2.0, 2.0),
+                ];
+                *q = (Quat::from_rotation_vector(v) * *q).normalized();
+            }
+        }
+        w
     }
 }

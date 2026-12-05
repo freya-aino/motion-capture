@@ -10,7 +10,7 @@
 //! A zero *offset* is cheap to check and cannot lie about a broken operator; a zero *temperature*
 //! short-circuit would hide one.
 
-use mocap_core::math::Vec3;
+use mocap_core::math::{Quat, Vec3};
 use mocap_core::pose::PoseFrame;
 use mocap_core::protocol::Style;
 use mocap_rig::Rig;
@@ -20,6 +20,20 @@ use mocap_rig::Rig;
 /// This is the observation layout other crates size their style block to; it is deliberately a
 /// constant rather than a runtime value so the layout can be frozen.
 pub const LATENT_DIMS: usize = 32;
+
+/// Compose a rotation offset (an axis-angle vector) onto `q`, or leave `q` exactly as it is when
+/// the offset is zero.
+///
+/// This is where the crate's identity guarantee is cashed in. Every operator writes its result as
+/// an offset scaled by `s`, so at `s = 0` the offset is bitwise zero and the rotation is returned
+/// untouched; without the guard the exp map and the quaternion product would move the stored bits
+/// even for a zero offset. The condition is on the offset, never on `s`.
+pub fn offset_rotation(q: Quat, offset: Vec3) -> Quat {
+    if offset == [0.0; 3] {
+        return q;
+    }
+    (Quat::from_rotation_vector(offset) * q).normalized()
+}
 
 /// Pinhole lens, as a client (Blender) reports it.
 #[derive(Clone, Copy, Debug, PartialEq)]
