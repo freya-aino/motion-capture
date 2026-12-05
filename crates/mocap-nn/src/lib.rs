@@ -13,6 +13,7 @@ pub mod blocks;
 pub mod checkpoint;
 pub mod convert;
 pub mod error;
+pub mod mlp;
 pub mod norm;
 pub mod sam;
 
