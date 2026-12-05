@@ -177,6 +177,12 @@ impl BurnTrainer {
             .expect("model is always present between steps")
     }
 
+    /// The model under training, for inspection: tests read its parameters to assert that a SAM
+    /// step leaves no perturbation behind and that BatchNorm statistics really move.
+    pub fn detector(&self) -> &Detector {
+        self.model()
+    }
+
     fn forward_eval(&self, images: &TensorF32) -> [Tensor<3>; 4] {
         let valid = self.model().valid();
         valid.forward(to_burn::<4>(images, &self.device.clone().inner()))
