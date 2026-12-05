@@ -18,9 +18,10 @@
 //! **Verified against hand-written fixtures only** (see the tests): no COCO corpus is available
 //! in this repository.
 
-use crate::json::Json;
+use crate::jsonfield::{self, JsonField};
 use crate::sample::decode_rgb;
 use crate::{BBox, DataError, Dataset, Keypoint, ObjectStore, Sample, Visibility};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -130,8 +131,8 @@ pub struct Annotations {
 }
 
 /// `[x, y, w, h]` in pixels, with a non-negative extent.
-fn bbox_from_json(value: &Json, what: &str) -> Result<BBox, DataError> {
-    let v = value.as_f32_array(what)?;
+fn bbox_from_json(value: &Value, what: &str) -> Result<BBox, DataError> {
+    let v = value.nums(what)?;
     if v.len() != 4 {
         return Err(parse_err(
             what,
@@ -151,8 +152,8 @@ fn bbox_from_json(value: &Json, what: &str) -> Result<BBox, DataError> {
 }
 
 /// A flat `[x, y, v, …]` triplet array.
-fn keypoints_from_json(value: &Json, what: &str) -> Result<Vec<Keypoint>, DataError> {
-    let flat = value.as_f32_array(what)?;
+fn keypoints_from_json(value: &Value, what: &str) -> Result<Vec<Keypoint>, DataError> {
+    let flat = value.nums(what)?;
     if flat.len() % 3 != 0 {
         return Err(parse_err(
             what,
@@ -178,46 +179,46 @@ fn keypoints_from_json(value: &Json, what: &str) -> Result<Vec<Keypoint>, DataEr
 impl Annotations {
     /// Parse one `person_keypoints_*.json`, `coco_wholebody_*.json` or `instances_*.json`.
     pub fn parse(text: &str) -> Result<Annotations, DataError> {
-        let root = Json::parse(text)?;
         let what = "COCO annotations";
+        let root = jsonfield::parse(text, what)?;
 
         let mut images = Vec::new();
         let mut seen_ids = BTreeSet::new();
         for (i, img) in root
             .field(what, "images")?
-            .as_array("COCO `images`")?
+            .arr("COCO `images`")?
             .iter()
             .enumerate()
         {
             let w = format!("COCO `images[{i}]`");
-            let id = img.field(&w, "id")?.as_i64(&w)?;
+            let id = img.field(&w, "id")?.int(&w)?;
             if !seen_ids.insert(id) {
                 return Err(parse_err(&w, format!("duplicate image id {id}")));
             }
             images.push(Image {
                 id,
-                file_name: img.field(&w, "file_name")?.as_str(&w)?.to_string(),
-                width: img.field(&w, "width")?.as_i64(&w)?.max(0) as u32,
-                height: img.field(&w, "height")?.as_i64(&w)?.max(0) as u32,
+                file_name: img.field(&w, "file_name")?.text(&w)?.to_string(),
+                width: img.field(&w, "width")?.int(&w)?.max(0) as u32,
+                height: img.field(&w, "height")?.int(&w)?.max(0) as u32,
             });
         }
 
         let mut categories = Vec::new();
         // `categories` is absent from some derived files; treat that as "unconstrained".
         if let Some(cats) = root.get("categories") {
-            for (i, cat) in cats.as_array("COCO `categories`")?.iter().enumerate() {
+            for (i, cat) in cats.arr("COCO `categories`")?.iter().enumerate() {
                 let w = format!("COCO `categories[{i}]`");
                 let keypoint_names = match cat.get("keypoints") {
                     Some(k) => k
-                        .as_array(&w)?
+                        .arr(&w)?
                         .iter()
-                        .map(|n| n.as_str(&w).map(str::to_string))
+                        .map(|n| n.text(&w).map(str::to_string))
                         .collect::<Result<_, _>>()?,
                     None => Vec::new(),
                 };
                 categories.push(Category {
-                    id: cat.field(&w, "id")?.as_i64(&w)?,
-                    name: cat.field(&w, "name")?.as_str(&w)?.to_string(),
+                    id: cat.field(&w, "id")?.int(&w)?,
+                    name: cat.field(&w, "name")?.text(&w)?.to_string(),
                     keypoint_names,
                 });
             }
@@ -227,19 +228,19 @@ impl Annotations {
         let mut instances = Vec::new();
         for (i, ann) in root
             .field(what, "annotations")?
-            .as_array("COCO `annotations`")?
+            .arr("COCO `annotations`")?
             .iter()
             .enumerate()
         {
             let w = format!("COCO `annotations[{i}]`");
-            let image_id = ann.field(&w, "image_id")?.as_i64(&w)?;
+            let image_id = ann.field(&w, "image_id")?.int(&w)?;
             if !seen_ids.contains(&image_id) {
                 return Err(parse_err(
                     &w,
                     format!("image_id {image_id} is not in `images`"),
                 ));
             }
-            let category_id = ann.field(&w, "category_id")?.as_i64(&w)?;
+            let category_id = ann.field(&w, "category_id")?.int(&w)?;
             if !known_categories.is_empty() && !known_categories.contains(&category_id) {
                 return Err(parse_err(
                     &w,
@@ -262,7 +263,7 @@ impl Annotations {
             let mut part_boxes = BTreeMap::new();
             for (field, valid) in WHOLEBODY_BOXES {
                 let is_valid = match ann.get(valid) {
-                    Some(v) => v.as_flag(&format!("{w}.{valid}"))?,
+                    Some(v) => v.flag(&format!("{w}.{valid}"))?,
                     None => continue,
                 };
                 if let (true, Some(b)) = (is_valid, ann.get(field)) {
@@ -273,20 +274,20 @@ impl Annotations {
                 }
             }
             instances.push(Instance {
-                id: ann.field(&w, "id")?.as_i64(&w)?,
+                id: ann.field(&w, "id")?.int(&w)?,
                 image_id,
                 category_id,
                 bbox: bbox_from_json(ann.field(&w, "bbox")?, &format!("{w}.bbox"))?,
                 area: match ann.get("area") {
-                    Some(a) => a.as_f32(&w)?,
+                    Some(a) => a.num(&w)?,
                     None => 0.0,
                 },
                 iscrowd: match ann.get("iscrowd") {
-                    Some(c) => c.as_flag(&format!("{w}.iscrowd"))?,
+                    Some(c) => c.flag(&format!("{w}.iscrowd"))?,
                     None => false,
                 },
                 num_keypoints: match ann.get("num_keypoints") {
-                    Some(n) => Some(n.as_i64(&w)?.max(0) as usize),
+                    Some(n) => Some(n.int(&w)?.max(0) as usize),
                     None => None,
                 },
                 keypoints,
@@ -340,11 +341,11 @@ pub struct Segment {
 /// Parse `panoptic_train2017.json` / `panoptic_val2017.json`. Only `segments_info` boxes and
 /// categories are read.
 pub fn parse_panoptic(text: &str) -> Result<Vec<PanopticRecord>, DataError> {
-    let root = Json::parse(text)?;
+    let root = jsonfield::parse(text, "COCO panoptic")?;
     let mut out = Vec::new();
     for (i, ann) in root
         .field("COCO panoptic", "annotations")?
-        .as_array("COCO panoptic `annotations`")?
+        .arr("COCO panoptic `annotations`")?
         .iter()
         .enumerate()
     {
@@ -352,28 +353,28 @@ pub fn parse_panoptic(text: &str) -> Result<Vec<PanopticRecord>, DataError> {
         let mut segments = Vec::new();
         for (j, seg) in ann
             .field(&w, "segments_info")?
-            .as_array(&format!("{w}.segments_info"))?
+            .arr(&format!("{w}.segments_info"))?
             .iter()
             .enumerate()
         {
             let sw = format!("{w}.segments_info[{j}]");
             segments.push(Segment {
-                id: seg.field(&sw, "id")?.as_i64(&sw)?,
-                category_id: seg.field(&sw, "category_id")?.as_i64(&sw)?,
+                id: seg.field(&sw, "id")?.int(&sw)?,
+                category_id: seg.field(&sw, "category_id")?.int(&sw)?,
                 bbox: bbox_from_json(seg.field(&sw, "bbox")?, &format!("{sw}.bbox"))?,
                 area: match seg.get("area") {
-                    Some(a) => a.as_f32(&sw)?,
+                    Some(a) => a.num(&sw)?,
                     None => 0.0,
                 },
                 iscrowd: match seg.get("iscrowd") {
-                    Some(c) => c.as_flag(&format!("{sw}.iscrowd"))?,
+                    Some(c) => c.flag(&format!("{sw}.iscrowd"))?,
                     None => false,
                 },
             });
         }
         out.push(PanopticRecord {
-            image_id: ann.field(&w, "image_id")?.as_i64(&w)?,
-            file_name: ann.field(&w, "file_name")?.as_str(&w)?.to_string(),
+            image_id: ann.field(&w, "image_id")?.int(&w)?,
+            file_name: ann.field(&w, "file_name")?.text(&w)?.to_string(),
             segments,
         });
     }
@@ -642,8 +643,8 @@ mod tests {
     #[test]
     fn malformed_annotations_error_rather_than_panic() {
         let cases: [(&str, &str); 8] = [
-            // truncated document
-            (&KEYPOINTS[..KEYPOINTS.len() / 2], "end of input"),
+            // truncated document (serde_json reports EOF with a line and column)
+            (&KEYPOINTS[..KEYPOINTS.len() / 2], "eof"),
             // bbox with the wrong field count
             (
                 r#"{"images":[{"id":1,"file_name":"a","width":2,"height":2}],
@@ -714,6 +715,69 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Malformed *JSON* (as opposed to a well-formed file with bad contents) must come back as
+    /// an error naming the file, with the line and column, through the reader's own entry point.
+    #[test]
+    fn malformed_json_documents_error_rather_than_panic() {
+        for bad in [
+            "",
+            "{",
+            "}",
+            "[1,]",
+            "[1 2]",
+            "{\"a\" 1}",
+            "{a:1}",
+            "{\"a\":}",
+            "nul",
+            "truthy",
+            "01",
+            "-",
+            "1.",
+            "1e",
+            "1e+",
+            ".5",
+            "\"unterminated",
+            "\"\\q\"",
+            "\"\\u00\"",
+            "\"\\ud800\"",
+            "{} trailing",
+            "NaN",
+            "Infinity",
+            "1e999",
+            // and a nesting depth no annotation file reaches: an error, not a stack overflow
+            &format!("{}{}", "[".repeat(5000), "]".repeat(5000)),
+        ] {
+            let Err(e) = Annotations::parse(bad) else {
+                panic!("{bad:?} must not parse");
+            };
+            assert!(
+                e.to_string().contains("COCO annotations"),
+                "the error must name the file: {e}"
+            );
+        }
+        assert!(parse_panoptic("{\"annotations\": [").is_err());
+    }
+
+    /// File names are JSON strings, so escapes and non-ASCII must reach the object key intact.
+    #[test]
+    fn escaped_and_non_ascii_file_names_decode_into_the_object_key() {
+        let json = r#"{
+          "images": [{"id": 1, "file_name": "caf\u00e9/a\"b\\c\ud83d\ude00.jpg",
+                      "width": 4, "height": 4}],
+          "annotations": [{"id": 1, "image_id": 1, "category_id": 1, "bbox": [0, 0, 4, 4]}]
+        }"#;
+        let a = Annotations::parse(json).unwrap();
+        assert_eq!(a.images[0].file_name, "café/a\"b\\c😀.jpg");
+        let ds = Coco::from_annotations(
+            Arc::new(MemoryStore::new()),
+            &a,
+            "val2017",
+            Options::default(),
+        )
+        .unwrap();
+        assert_eq!(ds.records()[0].key, "val2017/café/a\"b\\c😀.jpg");
     }
 
     #[test]

@@ -21,7 +21,7 @@
 //! **Verified against hand-written fixtures only**: no MPII corpus is available here, and the
 //! `.mat` original is not read at all.
 
-use crate::json::Json;
+use crate::jsonfield::{self, JsonField};
 use crate::sample::decode_rgb;
 use crate::{BBox, DataError, Dataset, Keypoint, ObjectStore, Sample, Visibility};
 use std::collections::BTreeMap;
@@ -79,13 +79,13 @@ fn parse_err(what: &str, msg: impl Into<String>) -> DataError {
 
 /// Parse `trainval.json` (or `train.json` / `valid.json`, which have the same shape).
 pub fn parse_annotations(text: &str) -> Result<Vec<Person>, DataError> {
-    let root = Json::parse(text)?;
-    let records = root.as_array("MPII annotations")?;
+    let root = jsonfield::parse(text, "MPII annotations")?;
+    let records = root.arr("MPII annotations")?;
     let mut out = Vec::with_capacity(records.len());
     for (i, rec) in records.iter().enumerate() {
         let what = format!("MPII annotations[{i}]");
-        let joints = rec.field(&what, "joints")?.as_array(&what)?;
-        let vis = rec.field(&what, "joints_vis")?.as_array(&what)?;
+        let joints = rec.field(&what, "joints")?.arr(&what)?;
+        let vis = rec.field(&what, "joints_vis")?.arr(&what)?;
         if joints.len() != JOINTS {
             return Err(parse_err(
                 &what,
@@ -105,7 +105,7 @@ pub fn parse_annotations(text: &str) -> Result<Vec<Person>, DataError> {
         let mut points = Vec::with_capacity(JOINTS);
         for (j, (joint, v)) in joints.iter().zip(vis).enumerate() {
             let jw = format!("{what}.joints[{j}]");
-            let xy = joint.as_f32_array(&jw)?;
+            let xy = joint.nums(&jw)?;
             if xy.len() != 2 {
                 return Err(parse_err(
                     &jw,
@@ -116,7 +116,7 @@ pub fn parse_annotations(text: &str) -> Result<Vec<Person>, DataError> {
                 return Err(parse_err(&jw, "non-finite coordinate"));
             }
             // MPII's flag is two-state; anything but 0 or 1 means the file is not this format.
-            let visibility = match v.as_f32(&format!("{what}.joints_vis[{j}]"))? {
+            let visibility = match v.num(&format!("{what}.joints_vis[{j}]"))? {
                 0.0 => Visibility::Absent,
                 1.0 => Visibility::Visible,
                 other => {
@@ -131,7 +131,7 @@ pub fn parse_annotations(text: &str) -> Result<Vec<Person>, DataError> {
 
         let center = match rec.get("center") {
             Some(c) => {
-                let v = c.as_f32_array(&format!("{what}.center"))?;
+                let v = c.nums(&format!("{what}.center"))?;
                 if v.len() != 2 {
                     return Err(parse_err(
                         &what,
@@ -143,11 +143,11 @@ pub fn parse_annotations(text: &str) -> Result<Vec<Person>, DataError> {
             None => None,
         };
         out.push(Person {
-            image: rec.field(&what, "image")?.as_str(&what)?.to_string(),
+            image: rec.field(&what, "image")?.text(&what)?.to_string(),
             joints: points,
             center,
             scale: match rec.get("scale") {
-                Some(s) => Some(s.as_f32(&format!("{what}.scale"))?),
+                Some(s) => Some(s.num(&format!("{what}.scale"))?),
                 None => None,
             },
         });
@@ -337,8 +337,8 @@ mod tests {
         for (text, needle) in [
             // not an array at the top level
             (r#"{"image":"a"}"#.to_string(), "array"),
-            // truncated file
-            (f[..f.len() / 2].to_string(), "end of input"),
+            // truncated file (serde_json reports EOF with a line and column)
+            (f[..f.len() / 2].to_string(), "EOF"),
             // wrong joint count
             (
                 r#"[{"image":"a","joints":[[1,2]],"joints_vis":[1]}]"#.to_string(),

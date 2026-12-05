@@ -13,7 +13,7 @@ pub mod conformance;
 pub mod dataset;
 pub mod error;
 pub mod feature_cache;
-pub mod json;
+mod jsonfield;
 pub mod mpii;
 pub mod prefetch;
 pub mod rng;
