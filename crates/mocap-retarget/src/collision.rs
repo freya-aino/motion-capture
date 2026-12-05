@@ -30,7 +30,7 @@
 //! rig with the same stand-ins, and stage 6 relaxes only what the retarget added on top of it.
 
 use crate::TargetRig;
-use mocap_core::math::{Vec3, add, distance, length, scale, sub};
+use mocap_core::math::{Vec3, add, distance, scale, sub};
 use mocap_physics::body::{ActuatedJoint, Link, Shape};
 use mocap_physics::{Body, BodyState};
 use mocap_rig::kinematics::{WorldPose, fk, rest_pose};
@@ -218,11 +218,6 @@ pub fn relieved(o: &Overlap, w: &WorldPose, relief: f32) -> [(usize, Vec3, Vec3)
     ]
 }
 
-/// Is `axis` a unit vector, as every [`Overlap`] axis is?
-pub fn is_unit(axis: Vec3) -> bool {
-    (length(axis) - 1.0).abs() < 1e-3
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,7 +313,7 @@ mod tests {
             }
         }
         let (o, w) = found.expect("folding the arms in must overlap something");
-        assert!(is_unit(o.axis), "{:?}", o.axis);
+        assert!(mocap_physics::metrics::is_unit(o.axis), "{:?}", o.axis);
         assert!(o.depth > TOLERANCE);
         // Full relief moves the two spheres exactly far enough apart to touch.
         let [(_, _, ga), (_, _, gb)] = relieved(&o, &w, 1.0);
