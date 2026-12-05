@@ -4,6 +4,7 @@
 //! connections is small. One thread per listener, per connection (plus a writer), per session
 //! (source and processing) and per job.
 
+pub mod causality;
 pub mod client;
 pub mod governor;
 pub mod jobs;
