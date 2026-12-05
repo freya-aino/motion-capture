@@ -22,6 +22,7 @@ pub fn procedural_operators() -> Vec<Box<dyn Operator>> {
         Box::new(crate::timing::FollowThrough),
         Box::new(crate::exaggerate::Exaggerate::default()),
         Box::new(crate::arcs::Arcs::default()),
+        Box::new(crate::deform::Squash),
     ]
 }
 
@@ -192,6 +193,23 @@ mod tests {
         assert!(
             off.frames.iter().all(|f| f.pose.channels.is_empty()),
             "no deformation channel may be written without the flag"
+        );
+    }
+
+    #[test]
+    fn the_procedural_stack_is_the_documented_operator_list() {
+        assert_eq!(
+            Stack::procedural().names(),
+            [
+                "time_warp",
+                "ease",
+                "hold",
+                "anticipation",
+                "follow_through",
+                "exaggerate",
+                "arcs",
+                "squash",
+            ]
         );
     }
 

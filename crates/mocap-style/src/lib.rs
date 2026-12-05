@@ -8,6 +8,7 @@
 //! Mapper crate: depends on `mocap-core` and `mocap-rig` only.
 
 pub mod arcs;
+pub mod deform;
 pub mod exaggerate;
 pub mod params;
 pub mod stack;
