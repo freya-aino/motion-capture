@@ -8,8 +8,12 @@ pub mod backend;
 pub mod checkpoint;
 pub mod eval;
 pub mod fit;
+pub mod gap;
 pub mod loss;
+pub mod metrics;
 pub mod schedule;
 
 pub use backend::{StepMetrics, TrainBackend};
 pub use fit::{FitConfig, FitReport, fit};
+pub use gap::{GapConfig, LiveGap, MetricSet, live_gap};
+pub use metrics::{MetricRow, MetricsLog};
