@@ -14,6 +14,7 @@ pub mod dataset;
 pub mod error;
 pub mod json;
 pub mod mpii;
+pub mod prefetch;
 pub mod rng;
 pub mod sample;
 pub mod split;
