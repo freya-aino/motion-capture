@@ -12,11 +12,13 @@
 //! - [`actuator`]: the PD actuator model.
 //! - [`metrics`]: foot skate, penetration, support-polygon margin, fall detection.
 
+pub mod actuator;
 pub mod backend;
 pub mod body;
 pub mod desc;
 pub mod state;
 
+pub use actuator::pd_torque;
 pub use backend::PhysicsBackend;
 pub use body::{ActuatedJoint, Body, Link, MassProperties, Shape};
 pub use desc::{ActuatorDesc, BodyDesc, SegmentDesc, ShapeDesc, Subject};
