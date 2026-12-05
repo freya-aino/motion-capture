@@ -20,6 +20,7 @@ use crate::RlError;
 use crate::action::ActionLayout;
 use crate::clips::Clip;
 use crate::episode::{Termination, TerminationReason, reference_state, terminated};
+use crate::noise::Corruption;
 use crate::obs::{ObsContext, ObsLayout};
 use crate::reward::{RewardInput, RewardTerms, RewardWeights, evaluate};
 use mocap_core::pose::Pose;
@@ -113,6 +114,7 @@ pub struct TrackingEnv<B: PhysicsBackend> {
     /// The state before the last step, for skate and for an evaluation harness.
     previous: Vec<BodyState>,
     confidence: Vec<Vec<f32>>,
+    corruption: Option<Corruption>,
     obs: Vec<f32>,
     rewards: Vec<f32>,
     dones: Vec<bool>,
@@ -168,6 +170,7 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
             intent: vec![target.clone(); cfg.window],
             target,
             rng: Rng::from_parts(&[cfg.seed, 0xE5A1]),
+            corruption: None,
             obs_layout,
             action_layout,
             clip,
@@ -204,6 +207,18 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
         self.clip = clip;
         self.reset();
         Ok(())
+    }
+
+    /// Corrupt the targets the observation and the confidences are built from, as the
+    /// extraction system would ([`crate::noise`]). `None` means clean targets. The *reward*
+    /// is always measured against the clean reference either way.
+    pub fn set_corruption(&mut self, corruption: Option<Corruption>) {
+        self.corruption = corruption;
+        self.reset();
+    }
+
+    pub fn corruption(&self) -> Option<&Corruption> {
+        self.corruption.as_ref()
     }
 
     pub fn obs_layout(&self) -> ObsLayout {
@@ -247,7 +262,11 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
         self.steps[env] = 0;
         self.previous_action[env].clear();
         self.confidence[env].iter_mut().for_each(|c| *c = 1.0);
-        self.observe(env);
+        if let Some(c) = &mut self.corruption {
+            c.reset(env);
+        }
+        self.prepare_targets(env);
+        self.encode(env);
     }
 
     /// Fills the intent window and `target` for `env`, applying the corruption if there is
@@ -261,12 +280,22 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
         }
         let joints = self.action_layout.joints;
         self.confidence[env].resize(joints, 1.0);
-        self.confidence[env].iter_mut().for_each(|c| *c = 1.0);
+        match &mut self.corruption {
+            Some(c) => c.corrupt(
+                env,
+                self.backend.body(),
+                &mut self.intent,
+                &mut self.confidence[env],
+            ),
+            None => self.confidence[env].iter_mut().for_each(|c| *c = 1.0),
+        }
     }
 
-    /// Encodes `env`'s observation into its row of the buffer.
-    fn observe(&mut self, env: usize) {
-        self.prepare_targets(env);
+    /// Encodes `env`'s observation into its row of the buffer from the targets
+    /// [`Self::prepare_targets`] left behind. The two are separate because a corruption is a
+    /// random draw: preparing once per control step and encoding from that is what keeps the
+    /// confidences the reward saw and the confidences the observation carries the same draw.
+    fn encode(&mut self, env: usize) {
         let width = self.obs_layout.len();
         let phase = if !self.clip.is_empty() {
             (self.frame[env] % self.clip.len()) as f32 / self.clip.len() as f32
@@ -387,7 +416,7 @@ impl<B: PhysicsBackend> VecEnv for TrackingEnv<B> {
             if reason.is_some() {
                 self.reset_env(env);
             } else {
-                self.observe(env);
+                self.encode(env);
             }
         }
 
@@ -615,6 +644,52 @@ mod tests {
                 ..TrackingEnvConfig::default()
             })
         );
+    }
+
+    /// A corruption must reach the observation's confidence block and must *not* reach the
+    /// reward: the reward is measured against the clean reference, so a policy is judged on
+    /// the motion it should have produced rather than on a noisy measurement of it.
+    #[test]
+    fn a_corruption_reaches_the_observation_but_not_the_reward() {
+        let body = Body::canonical();
+        let clip = sine_clip(&body, 48, 0.1, 200.0);
+        let cfg = TrackingEnvConfig {
+            reference_state_init: false,
+            ..TrackingEnvConfig::default()
+        };
+        let mut env = env_with(clip.clone(), 1, cfg);
+        let layout = env.obs_layout();
+        let o = layout.offsets();
+        let action = vec![0.0f32; env.action_dim()];
+
+        let clean_terms = env.step(&action).terms[0];
+        env.reset();
+
+        let profile = crate::noise::NoiseProfile {
+            dropout: 1.0,
+            ..crate::noise::NoiseProfile::IDENTITY
+        };
+        env.set_corruption(Some(crate::noise::Corruption::uniform(
+            profile, &body, 1, 5,
+        )));
+        let w = env.config().weights;
+        let out = env.step(&action);
+        // Everything was dropped, so every confidence slot is zero...
+        assert!(
+            out.obs[o.confidence..o.confidence + layout.joints]
+                .iter()
+                .all(|v| *v == 0.0)
+        );
+        // ...the terms that are not confidence-weighted are bit-for-bit what the clean run
+        // scored, which is how we know the reward read the clean clip and not the corrupted
+        // intent...
+        assert_eq!(out.terms[0].effector, clean_terms.effector);
+        assert_eq!(out.terms[0].root, clean_terms.root);
+        // ...while the per-joint terms have collapsed, since every joint's weight is zero...
+        assert!(clean_terms.rotation > 0.0);
+        assert_eq!(out.terms[0].rotation, 0.0);
+        // ...and the scalar confidence has collapsed the total onto the regularisers.
+        assert!((out.rewards[0] - out.terms[0].total(&w, 0.0)).abs() < 1e-6);
     }
 
     #[test]
