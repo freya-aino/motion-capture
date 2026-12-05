@@ -16,6 +16,7 @@ pub mod actuator;
 pub mod backend;
 pub mod body;
 pub mod desc;
+pub mod kinematic;
 pub mod metrics;
 pub mod state;
 
@@ -23,6 +24,7 @@ pub use actuator::pd_torque;
 pub use backend::PhysicsBackend;
 pub use body::{ActuatedJoint, Body, Link, MassProperties, Shape};
 pub use desc::{ActuatorDesc, BodyDesc, SegmentDesc, ShapeDesc, Subject};
+pub use kinematic::{KinematicBackend, KinematicConfig};
 pub use metrics::{FallOptions, fallen, foot_skate, penetration_depth, support_polygon_margin};
 pub use state::{Action, BodyState, ContactPoint};
 

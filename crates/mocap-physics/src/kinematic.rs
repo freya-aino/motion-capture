@@ -24,11 +24,11 @@ pub struct KinematicConfig {
     /// Fraction of the tangential velocity a contact removes per step: 0 is frictionless, 1
     /// sticks. Not a friction coefficient.
     pub friction: f32,
-    /// Ceiling on a commanded joint speed, rad/s. Keeps the light links (the phalanges, whose
-    /// moment of inertia is a few microgram metres squared) from snapping at absurd rates.
+    /// Ceiling on a commanded joint speed, rad/s.
     pub max_joint_speed: f32,
-    /// Floor under the moment of inertia used to turn a torque into a speed, kg m^2.
-    pub inertia_floor: f32,
+    /// Floor under the derivative gain that divides the actuator torque, N m s / rad. Guards
+    /// against a joint description with no damping at all.
+    pub min_damping: f32,
 }
 
 impl Default for KinematicConfig {
@@ -40,7 +40,7 @@ impl Default for KinematicConfig {
             linear_damping: 0.0,
             friction: 0.8,
             max_joint_speed: 30.0,
-            inertia_floor: 1e-4,
+            min_damping: 1e-3,
         }
     }
 }
@@ -48,9 +48,14 @@ impl Default for KinematicConfig {
 /// A behavioural stand-in for a physics engine, and **not a correct multibody solver**.
 ///
 /// What it does: integrates the root ballistically under gravity, drives each joint with a
-/// first-order PD law (the actuator torque is read as a commanded angular velocity through the
-/// link's mean moment of inertia), clamps every joint into its hard limits, and resolves
-/// ground contact by lifting the body out of the plane and killing the approach velocity.
+/// first-order PD law, clamps every joint into its hard limits, and resolves ground contact by
+/// lifting the body out of the plane and killing the approach velocity.
+///
+/// The joint law is first order in the joint angle: the actuator's saturated torque is read as
+/// a commanded angular velocity against its own damping, `omega = saturate(kp * error, limit) /
+/// kd`, which is the steady state a second-order joint would relax to. A joint therefore
+/// approaches its target exponentially with time constant `kd / kp` and never overshoots. No
+/// moment of inertia enters, which is exactly the point: there are no dynamics here.
 ///
 /// What it does not do: there is **no articulated-body inertia** and **no constraint solver**.
 /// Joints do not react on their parents, a limb's mass does not move the root, contact forces
@@ -102,6 +107,13 @@ impl KinematicBackend {
         }
     }
 
+    /// Mean moment of inertia of the link each actuated joint drives, in the order of
+    /// [`Body::joints`]. The joint law does not use it — it is here because an energy or
+    /// momentum estimate over a state needs it and nothing else exposes it per joint.
+    pub fn joint_inertia(&self) -> &[f32] {
+        &self.inertia
+    }
+
     pub fn config(&self) -> &KinematicConfig {
         &self.config
     }
@@ -120,15 +132,10 @@ impl KinematicBackend {
             let s = &mut self.states[env];
             let current = s.rotations[a.joint];
             let target = action.target(&self.body, k);
-            let torque = pd_torque(
-                current,
-                s.joint_velocity[a.joint],
-                target,
-                a.kp,
-                a.kd,
-                a.torque_limit,
-            );
-            let mut omega = scale(torque, 1.0 / self.inertia[k].max(cfg.inertia_floor));
+            // Proportional only: the damping term is what the torque is divided by below, so
+            // feeding the commanded velocity back into it would make the joint oscillate.
+            let torque = pd_torque(current, [0.0; 3], target, a.kp, 0.0, a.torque_limit);
+            let mut omega = scale(torque, 1.0 / a.kd.max(cfg.min_damping));
             let speed = length(omega);
             if speed > cfg.max_joint_speed {
                 omega = scale(omega, cfg.max_joint_speed / speed);
@@ -277,8 +284,8 @@ impl PhysicsBackend for KinematicBackend {
                 });
             }
         }
-        for env in 0..self.states.len() {
-            self.step_env(env, &actions[env], dt)?;
+        for (env, action) in actions.iter().enumerate() {
+            self.step_env(env, action, dt)?;
         }
         Ok(())
     }
@@ -325,7 +332,7 @@ mod tests {
         let want = start.root.translation[1] + 0.5 * GRAVITY[1] * t * t;
         let got = b.state(0).root.translation[1];
         assert!((got - want).abs() < 1e-3, "{got} vs {want}");
-        assert!((b.state(0).time - f64::from(t)).abs() < 1e-9);
+        assert!((b.state(0).time - f64::from(DT) * f64::from(steps)).abs() < 1e-9);
         assert!((b.state(0).root_velocity[1] - GRAVITY[1] * t).abs() < 1e-3);
     }
 
@@ -339,7 +346,10 @@ mod tests {
         for _ in 0..240 {
             b.step(&actions, DT).expect("steps");
         }
-        assert!(!b.contacts(0).is_empty(), "the body never reached the ground");
+        assert!(
+            !b.contacts(0).is_empty(),
+            "the body never reached the ground"
+        );
         let settled = b.state(0).root.translation;
         for _ in 0..480 {
             b.step(&actions, DT).expect("steps");
@@ -412,7 +422,7 @@ mod tests {
             let mut e = 0.5 * body.total_mass * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
             for (k, a) in body.joints.iter().enumerate() {
                 let w = s.joint_velocity[a.joint];
-                e += 0.5 * b.inertia[k] * (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+                e += 0.5 * b.joint_inertia()[k] * (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
             }
             e
         };
@@ -445,8 +455,9 @@ mod tests {
         let got = b.state(0).rotations[joint];
         assert!(
             got.angle_to(a.target(&body, elbow)) < 1e-2,
-            "{}",
-            body.rig.joints[joint].name
+            "{} off by {}",
+            body.rig.joints[joint].name,
+            got.angle_to(a.target(&body, elbow)),
         );
         for (i, j) in body.rig.joints.iter().enumerate() {
             assert!(j.hard.excess(b.state(0).rotations[i]) < 2e-3, "{}", j.name);
