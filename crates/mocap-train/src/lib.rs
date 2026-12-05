@@ -3,6 +3,14 @@
 //! Everything here is framework-agnostic: the loop, schedule, metrics and checkpoint format
 //! talk to the DL framework only through [`backend::TrainBackend`], which exchanges plain
 //! [`mocap_data::Batch`]/[`mocap_data::TensorF32`] values and opaque state bytes.
+//!
+//! Each seam the crate owns is a trait a framework crate implements, never a dependency here:
+//! [`backend::TrainBackend`] for a plain fit, [`distill::Teacher`] and
+//! [`distill::DistillBackend`] for distilling a Live student from a Transfer teacher,
+//! [`feature_cache::HeadOnlyBackend`] for training a head on cached backbone features. The
+//! losses behind them (tensor-side distillation terms, re-parameterisation folding,
+//! quantisation) belong to `mocap-burn`; what lives here is the arithmetic that can be
+//! checked on a CPU against a stub.
 
 pub mod backend;
 pub mod checkpoint;
