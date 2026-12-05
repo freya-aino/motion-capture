@@ -73,7 +73,15 @@ pub fn split_indices(len: usize, fractions: &[f32], seed: u64) -> Vec<Vec<usize>
     parts
 }
 
-/// Concatenation of datasets with the same item type.
+/// Concatenation of datasets with the same item type: indices `0..len()` walk the members in
+/// order, so index `i` lands in the first member whose cumulative length exceeds `i`.
+///
+/// Members may disagree about the *shape* of what they yield — a 224×224 dataset combined with
+/// a 256×256 one. That is deliberately not checked here, because a [`Combined`] is usually
+/// wrapped in a [`Preprocessed`](crate::transform::Preprocessed) view that resizes everything
+/// to one size. It is caught at the point where it actually matters: collating a batch of
+/// differently shaped examples fails with [`DataError::Shape`] (see the tests), rather than
+/// producing a silently malformed tensor.
 pub struct Combined<T> {
     parts: Vec<Box<dyn Dataset<Item = T>>>,
 }
@@ -154,5 +162,129 @@ mod tests {
         let got: Vec<_> = (0..5).map(|i| c.get(i).unwrap()).collect();
         assert_eq!(got, vec![0, 1, 0, 1, 2]);
         assert!(c.get(5).is_err());
+    }
+
+    /// A member that reports which dataset it is, so index mapping can be checked.
+    struct Tagged {
+        tag: usize,
+        len: usize,
+    }
+
+    impl Dataset for Tagged {
+        type Item = (usize, usize);
+        fn len(&self) -> usize {
+            self.len
+        }
+        fn get(&self, i: usize) -> Result<(usize, usize), DataError> {
+            if i < self.len {
+                Ok((self.tag, i))
+            } else {
+                Err(DataError::OutOfRange {
+                    index: i,
+                    len: self.len,
+                })
+            }
+        }
+    }
+
+    fn tagged_combined() -> Combined<(usize, usize)> {
+        Combined::new(vec![
+            Box::new(Tagged { tag: 0, len: 3 }),
+            Box::new(Tagged { tag: 1, len: 1 }),
+            Box::new(Tagged { tag: 2, len: 2 }),
+        ])
+    }
+
+    #[test]
+    fn combined_length_is_the_sum_of_its_members() {
+        assert_eq!(tagged_combined().len(), 6);
+        assert_eq!(Combined::<usize>::new(vec![]).len(), 0);
+        assert!(Combined::<usize>::new(vec![]).is_empty());
+        // An empty member contributes nothing and is skipped over.
+        let c = Combined::new(vec![
+            Box::new(Tagged { tag: 0, len: 0 }) as Box<dyn Dataset<Item = (usize, usize)>>,
+            Box::new(Tagged { tag: 1, len: 2 }),
+        ]);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.get(0).unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn combined_indices_map_to_the_right_member_and_offset() {
+        let c = tagged_combined();
+        let got: Vec<_> = (0..6).map(|i| c.get(i).unwrap()).collect();
+        assert_eq!(
+            got,
+            vec![(0, 0), (0, 1), (0, 2), (1, 0), (2, 0), (2, 1)],
+            "index must map to (member, offset within member)"
+        );
+        assert!(matches!(
+            c.get(6),
+            Err(DataError::OutOfRange { len: 6, .. })
+        ));
+    }
+
+    #[test]
+    fn sampling_a_combined_dataset_covers_every_member() {
+        let c = tagged_combined();
+        let mut order: Vec<usize> = (0..c.len()).collect();
+        Rng::new(99).shuffle(&mut order);
+        let mut seen: Vec<usize> = order.iter().map(|i| c.get(*i).unwrap().0).collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, vec![0, 1, 2], "every member must be reachable");
+    }
+
+    #[test]
+    fn combined_set_epoch_reaches_every_member() {
+        struct Recording(std::sync::atomic::AtomicU64);
+        impl Dataset for Recording {
+            type Item = usize;
+            fn len(&self) -> usize {
+                1
+            }
+            fn get(&self, _: usize) -> Result<usize, DataError> {
+                Ok(self.0.load(std::sync::atomic::Ordering::Relaxed) as usize)
+            }
+            fn set_epoch(&self, epoch: u64) {
+                self.0.store(epoch, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let c = Combined::new(vec![
+            Box::new(Recording(Default::default())) as Box<dyn Dataset<Item = usize>>,
+            Box::new(Recording(Default::default())),
+        ]);
+        c.set_epoch(7);
+        assert_eq!((c.get(0).unwrap(), c.get(1).unwrap()), (7, 7));
+    }
+
+    #[test]
+    fn mismatched_example_shapes_are_rejected_when_a_batch_is_collated() {
+        use crate::{Batch, Example, TensorF32};
+
+        struct Fixed(usize, usize);
+        impl Dataset for Fixed {
+            type Item = Example;
+            fn len(&self) -> usize {
+                self.1
+            }
+            fn get(&self, i: usize) -> Result<Example, DataError> {
+                let side = self.0;
+                Ok(Example {
+                    id: format!("{side}-{i}"),
+                    image: TensorF32::new(vec![3, side, side], vec![0.0; 3 * side * side])?,
+                    boxes: TensorF32::zeros(vec![1, 4]),
+                })
+            }
+        }
+        let c = Combined::new(vec![
+            Box::new(Fixed(2, 1)) as Box<dyn Dataset<Item = Example>>,
+            Box::new(Fixed(4, 1)),
+        ]);
+        // Each member on its own is fine …
+        assert!(Batch::collate(&[c.get(0).unwrap()]).is_ok());
+        // … but one batch cannot hold both shapes.
+        let both = [c.get(0).unwrap(), c.get(1).unwrap()];
+        assert!(matches!(Batch::collate(&both), Err(DataError::Shape(_))));
     }
 }

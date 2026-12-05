@@ -7,20 +7,160 @@
 
 pub mod augment;
 pub mod batch;
+pub mod celeba;
+pub mod coco;
+pub mod conformance;
 pub mod dataset;
 pub mod error;
+pub mod feature_cache;
+mod jsonfield;
+pub mod mpii;
+pub mod prefetch;
 pub mod rng;
 pub mod sample;
+pub mod split;
 pub mod store;
 pub mod tensor;
 pub mod transform;
 pub mod weights;
+pub mod wflw;
 pub mod wider_face;
 
 pub use batch::{Batch, DataLoader};
-pub use dataset::{Dataset, Subset};
+pub use dataset::{Combined, Dataset, Subset};
 pub use error::DataError;
-pub use sample::{BBox, Example, ImageBuf, Sample};
+pub use feature_cache::FeatureCache;
+pub use prefetch::PrefetchLoader;
+pub use sample::{BBox, Example, ImageBuf, Keypoint, Sample, Visibility};
+pub use split::Split;
 pub use store::{LocalStore, MemoryStore, ObjectStore};
 pub use tensor::TensorF32;
 pub use weights::WeightMap;
+
+/// The pieces of this crate are built and tested separately; this is the one place that proves
+/// they compose into the pipeline the SPEC describes — two readers behind one `Combined`, a
+/// stored split, preprocessing, prefetching worker threads, and a feature cache.
+#[cfg(test)]
+mod pipeline_tests {
+    use crate::transform::{Preprocess, Preprocessed};
+    use crate::*;
+    use std::sync::Arc;
+
+    fn png(w: u32, h: u32, grey: u8) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb([grey, grey, grey]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    /// A store holding a tiny COCO file, a tiny WFLW list, and the images both name.
+    fn store() -> Arc<MemoryStore> {
+        let store = Arc::new(MemoryStore::new());
+        let coco = r#"{
+          "images": [{"id": 1, "file_name": "a.jpg", "width": 20, "height": 10},
+                     {"id": 2, "file_name": "b.jpg", "width": 20, "height": 10}],
+          "annotations": [
+            {"id": 1, "image_id": 1, "category_id": 1, "iscrowd": 0, "bbox": [1, 2, 8, 4]},
+            {"id": 2, "image_id": 2, "category_id": 1, "iscrowd": 0, "bbox": [0, 0, 5, 5]}],
+          "categories": [{"id": 1, "name": "person"}]
+        }"#;
+        store.put("coco/ann.json", coco.as_bytes()).unwrap();
+        store.put("coco/images/a.jpg", &png(20, 10, 60)).unwrap();
+        store.put("coco/images/b.jpg", &png(20, 10, 90)).unwrap();
+
+        let mut fields: Vec<String> = (0..wflw::LANDMARKS * 2).map(|i| i.to_string()).collect();
+        fields.extend(["0", "0", "6", "6"].map(str::to_string)); // xyxy rectangle
+        fields.extend(["0"; 6].map(str::to_string)); // attributes
+        fields.push("c.jpg".to_string());
+        let line = format!("{}\n", fields.join(" "));
+        store
+            .put("wflw/annotations/train.txt", line.as_bytes())
+            .unwrap();
+        store.put("wflw/annotations/validation.txt", b"").unwrap();
+        store.put("wflw/images/c.jpg", &png(12, 12, 200)).unwrap();
+        store
+    }
+
+    #[test]
+    fn two_readers_a_stored_split_prefetching_and_a_feature_cache_compose() {
+        let store = store();
+        let shared: Arc<dyn ObjectStore> = store.clone();
+
+        let coco = coco::Coco::open(
+            shared.clone(),
+            &["coco/ann.json"],
+            "coco/images",
+            coco::Options::default(),
+        )
+        .unwrap();
+        let faces = wflw::Wflw::open(shared.clone(), "wflw", 4).unwrap();
+
+        // One dataset over both, despite different image sizes and annotation kinds.
+        let combined: Combined<Sample> = Combined::new(vec![Box::new(coco), Box::new(faces)]);
+        assert_eq!(combined.len(), 3);
+
+        // Preprocessing brings everything to one tensor shape, so a batch can hold all three.
+        let prepared = Arc::new(Preprocessed::new(
+            combined,
+            Preprocess {
+                image_size: (8, 8),
+                max_boxes: 2,
+            },
+        ));
+
+        // A stored split, reloaded, selects the same samples.
+        let split = Split::load_or_derive(
+            &*shared,
+            "splits/s.txt",
+            3,
+            &[0.67, 0.33],
+            5,
+            &["train", "val"],
+        )
+        .unwrap();
+        let reloaded = Split::load(&*shared, "splits/s.txt").unwrap();
+        assert_eq!(split, reloaded);
+        let train = reloaded.subset("train", prepared.as_ref()).unwrap();
+        assert_eq!(train.len() + reloaded.part("val").unwrap().len(), 3);
+
+        // Prefetching workers produce exactly what the plain loader does.
+        let plain: Vec<_> = DataLoader::new(prepared.as_ref(), 2)
+            .epoch(0)
+            .map(Result::unwrap)
+            .collect();
+        let mut loader = PrefetchLoader::new(prepared.clone(), 2);
+        loader.num_workers = 3;
+        let prefetched: Vec<_> = loader.epoch(0).map(Result::unwrap).collect();
+        assert_eq!(prefetched, plain);
+        assert_eq!(prefetched[0].images.shape(), &[2, 3, 8, 8]);
+
+        // Features keyed by the ids the batches carry, cached and read back.
+        let cache = FeatureCache::new(shared, "cache", "fake_backbone@8").unwrap();
+        for batch in &prefetched {
+            for id in &batch.ids {
+                let features = cache
+                    .get_or_insert_with(id, &[4], || {
+                        TensorF32::new(vec![4], vec![id.len() as f32; 4])
+                    })
+                    .unwrap();
+                assert_eq!(features.shape(), &[4]);
+            }
+        }
+        let mut ids = cache.ids().unwrap();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![
+                "coco/images/a.jpg",
+                "coco/images/b.jpg",
+                "wflw/images/c.jpg"
+            ]
+        );
+        // Second pass: every sample is a hit, so the backbone is not needed at all.
+        for batch in &prefetched {
+            for id in &batch.ids {
+                assert!(cache.get_shaped(id, &[4]).unwrap().is_some());
+            }
+        }
+    }
+}

@@ -139,14 +139,9 @@ impl WiderFace {
     }
 }
 
+/// Kept for compatibility; see [`crate::sample::decode_rgb`].
 pub fn decode_image(key: &str, bytes: &[u8]) -> Result<ImageBuf, DataError> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| DataError::Decode {
-            key: key.into(),
-            msg: e.to_string(),
-        })?
-        .to_rgb8();
-    ImageBuf::new(img.width(), img.height(), img.into_raw())
+    crate::sample::decode_rgb(key, bytes)
 }
 
 impl Dataset for WiderFace {
@@ -171,6 +166,7 @@ impl Dataset for WiderFace {
             image,
             boxes: r.boxes.clone(),
             box_attrs,
+            keypoints: Vec::new(), // WIDER Face annotates boxes only
         })
     }
 }
