@@ -9,6 +9,7 @@
 
 pub mod params;
 pub mod stack;
+pub mod timing;
 
 pub use params::{Camera, LATENT_DIMS, Lens, Operator, OperatorContext, StyleParams, Window};
 pub use stack::Stack;

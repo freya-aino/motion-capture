@@ -14,7 +14,13 @@ use crate::params::{Operator, OperatorContext, StyleParams, Window};
 /// then pose exaggeration, then arc smoothing to take the jitter back out of what exaggeration
 /// amplified, and the deformation channels last because they are read from the final motion.
 pub fn procedural_operators() -> Vec<Box<dyn Operator>> {
-    vec![]
+    vec![
+        Box::new(crate::timing::TimeWarp),
+        Box::new(crate::timing::Ease),
+        Box::new(crate::timing::Hold),
+        Box::new(crate::timing::Anticipation),
+        Box::new(crate::timing::FollowThrough),
+    ]
 }
 
 /// An ordered stack of style operators.
@@ -100,6 +106,7 @@ mod tests {
         let rig = Rig::canonical();
         let ctx = OperatorContext::new(&rig, 1.0 / 60.0);
         let n = procedural_operators().len();
+        assert!(n > 0, "the procedural stack must not be empty");
         for seed in 0..20u64 {
             let input = random_window(&rig, &mut Lcg(seed * 977 + 1), 9);
             for mask in 0..(1u32 << n) {
