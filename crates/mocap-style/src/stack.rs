@@ -20,6 +20,7 @@ pub fn procedural_operators() -> Vec<Box<dyn Operator>> {
         Box::new(crate::timing::Hold),
         Box::new(crate::timing::Anticipation),
         Box::new(crate::timing::FollowThrough),
+        Box::new(crate::exaggerate::Exaggerate::default()),
     ]
 }
 
