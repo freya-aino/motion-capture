@@ -452,6 +452,323 @@ mod tests {
         }
     }
 
+    /// Clip with no face weights and no deformation channels.
+    fn plain_frames(rig: &Rig, n: usize) -> Vec<PoseFrame> {
+        frames(rig, n)
+            .into_iter()
+            .map(|mut f| {
+                f.pose.face.clear();
+                f.pose.channels.clear();
+                f.face_set = None;
+                f
+            })
+            .collect()
+    }
+
+    /// The three `.glb` chunks: the JSON bytes as written (padding included) and the BIN
+    /// bytes, after checking the container's own framing.
+    fn chunks(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        assert_eq!(&bytes[..4], b"glTF");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize,
+            bytes.len(),
+            "the header's total length must be the file's length"
+        );
+        let jlen = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[16..20], b"JSON");
+        let json = bytes[20..20 + jlen].to_vec();
+        let rest = &bytes[20 + jlen..];
+        let blen = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        assert_eq!(&rest[4..8], b"BIN\0");
+        assert_eq!(rest.len(), 8 + blen, "nothing may follow the BIN chunk");
+        (json, rest[8..].to_vec())
+    }
+
+    fn rigid_from_mat4(m: &[f32]) -> Rigid {
+        let mut r = [[0.0f32; 3]; 3];
+        for c in 0..3 {
+            for row in 0..3 {
+                r[row][c] = m[4 * c + row];
+            }
+        }
+        Rigid::new(Quat::from_matrix(r), [m[12], m[13], m[14]])
+    }
+
+    fn channels_of<'a>(doc: &'a Value, path: &str) -> Vec<&'a Value> {
+        doc["animations"][0]["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["target"]["path"] == path)
+            .collect()
+    }
+
+    /// Both chunks are padded to four bytes -- JSON with spaces, BIN with zeros -- and every
+    /// buffer view stays four-byte aligned inside the buffer the header declares.
+    #[test]
+    fn glb_chunks_and_buffer_views_are_four_byte_aligned() {
+        let rig = Rig::canonical();
+        let mut padded = 0;
+        // Several clip lengths, so the JSON length lands on every residue mod 4.
+        for n in 1..=6 {
+            let bytes = clip_glb(&rig, &frames(&rig, n), "take").unwrap();
+            let (json, bin) = chunks(&bytes);
+            assert!(
+                json.len().is_multiple_of(4),
+                "{n} frames: JSON chunk length"
+            );
+            assert!(bin.len().is_multiple_of(4), "{n} frames: BIN chunk length");
+            let trailing = json.len() - (json.iter().rposition(|b| *b != b' ').unwrap() + 1);
+            assert!(trailing < 4, "{n} frames: {trailing} bytes of JSON padding");
+            if trailing > 0 {
+                padded += 1;
+                assert!(
+                    json[json.len() - trailing..].iter().all(|b| *b == b' '),
+                    "{n} frames: JSON must be padded with spaces"
+                );
+            }
+            let doc: Value = serde_json::from_slice(&json).expect("the padding stays valid JSON");
+            assert_eq!(
+                doc["buffers"][0]["byteLength"].as_u64().unwrap() as usize,
+                bin.len(),
+                "{n} frames: the declared buffer length"
+            );
+            let mut end = 0;
+            for (i, v) in doc["bufferViews"].as_array().unwrap().iter().enumerate() {
+                let off = v["byteOffset"].as_u64().unwrap() as usize;
+                let len = v["byteLength"].as_u64().unwrap() as usize;
+                assert!(off.is_multiple_of(4), "{n} frames: view {i} offset {off}");
+                assert!(len.is_multiple_of(4), "{n} frames: view {i} length {len}");
+                assert!(off >= end, "{n} frames: view {i} overlaps the one before");
+                assert!(
+                    off + len <= bin.len(),
+                    "{n} frames: view {i} runs past the buffer"
+                );
+                assert_eq!(v["buffer"], 0);
+                end = off + len;
+            }
+            // Every accessor's element count agrees with the bytes behind it.
+            for (i, a) in doc["accessors"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(a["componentType"], 5126, "accessor {i} is not f32");
+                let comps = match a["type"].as_str().unwrap() {
+                    "SCALAR" => 1,
+                    "VEC3" => 3,
+                    "VEC4" => 4,
+                    "MAT4" => 16,
+                    other => panic!("accessor {i} has type {other}"),
+                };
+                let view = &doc["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
+                assert_eq!(
+                    a["count"].as_u64().unwrap() as usize * comps * 4,
+                    view["byteLength"].as_u64().unwrap() as usize,
+                    "{n} frames: accessor {i} count does not match its view"
+                );
+            }
+        }
+        assert!(
+            padded > 0,
+            "no clip length needed JSON padding, so it was never exercised"
+        );
+    }
+
+    /// The JSON document says what a consumer needs: one scene, one skin over the exported
+    /// bones with inverse bind matrices that really invert the rest pose, and one named
+    /// animation whose time accessor carries the `min`/`max` glTF requires.
+    #[test]
+    fn the_json_document_declares_the_scene_skin_and_animation() {
+        let rig = Rig::canonical();
+        let fr = frames(&rig, 4);
+        let (doc, bin) = read_glb(&clip_glb(&rig, &fr, "walk").unwrap()).unwrap();
+        assert_eq!(doc["asset"]["version"], "2.0");
+        assert_eq!(doc["asset"]["generator"], "mocap-io");
+        assert_eq!(doc["scene"], 0);
+        assert_eq!(doc["scenes"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            doc["scenes"][0]["nodes"][0], 0,
+            "the scene starts at `root`"
+        );
+
+        let skin = &doc["skins"][0];
+        assert_eq!(doc["skins"].as_array().unwrap().len(), 1);
+        assert_eq!(skin["skeleton"], 0);
+        assert_eq!(
+            serde_json::from_value::<Vec<usize>>(skin["joints"].clone()).unwrap(),
+            (0..=rig.len()).collect::<Vec<_>>()
+        );
+        let ibm_acc = skin["inverseBindMatrices"].as_u64().unwrap() as usize;
+        assert_eq!(doc["accessors"][ibm_acc]["type"], "MAT4");
+        assert_eq!(
+            doc["accessors"][ibm_acc]["count"].as_u64().unwrap() as usize,
+            rig.len() + 1
+        );
+        let ibm = accessor_floats(&doc, &bin, ibm_acc);
+        let rest = fk(&rig, &mocap_rig::rest_pose(&rig));
+        for j in 0..rig.len() {
+            let got = rigid_from_mat4(&ibm[16 * (j + 1)..16 * (j + 2)]);
+            let want = rest.frame(j).inverse();
+            let name = &rig.joints[j].name;
+            assert!(distance(got.translation, want.translation) < 1e-5, "{name}");
+            assert!(got.rotation.angle_to(want.rotation) < 2e-3, "{name}");
+        }
+
+        let anim = &doc["animations"][0];
+        assert_eq!(doc["animations"].as_array().unwrap().len(), 1);
+        assert_eq!(anim["name"], "walk");
+        // All samplers share one time accessor, which is the only one with min/max bounds.
+        let inputs: std::collections::BTreeSet<u64> = anim["samplers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["input"].as_u64().unwrap())
+            .collect();
+        assert_eq!(inputs.len(), 1, "one shared time accessor");
+        let input = *inputs.iter().next().unwrap() as usize;
+        assert_eq!(doc["accessors"][input]["type"], "SCALAR");
+        assert!(doc["accessors"][input]["min"].is_array());
+        assert!(doc["accessors"][input]["max"].is_array());
+        for s in anim["samplers"].as_array().unwrap() {
+            assert_eq!(s["interpolation"], "LINEAR");
+            let out = s["output"].as_u64().unwrap() as usize;
+            assert!(
+                doc["accessors"][out]["min"].is_null(),
+                "animation outputs need no bounds"
+            );
+        }
+    }
+
+    /// Only the 55 deform bones and the `root` system bone leave the daemon: no IK target,
+    /// pole or other system bone is in the file.
+    #[test]
+    fn only_the_deform_bones_and_root_are_exported() {
+        let rig = Rig::canonical();
+        let (doc, _) = read_glb(&clip_glb(&rig, &frames(&rig, 2), "t").unwrap()).unwrap();
+        let nodes = doc["nodes"].as_array().unwrap();
+        let names: Vec<&str> = nodes.iter().map(|n| n["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names[..=rig.len()],
+            rig.exported_names(),
+            "the skeleton must be exactly `root` plus the deform bones"
+        );
+        // The only other node is the face placeholder.
+        assert_eq!(names.len(), rig.len() + 2);
+        assert_eq!(names[rig.len() + 1], "face");
+        for s in &rig.system {
+            if !s.exported {
+                assert!(
+                    !names.contains(&s.name.as_str()),
+                    "system bone {} must not be exported",
+                    s.name
+                );
+            }
+        }
+        // Every bone node is a skin joint, and `root` is the only node without a parent.
+        let mut children: Vec<usize> = vec![];
+        for n in nodes {
+            if let Some(cs) = n["children"].as_array() {
+                children.extend(cs.iter().map(|c| c.as_u64().unwrap() as usize));
+            }
+        }
+        for (j, name) in names.iter().enumerate().take(rig.len() + 1).skip(1) {
+            assert_eq!(
+                children.iter().filter(|&&c| c == j).count(),
+                1,
+                "{name} must have exactly one parent"
+            );
+        }
+        assert!(!children.contains(&0), "`root` must have no parent");
+    }
+
+    /// Morph targets are named from the frame's face set, with an indexed fallback when the
+    /// set is unknown or the wrong length, and a clip with no face weights has no mesh.
+    #[test]
+    fn morph_target_names_come_from_the_face_set_with_an_indexed_fallback() {
+        let rig = Rig::canonical();
+        let fr = frames(&rig, 3);
+        let (doc, _) = read_glb(&clip_glb(&rig, &fr, "t").unwrap()).unwrap();
+        let mesh = &doc["meshes"][0];
+        assert_eq!(doc["meshes"].as_array().unwrap().len(), 1);
+        assert_eq!(mesh["name"], "face");
+        assert_eq!(
+            serde_json::from_value::<Vec<String>>(mesh["extras"]["targetNames"].clone()).unwrap(),
+            mocap_core::topology::ARKIT52_NAMES
+        );
+        assert_eq!(
+            mesh["primitives"][0]["targets"].as_array().unwrap().len(),
+            52
+        );
+        assert_eq!(mesh["weights"].as_array().unwrap(), &vec![json!(0.0); 52]);
+        assert_eq!(channels_of(&doc, "weights").len(), 1);
+
+        // An unknown face set falls back to indices, and so does a length mismatch.
+        for set in [Some("not_a_face_set"), None, Some("arkit52")] {
+            let mut fr = frames(&rig, 2);
+            for f in &mut fr {
+                f.face_set = set.map(str::to_string);
+                if set == Some("arkit52") {
+                    f.pose.face.truncate(51); // the right set, the wrong length
+                }
+            }
+            let (doc, _) = read_glb(&clip_glb(&rig, &fr, "t").unwrap()).unwrap();
+            let names: Vec<String> =
+                serde_json::from_value(doc["meshes"][0]["extras"]["targetNames"].clone()).unwrap();
+            assert_eq!(names[0], "shape_0", "face set {set:?}");
+            assert_eq!(names.len(), if set == Some("arkit52") { 51 } else { 52 });
+        }
+
+        // No face weights at all: no mesh, and the scene holds only the skeleton.
+        let (doc, _) = read_glb(&clip_glb(&rig, &plain_frames(&rig, 3), "t").unwrap()).unwrap();
+        assert!(doc["meshes"].is_null(), "an empty face needs no mesh");
+        assert_eq!(
+            serde_json::from_value::<Vec<usize>>(doc["scenes"][0]["nodes"].clone()).unwrap(),
+            vec![0]
+        );
+        assert_eq!(doc["nodes"].as_array().unwrap().len(), rig.len() + 1);
+        assert!(channels_of(&doc, "weights").is_empty());
+    }
+
+    /// Bone scale is written only when the pose carries deformation channels, and only for
+    /// the bones those channels actually scale.
+    #[test]
+    fn bone_scale_appears_only_with_deformation_channels() {
+        let rig = Rig::canonical();
+        let (doc, _) = read_glb(&clip_glb(&rig, &plain_frames(&rig, 3), "t").unwrap()).unwrap();
+        assert!(
+            channels_of(&doc, "scale").is_empty(),
+            "no channels means no scale"
+        );
+
+        // One stretch channel on the head: one scale channel, carrying `bone_scales`.
+        let mut fr = plain_frames(&rig, 3);
+        fr[2].pose.channels.insert("stretch_head".into(), 0.2);
+        let (doc, bin) = read_glb(&clip_glb(&rig, &fr, "t").unwrap()).unwrap();
+        let scales = channels_of(&doc, "scale");
+        assert_eq!(scales.len(), 1);
+        let head = rig.idx("head");
+        assert_eq!(
+            scales[0]["target"]["node"].as_u64().unwrap() as usize,
+            head + 1
+        );
+        let sampler =
+            &doc["animations"][0]["samplers"][scales[0]["sampler"].as_u64().unwrap() as usize];
+        let data = accessor_floats(&doc, &bin, sampler["output"].as_u64().unwrap() as usize);
+        assert_eq!(data.len(), 3 * fr.len(), "a key per frame");
+        for (f, frame) in fr.iter().enumerate() {
+            let want = bone_scales(&rig, &frame.pose)[head];
+            assert!(
+                distance(data[3 * f..3 * f + 3].try_into().unwrap(), want) < 1e-6,
+                "frame {f} head scale"
+            );
+        }
+        // The unstretched frames really are at unit scale, so the channel is not constant.
+        assert_eq!(&data[..3], &[1.0, 1.0, 1.0]);
+        // Frame 2 is the stretched one; the bone axis is local Y.
+        assert!(
+            data[3 * 2 + 1] > 1.1,
+            "the stretched frame must scale along the bone"
+        );
+    }
+
     #[test]
     fn rejects_empty_and_misshapen_clips() {
         let rig = Rig::canonical();
