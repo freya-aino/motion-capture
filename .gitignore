@@ -15,3 +15,6 @@ dataset_embeddings/
 # rust
 target/
 config/local.toml
+
+# Agent worktrees and session scratch.
+.claude/
