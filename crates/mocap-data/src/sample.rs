@@ -93,7 +93,80 @@ impl BBox {
     }
 }
 
+/// Whether a landmark was annotated, and if so whether it is visible. The three states are
+/// COCO's `v` field; datasets with only a two-state flag use [`Absent`](Visibility::Absent)
+/// and [`Visible`](Visibility::Visible).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Visibility {
+    /// Not annotated: the coordinates carry no information (COCO `v = 0`).
+    #[default]
+    Absent,
+    /// Annotated but occluded or outside the image (COCO `v = 1`).
+    Occluded,
+    /// Annotated and visible (COCO `v = 2`).
+    Visible,
+}
+
+impl Visibility {
+    /// COCO's keypoint visibility flag.
+    pub fn from_coco(v: f32) -> Result<Visibility, DataError> {
+        match v {
+            _ if v == 0.0 => Ok(Visibility::Absent),
+            _ if v == 1.0 => Ok(Visibility::Occluded),
+            _ if v == 2.0 => Ok(Visibility::Visible),
+            _ => Err(DataError::Parse {
+                what: "keypoint visibility".into(),
+                msg: format!("expected 0, 1 or 2, got {v}"),
+            }),
+        }
+    }
+
+    /// True unless the point is unannotated, i.e. the coordinates mean something.
+    pub fn is_labelled(self) -> bool {
+        self != Visibility::Absent
+    }
+}
+
+/// A 2D landmark in the same units as the enclosing [`Sample`]'s boxes (pixels).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Keypoint {
+    pub x: f32,
+    pub y: f32,
+    pub visibility: Visibility,
+}
+
+impl Keypoint {
+    pub fn new(x: f32, y: f32, visibility: Visibility) -> Keypoint {
+        Keypoint { x, y, visibility }
+    }
+
+    /// The tight box around the labelled points, or `None` if none are labelled. Several
+    /// datasets (MPII) ship no box and are expected to derive one this way.
+    pub fn bounds(points: &[Keypoint]) -> Option<BBox> {
+        let mut it = points.iter().filter(|k| k.visibility.is_labelled());
+        let first = it.next()?;
+        let mut b = BBox {
+            x0: first.x,
+            y0: first.y,
+            x1: first.x,
+            y1: first.y,
+        };
+        for k in it {
+            b.x0 = b.x0.min(k.x);
+            b.y0 = b.y0.min(k.y);
+            b.x1 = b.x1.max(k.x);
+            b.y1 = b.y1.max(k.y);
+        }
+        Some(b)
+    }
+}
+
 /// A decoded dataset item in its original units (pixel coordinates).
+///
+/// Note that [`Preprocess`](crate::transform::Preprocess) currently carries `boxes` into an
+/// [`Example`] but **not** `keypoints`: normalising landmarks is easy, but flipping them under
+/// `hflip` augmentation needs a per-dataset left/right index map that does not exist yet. Until
+/// then, keypoints are available on the raw sample only.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sample {
     pub id: String,
@@ -101,6 +174,22 @@ pub struct Sample {
     pub boxes: Vec<BBox>,
     /// Per-box integer attributes by name; each vector has one entry per box.
     pub box_attrs: BTreeMap<String, Vec<u8>>,
+    /// Landmarks, one row per entry in `boxes` (empty if the dataset has none). Rows need not
+    /// all have the same length when a dataset annotates several landmark sets.
+    pub keypoints: Vec<Vec<Keypoint>>,
+}
+
+impl Sample {
+    /// An image with no annotations yet; fields are filled in by the reader.
+    pub fn new(id: impl Into<String>, image: ImageBuf) -> Sample {
+        Sample {
+            id: id.into(),
+            image,
+            boxes: Vec::new(),
+            box_attrs: BTreeMap::new(),
+            keypoints: Vec::new(),
+        }
+    }
 }
 
 /// A model-ready item: CHW `f32` image in `[0, 1]` and boxes normalised to `[0, 1]` (xyxy),
@@ -136,6 +225,39 @@ mod tests {
         let a = BBox::from_xywh(0.0, 0.0, 1.0, 1.0);
         assert_eq!(a.iou(BBox::from_xywh(5.0, 5.0, 1.0, 1.0)), 0.0);
         assert_eq!(BBox::default().iou(BBox::default()), 0.0);
+    }
+
+    #[test]
+    fn keypoint_bounds_ignore_unlabelled_points() {
+        let pts = vec![
+            Keypoint::new(10.0, 20.0, Visibility::Visible),
+            Keypoint::new(0.0, 0.0, Visibility::Absent),
+            Keypoint::new(4.0, 30.0, Visibility::Occluded),
+        ];
+        assert_eq!(
+            Keypoint::bounds(&pts),
+            Some(BBox {
+                x0: 4.0,
+                y0: 20.0,
+                x1: 10.0,
+                y1: 30.0
+            })
+        );
+        assert_eq!(Keypoint::bounds(&[]), None);
+        assert_eq!(
+            Keypoint::bounds(&[Keypoint::new(1.0, 1.0, Visibility::Absent)]),
+            None
+        );
+    }
+
+    #[test]
+    fn coco_visibility_flag_is_range_checked() {
+        assert_eq!(Visibility::from_coco(0.0).unwrap(), Visibility::Absent);
+        assert_eq!(Visibility::from_coco(1.0).unwrap(), Visibility::Occluded);
+        assert_eq!(Visibility::from_coco(2.0).unwrap(), Visibility::Visible);
+        assert!(Visibility::from_coco(3.0).is_err());
+        assert!(Visibility::from_coco(-1.0).is_err());
+        assert!(Visibility::from_coco(0.5).is_err());
     }
 
     #[test]

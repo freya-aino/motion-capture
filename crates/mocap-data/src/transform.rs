@@ -131,6 +131,7 @@ mod tests {
             image: ImageBuf::filled(40, 20, [255, 0, 128]),
             boxes: vec![BBox::from_xywh(10.0, 5.0, 20.0, 10.0)],
             box_attrs: BTreeMap::new(),
+            keypoints: Vec::new(),
         }
     }
 
