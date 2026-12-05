@@ -47,9 +47,17 @@ impl Pose {
             .zip(&other.face)
             .map(|(a, b)| a + (b - a) * t)
             .collect();
-        let mut channels = self.channels.clone();
-        for (k, b) in &other.channels {
+        // Over the union of both key sets, treating an absent channel as 0 (its rest value) on
+        // either side. Taking only `other`'s keys would carry a channel present on the left but
+        // dropped on the right through at full value, so `a.interpolate(&b, 1.0)` would not be
+        // `b` and a channel the upstream stage stops writing would never fade back to rest.
+        let mut channels = BTreeMap::new();
+        for k in self.channels.keys().chain(other.channels.keys()) {
+            if channels.contains_key(k) {
+                continue;
+            }
             let a = self.channels.get(k).copied().unwrap_or(0.0);
+            let b = other.channels.get(k).copied().unwrap_or(0.0);
             channels.insert(k.clone(), a + (b - a) * t);
         }
         Pose {

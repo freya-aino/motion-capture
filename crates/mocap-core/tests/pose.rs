@@ -229,24 +229,22 @@ fn a_channel_only_on_the_right_is_lerped_up_from_zero() {
 /// absent channel as 0, so the two sides disagree. Fixing it means lerping towards 0 for keys
 /// only `self` has. Reported rather than changed, since `src/pose.rs` is frozen this wave.
 #[test]
-fn a_channel_only_on_the_left_is_not_lerped_down_to_zero_known_asymmetry() {
+fn channels_interpolate_over_the_union_of_both_sides() {
     let mut a = Pose::rest(1, [0.0; 3]);
     a.channels.insert("squash".into(), 1.0);
     let b = Pose::rest(1, [0.0; 3]);
 
-    assert_eq!(
-        a.interpolate(&b, 1.0).channels["squash"],
-        1.0,
-        "current behaviour: the left-only channel is held, not faded out"
-    );
-    assert_eq!(a.interpolate(&b, 0.5).channels["squash"], 1.0);
+    // A channel present on one side only is treated as 0 (its rest value) on the other, so it
+    // fades rather than being held. This used to hold the left-only channel at full value,
+    // which meant a deformation channel the upstream stage stopped writing stayed frozen in
+    // EngineResampler's output forever instead of returning to rest.
+    assert_eq!(a.interpolate(&b, 1.0).channels["squash"], 0.0);
+    assert_eq!(a.interpolate(&b, 0.5).channels["squash"], 0.5);
+    assert_eq!(a.interpolate(&b, 0.0).channels["squash"], 1.0);
 
-    // Consequence: the two directions disagree. Interpolating the same pair the other way
-    // round *does* fade the channel, so `a.interpolate(&b, t)` and `b.interpolate(&a, 1 - t)`
-    // are different poses.
+    // And the two directions now agree.
     assert_eq!(b.interpolate(&a, 1.0).channels["squash"], 1.0);
-    assert_eq!(b.interpolate(&a, 0.5).channels["squash"], 0.5);
-    assert_ne!(
+    assert_eq!(
         a.interpolate(&b, 0.5).channels["squash"],
         b.interpolate(&a, 0.5).channels["squash"],
         "channel interpolation must not depend on argument order"
