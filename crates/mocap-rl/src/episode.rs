@@ -9,7 +9,7 @@
 
 use crate::clips::Clip;
 use crate::reward::rotation_error;
-use mocap_core::math::{Quat, distance, scale, sub};
+use mocap_core::math::{Quat, distance, scale};
 use mocap_physics::{Body, BodyState, FallOptions, fallen};
 
 /// Why an episode ended.
@@ -85,7 +85,11 @@ pub fn terminated(
         let n = body.joints.len().max(1) as f32;
         let mut sum = 0.0f32;
         for a in &body.joints {
-            let have = state.rotations.get(a.joint).copied().unwrap_or(Quat::IDENTITY);
+            let have = state
+                .rotations
+                .get(a.joint)
+                .copied()
+                .unwrap_or(Quat::IDENTITY);
             let want = p.rotations.get(a.joint).copied().unwrap_or(Quat::IDENTITY);
             sum += rotation_error(have, want);
         }
@@ -122,7 +126,10 @@ pub fn reference_state(clip: &Clip, i: usize, body: &Body) -> BodyState {
     let (a, b, span) = central(clip, i);
     let p = (rest_local * clip.frames[a].rotations[0]).normalized();
     let q = (rest_local * clip.frames[b].rotations[0]).normalized();
-    let d = (q * p.inverse()).normalized().canonical().to_rotation_vector();
+    let d = (q * p.inverse())
+        .normalized()
+        .canonical()
+        .to_rotation_vector();
     s.root_angular = scale(d, 1.0 / (span as f32 * clip.dt()));
     s.joint_velocity[0] = [0.0; 3];
     s.time = f64::from(clip.index(i) as f32 * clip.dt());
@@ -152,6 +159,7 @@ fn central(clip: &Clip, i: usize) -> (usize, usize, usize) {
 mod tests {
     use super::*;
     use crate::clips::{grounded_rest, stand};
+    use mocap_core::math::sub;
     use mocap_core::pose::Pose;
 
     #[test]
@@ -185,8 +193,8 @@ mod tests {
         let t = Termination::default();
         let pose = grounded_rest(&body.rig);
         let mut state = BodyState::from_pose(&body, &pose);
-        let world = Quat::from_rotation_vector([t.fall.max_tilt + 0.3, 0.0, 0.0])
-            * state.root.rotation;
+        let world =
+            Quat::from_rotation_vector([t.fall.max_tilt + 0.3, 0.0, 0.0]) * state.root.rotation;
         state.set_root_world(&body, world);
         assert_eq!(
             terminated(&body, &state, Some(&pose), 0, &t),
@@ -275,10 +283,17 @@ mod tests {
         let s = reference_state(&clip, i, &body);
         // The independent central difference, computed here rather than reused from `Clip`.
         let want_root = scale(
-            sub(clip.frames[i + 1].root_position, clip.frames[i - 1].root_position),
+            sub(
+                clip.frames[i + 1].root_position,
+                clip.frames[i - 1].root_position,
+            ),
             1.0 / (2.0 * dt),
         );
-        assert!(distance(s.root_velocity, want_root) < 1e-5, "{:?}", s.root_velocity);
+        assert!(
+            distance(s.root_velocity, want_root) < 1e-5,
+            "{:?}",
+            s.root_velocity
+        );
         let want_omega = scale(
             (clip.frames[i + 1].rotations[j] * clip.frames[i - 1].rotations[j].inverse())
                 .normalized()

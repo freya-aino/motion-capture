@@ -24,6 +24,8 @@
 //! - [`metrics`]: the evaluation harness.
 
 pub mod action;
+pub mod clips;
+pub mod episode;
 pub mod obs;
 pub mod reward;
 

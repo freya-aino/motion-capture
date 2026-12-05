@@ -38,7 +38,11 @@ impl Clip {
 
     /// Seconds per frame.
     pub fn dt(&self) -> f32 {
-        if self.fps > 0.0 { 1.0 / self.fps } else { 1.0 / 30.0 }
+        if self.fps > 0.0 {
+            1.0 / self.fps
+        } else {
+            1.0 / 30.0
+        }
     }
 
     /// The pose at frame `i`: wrapped for a periodic clip, clamped to the last frame
@@ -51,11 +55,7 @@ impl Clip {
     pub fn index(&self, i: usize) -> usize {
         let n = self.frames.len();
         assert!(n > 0, "an empty clip has no frames");
-        if self.periodic {
-            i % n
-        } else {
-            i.min(n - 1)
-        }
+        if self.periodic { i % n } else { i.min(n - 1) }
     }
 
     /// Contact flags at frame `i`, all clear when the clip carries none.
@@ -79,7 +79,10 @@ impl Clip {
             .map(|j| {
                 let p = prev.rotations.get(j).copied().unwrap_or(Quat::IDENTITY);
                 let q = next.rotations.get(j).copied().unwrap_or(Quat::IDENTITY);
-                let d = (q * p.inverse()).normalized().canonical().to_rotation_vector();
+                let d = (q * p.inverse())
+                    .normalized()
+                    .canonical()
+                    .to_rotation_vector();
                 mocap_core::math::scale(d, 1.0 / (span as f32 * dt))
             })
             .collect()
@@ -88,10 +91,7 @@ impl Clip {
     /// Central-difference root linear velocity at frame `i`, m/s.
     pub fn root_velocity(&self, i: usize) -> Vec3 {
         let (a, b, span) = self.window(i);
-        let d = mocap_core::math::sub(
-            self.frames[b].root_position,
-            self.frames[a].root_position,
-        );
+        let d = mocap_core::math::sub(self.frames[b].root_position, self.frames[a].root_position);
         mocap_core::math::scale(d, 1.0 / (span as f32 * self.dt()))
     }
 
