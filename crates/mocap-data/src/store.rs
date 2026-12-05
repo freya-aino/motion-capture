@@ -10,10 +10,61 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
+/// Largest key an implementation must accept; the S3 object-key limit.
+pub const MAX_KEY_LEN: usize = 1024;
+
+/// The key syntax every [`ObjectStore`] accepts, chosen as the intersection of what S3 and a
+/// POSIX directory tree can both represent, so the same keys work against every backend:
+///
+/// * non-empty and at most [`MAX_KEY_LEN`] bytes;
+/// * `/`-separated segments, none of them empty (no leading or trailing `/`, no `//`);
+/// * no `.` or `..` segment, no NUL, and no `\` (a path separator on Windows).
+///
+/// Anything else is rejected with [`DataError::Store`] *before* the backend is touched, so an
+/// invalid key fails the same way everywhere instead of backend-specifically.
+pub fn validate_key(key: &str) -> Result<(), DataError> {
+    let bad = |why: &str| Err(DataError::Store(format!("invalid key `{key}`: {why}")));
+    if key.is_empty() {
+        return bad("empty");
+    }
+    if key.len() > MAX_KEY_LEN {
+        return bad("longer than 1024 bytes");
+    }
+    if key.contains('\0') {
+        return bad("contains NUL");
+    }
+    if key.contains('\\') {
+        return bad("contains a backslash");
+    }
+    for seg in key.split('/') {
+        match seg {
+            "" => return bad("empty path segment"),
+            "." | ".." => return bad("`.` or `..` path segment"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Like [`validate_key`] but for a `list` prefix, which need not be a whole key: it may be
+/// empty (list everything) and may end in `/`.
+pub fn validate_prefix(prefix: &str) -> Result<(), DataError> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    validate_key(prefix.strip_suffix('/').unwrap_or(prefix))
+}
+
+/// Keyed blob storage. The exact contract is pinned down by
+/// [`check_object_store`](crate::conformance::check_object_store), which every implementation
+/// must satisfy — read that before writing a new backend.
 pub trait ObjectStore: Send + Sync {
+    /// The object's bytes, or [`DataError::NotFound`] if the key was never written.
     fn get(&self, key: &str) -> Result<Vec<u8>, DataError>;
+    /// Write (or overwrite) the object. An empty value is a legal object.
     fn put(&self, key: &str, bytes: &[u8]) -> Result<(), DataError>;
-    /// Keys starting with `prefix`, sorted.
+    /// Keys starting with `prefix`, in ascending byte order. The prefix is matched as a plain
+    /// string, not as a path, so it need not end at a segment boundary.
     fn list(&self, prefix: &str) -> Result<Vec<String>, DataError>;
 }
 
@@ -31,6 +82,7 @@ impl MemoryStore {
 
 impl ObjectStore for MemoryStore {
     fn get(&self, key: &str) -> Result<Vec<u8>, DataError> {
+        validate_key(key)?;
         self.objects
             .read()
             .unwrap()
@@ -40,6 +92,7 @@ impl ObjectStore for MemoryStore {
     }
 
     fn put(&self, key: &str, bytes: &[u8]) -> Result<(), DataError> {
+        validate_key(key)?;
         self.objects
             .write()
             .unwrap()
@@ -48,6 +101,7 @@ impl ObjectStore for MemoryStore {
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>, DataError> {
+        validate_prefix(prefix)?;
         Ok(self
             .objects
             .read()
@@ -70,6 +124,7 @@ impl LocalStore {
     }
 
     fn path(&self, key: &str) -> Result<PathBuf, DataError> {
+        validate_key(key)?;
         let p = Path::new(key);
         if p.components().any(|c| !matches!(c, Component::Normal(_))) {
             return Err(DataError::Store(format!("invalid key: {key}")));
@@ -80,7 +135,13 @@ impl LocalStore {
 
 impl ObjectStore for LocalStore {
     fn get(&self, key: &str) -> Result<Vec<u8>, DataError> {
-        std::fs::read(self.path(key)?).map_err(|e| match e.kind() {
+        let path = self.path(key)?;
+        // A key that happens to name a directory (because other keys live under it) is not an
+        // object: the contract calls for `NotFound`, not a platform-specific i/o error.
+        if path.is_dir() {
+            return Err(DataError::NotFound(key.into()));
+        }
+        std::fs::read(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => DataError::NotFound(key.into()),
             _ => DataError::Io {
                 key: key.into(),
@@ -115,6 +176,7 @@ impl ObjectStore for LocalStore {
             }
             Ok(())
         }
+        validate_prefix(prefix)?;
         let mut out = Vec::new();
         if self.root.exists() {
             walk(&self.root, &self.root, &mut out).map_err(|e| DataError::Io {
@@ -144,6 +206,46 @@ mod tests {
     #[test]
     fn memory_store_roundtrip() {
         exercise(&MemoryStore::new());
+    }
+
+    #[test]
+    fn key_syntax_is_rejected_before_the_backend_is_touched() {
+        for bad in [
+            "",
+            "/lead",
+            "trail/",
+            "a//b",
+            "a/../b",
+            "a/./b",
+            "back\\slash",
+            "nul\0byte",
+            &"x".repeat(MAX_KEY_LEN + 1),
+        ] {
+            assert!(
+                matches!(validate_key(bad), Err(DataError::Store(_))),
+                "{bad:?} should be rejected"
+            );
+        }
+        for good in [
+            "a",
+            "a/b/c",
+            "a b.txt",
+            "a..b",
+            ".hidden",
+            "ü/ß",
+            &"x".repeat(MAX_KEY_LEN),
+        ] {
+            assert!(validate_key(good).is_ok(), "{good:?} should be accepted");
+        }
+    }
+
+    #[test]
+    fn list_prefix_may_be_empty_or_end_in_a_slash() {
+        assert!(validate_prefix("").is_ok());
+        assert!(validate_prefix("a/b/").is_ok());
+        assert!(validate_prefix("a/b").is_ok());
+        assert!(validate_prefix("/a").is_err());
+        assert!(validate_prefix("a//").is_err());
     }
 
     #[test]

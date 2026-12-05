@@ -7,6 +7,7 @@
 
 pub mod augment;
 pub mod batch;
+pub mod conformance;
 pub mod dataset;
 pub mod error;
 pub mod rng;
