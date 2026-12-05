@@ -1,0 +1,210 @@
+"""A mock daemon that speaks the real byte format, for the client tests.
+
+It is deliberately byte-level: it frames with the same little-endian 4-byte prefix and encodes
+with this package's CBOR codec, so a test failure means the client and `mocap-core/src/wire.rs`
+disagree, not that a Python stub drifted.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import tempfile
+import threading
+import uuid
+from typing import Any, Callable
+
+from mocap_blender import protocol, wire
+
+__all__ = ["MockDaemon"]
+
+SERVER_NAME = "mocap-daemon 0.1.0"
+CAPABILITIES = [
+    "frames",
+    "poses",
+    "engine",
+    "governor",
+    "takes",
+    "bvh",
+    "gltf",
+    "bake",
+    "accepts_3d_only",
+]
+
+
+class MockDaemon:
+    """One-connection daemon stand-in.
+
+    Parameters
+    ----------
+    protocol_version:
+        Version sent in `Welcome`. Use a different major number to exercise the mismatch path.
+    refuse:
+        When set, answer `Hello` with `ServerMessage::Refused { reason }` instead.
+    handler:
+        ``handler(daemon, message)`` called for each decoded `ClientMessage` after the
+        handshake. Use `daemon.send` / `daemon.send_bytes` to answer.
+    unix:
+        Listen on a Unix domain socket (the default). Otherwise TCP on loopback.
+    chunk_size:
+        Split every outgoing write into pieces this big, to prove the client reassembles frames.
+    """
+
+    def __init__(
+        self,
+        protocol_version: tuple[int, int] = protocol.PROTOCOL_VERSION,
+        refuse: str | None = None,
+        handler: Callable[["MockDaemon", Any], None] | None = None,
+        unix: bool = True,
+        chunk_size: int | None = None,
+    ) -> None:
+        self.protocol_version = protocol_version
+        self.refuse = refuse
+        self.handler = handler
+        self.chunk_size = chunk_size
+        self.received: list[Any] = []
+        self.hello: Any = None
+        self._conn: socket.socket | None = None
+        self._send_lock = threading.Lock()
+        self._stop = threading.Event()
+        self.ready = threading.Event()
+        #: Set once the handshake has been answered.
+        self.handshaked = threading.Event()
+
+        if unix:
+            self.socket_path = os.path.join(
+                tempfile.gettempdir(), f"mocap-mock-{uuid.uuid4().hex[:12]}.sock"
+            )
+            self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._listener.bind(self.socket_path)
+            self.address = None
+        else:
+            self.socket_path = None
+            self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._listener.bind(("127.0.0.1", 0))
+            self.address = self._listener.getsockname()
+        self._listener.listen(1)
+        self._listener.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, name="mock-daemon", daemon=True)
+
+    # -- lifecycle --------------------------------------------------------------------
+
+    def start(self) -> "MockDaemon":
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=3.0)
+        for sock in (self._conn, self._listener):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        if self.socket_path and os.path.exists(self.socket_path):
+            os.unlink(self.socket_path)
+
+    def __enter__(self) -> "MockDaemon":
+        return self.start()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stop()
+
+    # -- writing ----------------------------------------------------------------------
+
+    def send(self, message: Any) -> None:
+        """Frame and send one `ServerMessage`."""
+        self.send_bytes(wire.encode_message(message))
+
+    def send_bytes(self, data: bytes) -> None:
+        """Send raw bytes, honouring `chunk_size`."""
+        conn = self._conn
+        if conn is None:
+            raise RuntimeError("no client connected yet")
+        step = self.chunk_size or len(data) or 1
+        with self._send_lock:
+            for start in range(0, len(data), step):
+                conn.sendall(data[start : start + step])
+
+    def send_truncated(self, message: Any, keep: int) -> None:
+        """Send only the first `keep` bytes of a framed message, then close: a dead daemon."""
+        self.send_bytes(wire.encode_message(message)[:keep])
+        self.close_connection()
+
+    def close_connection(self) -> None:
+        conn = self._conn
+        if conn is not None:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            conn.close()
+            self._conn = None
+
+    def event(self, event: Any) -> None:
+        self.send({"Event": event})
+
+    def respond(self, request_id: int, reply: Any) -> None:
+        self.send({"Response": {"id": request_id, "result": {"Ok": reply}}})
+
+    def respond_err(self, request_id: int, message: str) -> None:
+        self.send({"Response": {"id": request_id, "result": {"Err": message}}})
+
+    # -- serving ----------------------------------------------------------------------
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._listener.accept()
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                return
+            self._conn = conn
+            conn.settimeout(0.1)
+            self.ready.set()
+            self._handle(conn)
+            return
+
+    def _handle(self, conn: socket.socket) -> None:
+        reader = wire.FrameReader()
+        handshake_done = False
+        while not self._stop.is_set():
+            try:
+                chunk = conn.recv(65536)
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                return
+            if not chunk:
+                return
+            reader.feed(chunk)
+            for body in reader.frames():
+                message = wire.decode_body(body)
+                if not handshake_done:
+                    self.hello = message
+                    self._answer_hello()
+                    handshake_done = True
+                    self.handshaked.set()
+                    if self.refuse is not None:
+                        return
+                    continue
+                self.received.append(message)
+                if self.handler is not None:
+                    self.handler(self, message)
+
+    def _answer_hello(self) -> None:
+        if self.refuse is not None:
+            self.send({"Refused": {"reason": self.refuse}})
+            return
+        self.send(
+            {
+                "Welcome": {
+                    "protocol": list(self.protocol_version),
+                    "server": SERVER_NAME,
+                    "capabilities": list(CAPABILITIES),
+                }
+            }
+        )

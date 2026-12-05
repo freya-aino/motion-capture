@@ -11,3 +11,10 @@ type = "add-on"
 blender_version_min = "5.2.3"
 
 license = ["SPDX:GPL-3.0-only"]
+
+# The addon opens a local socket to the daemon (Unix domain socket, TCP loopback fallback);
+# Blender's extension system covers both under the `network` permission. Takes, BVH imports and
+# bake outputs are read and written as files the user picks.
+[permissions]
+network = "Connect to the local mocap daemon"
+files = "Read and write Takes, BVH imports and bake output"

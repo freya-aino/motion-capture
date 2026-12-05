@@ -1,6 +1,6 @@
 # 07 Blender Addon
 
-Status: draft · Owner: freya · Last revised: 2026-11-10
+Status: draft · Owner: freya · Last revised: 2026-12-05
 
 ## Principle
 A **thin, pure-Python addon** with no native code. All computation lives in `mocap-daemon`; the addon only manages UI, scene data and a socket connection. This keeps GPU contexts and long-running work out of Blender's process.
@@ -54,6 +54,41 @@ Baseline is the Rigify human meta-rig as loaded by **Blender 5.2.3**. On bake, t
 
 ## Role per mode
 **Transfer** is the primary Blender workflow: results arrive as animation priors (layered, keyframe-reduced Actions). **Live** output targets a game engine; Blender can attach as a preview client but is not the delivery target.
+
+## What has landed
+The pure-Python layer of the addon is implemented; see [README.md](README.md) for the layout and
+the test command. The `bpy`-free half is separated from the UI so it can be tested outside
+Blender, and that is where everything verified lives.
+
+| Module | State |
+| --- | --- |
+| `cbor.py` | Minimal RFC 8949 codec: ints, floats (16/32/64-bit on decode, 64-bit on encode), byte/text strings, definite-length arrays and maps, `true`/`false`/`null`. Tags, indefinite lengths, `undefined` and other simple values are rejected with a message rather than guessed at. |
+| `wire.py` | The 4-byte little-endian length framing of `mocap-core/src/wire.rs`, with a `FrameReader` that reassembles frames across arbitrary `recv` boundaries and refuses a length over `MAX_MESSAGE_BYTES` before allocating. |
+| `protocol.py` | `PROTOCOL_VERSION = (0, 2)`, the major-only compatibility rule, and one builder per `Command` / `ClientMessage` variant in serde's externally tagged shapes. |
+| `client.py` | Unix socket with TCP-loopback fallback, the `Hello`/`Welcome` handshake with version negotiation, socket I/O on a worker thread, a thread-safe queue drained on the main thread, queued sends, and a `CancelToken` on every blocking wait. |
+| `convert.py` | The single home of the Y-up/Z-up and unit conversion, mirroring `mocap_core::math::blender`, plus the `[x, y, z, w]` / `mathutils` `(w, x, y, z)` adapters. |
+| `faceit.py` | The canonical 52 in `mocap_core::topology::ARKIT52_NAMES` order, and case-, separator- and side-spelling-tolerant matching with a conformance report. |
+| `runtime.py` | The process-wide connection state and the event dispatch the modal timer drives. |
+| `ui/` | The eleven panels of the feature table, their operators and the scene properties. Declarative; `bpy` is imported only from `register()`. |
+
+The protocol encoding was cross-checked against `ciborium` itself: the golden byte vectors in
+`tests/test_protocol.py` come from a throwaway Rust program built on the `protocol.rs` type
+definitions, and `ciborium` was confirmed to accept this client's output (64-bit floats where a
+field is `f32`, and explicit CBOR nulls for `Option` fields).
+
+## Deferred
+- **Nothing in `ui/` is verified beyond import and registration.** The tests use a `bpy` stub
+  that draws nothing and runs no operator; Blender's UI cannot be exercised outside Blender.
+- The headless `blender -b` session is written (`tests/test_headless_blender.py`) but **skipped**:
+  the manifest pins `blender_version_min = "5.2.3"` and the Blender at hand is 5.2.2 LTS. The
+  minimum supported version is still an open question below, so the pin stays.
+- Applying poses to bpy data is wired through one `apply_pose` hook, but bone mapping for
+  non-baseline rigs, the conformance report UI, proportion fit, keyframe reduction, the debug
+  overlays and launching the daemon as a subprocess are stubs or absent.
+- `PushCalibration` has a builder but no UI; camera sources are a plain text field until the
+  external capture system's listing is defined.
+- The addon is not yet packaged as an extension zip, and its version is not yet tied to the
+  protocol version.
 
 ## Open questions
 - Distribution of the daemon binary (bundled vs download vs user-built)?

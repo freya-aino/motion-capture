@@ -1,13 +1,49 @@
 """Thin Blender addon for the mocap daemon (see addons/blender/SPEC.md).
 
-Pure Python, no native code. All computation lives in `mocap-daemon`; this package will only
-manage UI, scene data and the socket connection. Nothing is registered yet.
+Pure Python, standard library only, no native code. All computation lives in `mocap-daemon`;
+this package manages UI, scene data and the socket connection.
+
+Layout
+------
+`bpy`-free (and therefore testable under plain CPython):
+
+* `cbor`     -- minimal RFC 8949 codec for the protocol's subset
+* `wire`     -- the 4-byte little-endian length framing from `mocap-core/src/wire.rs`
+* `protocol` -- the message vocabulary from `mocap-core/src/protocol.rs`
+* `client`   -- socket transport, handshake, worker thread and queue
+* `convert`  -- the single home of the Y-up/Z-up and unit conversion
+* `faceit`   -- ARKit-52 / Faceit shape-key name matching
+* `runtime`  -- the process-wide connection state the UI reads
+
+`bpy`-dependent: the `ui` subpackage, imported lazily from `register()` so the modules above can
+be imported and tested without Blender.
 """
+
+from __future__ import annotations
+
+__all__ = ["PROTOCOL_VERSION", "register", "unregister"]
+
+from .protocol import PROTOCOL_VERSION
+
+_registered = None
 
 
 def register() -> None:
-    pass
+    """Register the UI. Imports `bpy` (through `.ui`) only at this point."""
+    global _registered
+    from . import ui
+
+    ui.register()
+    _registered = ui
 
 
 def unregister() -> None:
-    pass
+    global _registered
+    ui = _registered
+    if ui is None:
+        from . import ui  # noqa: PLC0415 - unregister may run in a fresh interpreter state
+    ui.unregister()
+    _registered = None
+    from .runtime import runtime
+
+    runtime.disconnect()
