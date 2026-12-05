@@ -410,8 +410,11 @@ class DaemonClient:
         message = self._read_one(sock, reader, timeout=5.0)
         kind = protocol.server_message_kind(message)
         if kind == "Refused":
-            reason = protocol.variant_payload(message).get("reason", "no reason given")
-            if "incompatible" in reason:
+            payload = protocol.variant_payload(message)
+            reason = payload.get("reason", "no reason given")
+            # Branch on the discriminant rather than the wording: `reason` is free text the
+            # daemon may reword without that being a protocol change.
+            if protocol.refusal_kind(payload) == protocol.REFUSAL_INCOMPATIBLE_VERSION:
                 raise VersionMismatch(
                     f"the daemon refused this client: {reason}. "
                     f"The addon speaks protocol {protocol.PROTOCOL_VERSION[0]}."

@@ -31,6 +31,8 @@ from typing import Any
 
 __all__ = [
     "PROTOCOL_VERSION",
+    "DEFAULT_TCP_PORT",
+    "refusal_kind",
     "CLIENT_NAME",
     "compatible",
     "hello",
@@ -54,6 +56,24 @@ __all__ = [
 
 #: `mocap_core::protocol::PROTOCOL_VERSION` == `mocap_core::stream::SCHEMA_VERSION`.
 PROTOCOL_VERSION = (0, 2)
+
+#: Loopback port the daemon listens on when asked for TCP, mirroring
+#: `mocap_daemon::DEFAULT_TCP_PORT`. The daemon publishes this so the addon does not have to
+#: guess; keep the two in step.
+DEFAULT_TCP_PORT = 9510
+
+#: Machine-readable handshake refusal causes, mirroring `mocap_core::protocol::RefusalKind`.
+#: Unit variants arrive externally tagged, i.e. as the bare variant name. A cause this addon
+#: does not know, and a daemon predating the field, both read as "Other".
+REFUSAL_INCOMPATIBLE_VERSION = "IncompatibleVersion"
+REFUSAL_EXPECTED_HELLO = "ExpectedHello"
+REFUSAL_OTHER = "Other"
+
+
+def refusal_kind(payload: Any) -> str:
+    """The refusal's cause, defaulting to ``Other`` for an older daemon or an unknown cause."""
+    kind = payload.get("kind", REFUSAL_OTHER)
+    return kind if isinstance(kind, str) else REFUSAL_OTHER
 
 #: Identifies this client in the handshake and in daemon logs.
 CLIENT_NAME = "mocap-blender"

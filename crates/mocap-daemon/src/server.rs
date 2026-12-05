@@ -11,7 +11,8 @@ use crate::queue::{Policy, Queue};
 use crate::session::{Outbox, Session, SessionEnv};
 use mocap_core::mode::LiveBudget;
 use mocap_core::protocol::{
-    ClientMessage, Command, DaemonStatus, PROTOCOL_VERSION, Reply, ServerMessage, SessionId,
+    ClientMessage, Command, DaemonStatus, PROTOCOL_VERSION, RefusalKind, Reply, ServerMessage,
+    SessionId,
 };
 use mocap_core::stream::compatible;
 use mocap_core::wire;
@@ -318,6 +319,7 @@ fn serve_connection(inner: &Arc<Inner>, conn: Box<dyn Conn>) -> Result<(), wire:
             Some(ClientMessage::Hello { protocol, .. }) => {
                 outbox.push(
                     ServerMessage::Refused {
+                        kind: RefusalKind::IncompatibleVersion,
                         reason: format!(
                             "protocol {}.{} is incompatible with the daemon's {}.{}; update the client or the daemon",
                             protocol.0, protocol.1, PROTOCOL_VERSION.0, PROTOCOL_VERSION.1
@@ -330,6 +332,7 @@ fn serve_connection(inner: &Arc<Inner>, conn: Box<dyn Conn>) -> Result<(), wire:
             _ => {
                 outbox.push(
                     ServerMessage::Refused {
+                        kind: RefusalKind::ExpectedHello,
                         reason: "expected Hello as the first message".into(),
                     },
                     Policy::Block,

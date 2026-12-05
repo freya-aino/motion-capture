@@ -80,6 +80,32 @@ class Handshake(ClientCase):
             c.wait_until_connected(timeout=5.0)
         self.assertIn(reason, c.error)
 
+    def test_a_version_refusal_is_classified_by_kind_not_by_wording(self):
+        # The discriminant decides, so a reworded reason must still be a VersionMismatch.
+        d = self.daemon(refuse="go away", refuse_kind="IncompatibleVersion")
+        c = self.client(d)
+        c.connect()
+        with self.assertRaises(client_mod.VersionMismatch):
+            c.wait_until_connected(timeout=5.0)
+
+    def test_a_non_version_refusal_is_not_a_version_mismatch(self):
+        # Conversely, "incompatible" appearing in unrelated text must not be misread as one.
+        d = self.daemon(refuse="incompatible nonsense", refuse_kind="ExpectedHello")
+        c = self.client(d)
+        c.connect()
+        with self.assertRaises(client_mod.HandshakeError) as caught:
+            c.wait_until_connected(timeout=5.0)
+        self.assertNotIsInstance(caught.exception, client_mod.VersionMismatch)
+
+    def test_a_refusal_from_a_daemon_without_the_kind_field_still_decodes(self):
+        # An older daemon sends no `kind`; it must read as Other, not crash the handshake.
+        d = self.daemon(refuse="some older daemon")
+        d.refuse_kind = None
+        c = self.client(d)
+        c.connect()
+        with self.assertRaises(client_mod.HandshakeError):
+            c.wait_until_connected(timeout=5.0)
+
     def test_a_non_welcome_first_message_is_an_error(self):
         def handler(daemon, _message):
             pass

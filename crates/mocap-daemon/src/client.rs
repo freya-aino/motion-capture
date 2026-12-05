@@ -3,7 +3,7 @@
 
 use mocap_core::calibration::Calibration;
 use mocap_core::protocol::{
-    ClientMessage, Command, Event, PROTOCOL_VERSION, Reply, ServerMessage, SessionId,
+    ClientMessage, Command, Event, PROTOCOL_VERSION, RefusalKind, Reply, ServerMessage, SessionId,
 };
 use mocap_core::stream::Frame;
 use mocap_core::wire::{self, WireError};
@@ -19,8 +19,8 @@ pub enum ClientError {
     Connect(std::io::Error),
     #[error(transparent)]
     Wire(#[from] WireError),
-    #[error("daemon refused the connection: {0}")]
-    Refused(String),
+    #[error("daemon refused the connection: {reason}")]
+    Refused { kind: RefusalKind, reason: String },
     #[error(
         "daemon speaks protocol {}.{}, which is incompatible with this client's {}.{}",
         server.0,
@@ -155,7 +155,9 @@ impl Client {
                 capabilities,
                 protocol,
             }),
-            Some(ServerMessage::Refused { reason }) => Err(ClientError::Refused(reason)),
+            Some(ServerMessage::Refused { kind, reason }) => {
+                Err(ClientError::Refused { kind, reason })
+            }
             Some(other) => Err(ClientError::Unexpected(format!("{other:?}"))),
             None => Err(ClientError::Closed),
         }
@@ -348,14 +350,18 @@ mod tests {
             send(
                 s,
                 &ServerMessage::Refused {
+                    kind: RefusalKind::IncompatibleVersion,
                     reason: "protocol 99.0 is incompatible with the daemon's 1.0".into(),
                 },
             );
         });
         match Client::connect_tcp(addr, "old") {
-            // The reason is free text, so this is all a client can do with it: the Rust client
-            // passes it through verbatim rather than matching on its wording.
-            Err(ClientError::Refused(reason)) => assert!(reason.starts_with("protocol 99.0")),
+            // The kind is what a client branches on; the reason is free text, passed through
+            // verbatim rather than matched on its wording.
+            Err(ClientError::Refused { kind, reason }) => {
+                assert_eq!(kind, RefusalKind::IncompatibleVersion);
+                assert!(reason.starts_with("protocol 99.0"));
+            }
             other => panic!("{:?}", other.map(|_| ())),
         }
     }

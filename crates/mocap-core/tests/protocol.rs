@@ -13,8 +13,8 @@ use mocap_core::mode::Mode;
 use mocap_core::pose::{Contact, Pose, PoseFrame};
 use mocap_core::protocol::{
     ClientMessage, Command, DaemonStatus, Event, GovernorStatus, JobOutcome, PROTOCOL_VERSION,
-    Reply, ServerMessage, SessionInfo, SessionOptions, SessionState, SourceSpec, StreamKind, Style,
-    TakeSummary,
+    RefusalKind, Reply, ServerMessage, SessionInfo, SessionOptions, SessionState, SourceSpec,
+    StreamKind, Style, TakeSummary,
 };
 use mocap_core::stream::{Frame, Subject, Transform, compatible};
 use mocap_core::wire::{decode, encode};
@@ -46,6 +46,7 @@ fn handshake(hello: &ClientMessage) -> ServerMessage {
                 }
             } else {
                 ServerMessage::Refused {
+                    kind: RefusalKind::Other,
                     reason: format!("protocol {protocol:?} is incompatible"),
                 }
             }
@@ -290,6 +291,7 @@ fn every_server_message_survives_a_cbor_round_trip() {
                 capabilities: vec!["frames".into(), "poses".into()],
             },
             ServerMessage::Refused {
+                kind: RefusalKind::Other,
                 reason: "incompatible major".into(),
             },
             ServerMessage::Response {

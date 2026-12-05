@@ -9,6 +9,7 @@ from __future__ import annotations
 import bpy
 
 from .. import client as client_mod
+from .. import protocol
 
 __all__ = ["MocapSettings", "CLASSES"]
 
@@ -29,7 +30,9 @@ class MocapSettings(bpy.types.PropertyGroup):
         default=True,
     )
     tcp_host: bpy.props.StringProperty(name="Host", default="127.0.0.1")
-    tcp_port: bpy.props.IntProperty(name="Port", default=9510, min=1, max=65535)
+    tcp_port: bpy.props.IntProperty(
+        name="Port", default=protocol.DEFAULT_TCP_PORT, min=1, max=65535
+    )
     daemon_path: bpy.props.StringProperty(
         name="Daemon",
         description="Daemon executable to launch; empty attaches to a running daemon",

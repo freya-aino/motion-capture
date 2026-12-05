@@ -54,12 +54,14 @@ class MockDaemon:
         self,
         protocol_version: tuple[int, int] = protocol.PROTOCOL_VERSION,
         refuse: str | None = None,
+        refuse_kind: str = "IncompatibleVersion",
         handler: Callable[["MockDaemon", Any], None] | None = None,
         unix: bool = True,
         chunk_size: int | None = None,
     ) -> None:
         self.protocol_version = protocol_version
         self.refuse = refuse
+        self.refuse_kind = refuse_kind
         self.handler = handler
         self.chunk_size = chunk_size
         self.received: list[Any] = []
@@ -197,7 +199,10 @@ class MockDaemon:
 
     def _answer_hello(self) -> None:
         if self.refuse is not None:
-            self.send({"Refused": {"reason": self.refuse}})
+            body = {"reason": self.refuse}
+            if self.refuse_kind is not None:
+                body["kind"] = self.refuse_kind
+            self.send({"Refused": body})
             return
         self.send(
             {

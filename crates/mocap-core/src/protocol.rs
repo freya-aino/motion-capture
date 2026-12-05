@@ -2,7 +2,8 @@
 //! engine plugins). Defined here so every client shares one schema; encoded with [`crate::wire`].
 //!
 //! Flow: the client sends [`ClientMessage::Hello`], the daemon answers [`ServerMessage::Welcome`]
-//! or [`ServerMessage::Refused`] (incompatible major version). After that the client sends
+//! or [`ServerMessage::Refused`], which carries both a [`RefusalKind`] to branch on and
+//! human-readable text. After that the client sends
 //! requests and the daemon answers each with a response carrying the same id, interleaved with
 //! asynchronous [`Event`]s for the streams the client subscribed to.
 
@@ -40,6 +41,21 @@ pub enum ClientMessage {
     },
 }
 
+/// Why a handshake was refused, so a client can react without parsing `reason`.
+///
+/// `reason` stays the human-readable text; this is the part clients may branch on. A cause this
+/// client does not know, and a message from a daemon that predates the field, both decode as
+/// [`RefusalKind::Other`] — so adding a cause here is not a breaking change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RefusalKind {
+    /// The client's protocol major version is incompatible with the daemon's.
+    IncompatibleVersion,
+    /// The first message was not `Hello`.
+    ExpectedHello,
+    #[default]
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ServerMessage {
     Welcome {
@@ -48,6 +64,10 @@ pub enum ServerMessage {
         capabilities: Vec<String>,
     },
     Refused {
+        /// Machine-readable cause. `#[serde(default)]` so a message from a daemon predating
+        /// this field still decodes, as [`RefusalKind::Other`].
+        #[serde(default)]
+        kind: RefusalKind,
         reason: String,
     },
     Response {

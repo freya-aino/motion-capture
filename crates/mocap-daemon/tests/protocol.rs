@@ -3,8 +3,8 @@
 use mocap_core::math::Quat;
 use mocap_core::mode::Mode;
 use mocap_core::protocol::{
-    ClientMessage, Command, Event, JobOutcome, Reply, ServerMessage, SessionOptions, SessionState,
-    SourceSpec, StreamKind, Style,
+    ClientMessage, Command, Event, JobOutcome, RefusalKind, Reply, ServerMessage, SessionOptions,
+    SessionState, SourceSpec, StreamKind, Style,
 };
 use mocap_core::stream::{Frame, Subject};
 use mocap_core::wire;
@@ -89,7 +89,12 @@ fn handshake_and_major_version_refusal() {
     )
     .unwrap();
     match wire::read_message::<_, ServerMessage>(&mut s).unwrap() {
-        Some(ServerMessage::Refused { reason }) => assert!(reason.contains("incompatible")),
+        // Asserted on the discriminant, not the wording: the reason is free text and may be
+        // reworded without that being a protocol change.
+        Some(ServerMessage::Refused { kind, reason }) => {
+            assert_eq!(kind, RefusalKind::IncompatibleVersion);
+            assert!(reason.contains("incompatible"), "{reason}");
+        }
         other => panic!("{other:?}"),
     }
     d.shutdown();
