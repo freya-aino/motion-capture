@@ -1,6 +1,6 @@
 # 03 Extraction Pipeline
 
-Status: draft · Owner: freya · Last revised: 2026-11-10
+Status: draft · Owner: freya · Last revised: 2026-12-05
 
 ## Goal
 From one or more camera feeds, produce a Perception Stream ([mocap-core](../mocap-core/SPEC.md)) with the highest fidelity the hardware allows, by extracting information **hierarchically** (coarse to fine) per camera and then **fusing** across cameras.
@@ -37,7 +37,13 @@ Decision: a **mask-first cascade on a shared CNN backbone**, with SMPL-X as the 
 6. **Classification on the part crops** (expression from the face, hand state from hands, action/pose class from the body). Classes condition a second, light pose pass that runs only when gated by confidence, so they supplement pose generation without serialising every frame behind them.
 
 ### SMPL-X and the Canonical Rig
-SMPL-X has 55 joints (pelvis, three spine joints, neck, head, collars, shoulders, elbows, wrists, hips, knees, ankles, feet, jaw, two eyes, thirty hand joints), which matches the Canonical Rig's 55 deform bones joint for joint (from my reading of SMPL-X; verified by a mapping test). Converting SMPL-X output is a rest-pose (T-pose to the Rigify pose) and proportion change, not a topology retarget. Direct regression of Canonical Rig parameters stays an option for the head if it proves better. The SMPL-X licence is research/non-commercial; compatibility with this GPL-3.0 repo must be checked before use, even for training or fitting.
+SMPL-X has 55 joints (pelvis, three spine joints, neck, head, collars, shoulders, elbows, wrists, hips, knees, ankles, feet, jaw, two eyes, thirty hand joints), which matches the Canonical Rig's 55 deform bones joint for joint. **Verified**: the mapping table and its test are `mocap_vision::smplx` (`CANONICAL_FOR_SMPLX`); the correspondence is total, injective and therefore a bijection, and it is a kinematic-tree isomorphism — no joint is added, dropped or re-parented. So converting SMPL-X output is a rest-pose (T-pose to the Rigify pose) and proportion change, not a topology retarget, as claimed.
+
+Two qualifications the test turned up, which the earlier wording hid:
+- "Joint for joint" is **not** the identity permutation. The two skeletons order their joints differently (SMPL-X interleaves the legs with the spine chain, and orders fingers index/middle/pinky/ring/thumb against the rig's thumb-first order), so a converter must *reorder* an SMPL-X array, not merely reinterpret it. `smplx::smplx_to_canonical_permutation` is that reordering.
+- The names collide misleadingly at the foot: SMPL-X `left_ankle` is the rig's `foot_l`, and SMPL-X `left_foot` (the ball of the foot) is `toe_l`. Likewise SMPL-X `spine1/2/3` are `spine/chest/upper_chest`.
+
+Direct regression of Canonical Rig parameters stays an option for the head if it proves better. The SMPL-X licence is research/non-commercial; compatibility with this GPL-3.0 repo must be checked before use, even for training or fitting. **The mapping table is joint *names* and the published kinematic tree only** — no SMPL-X model, mesh, blend weights or parameter file is read, bundled or linked, and the table does not settle the licence question.
 
 ### Modes
 | | Transfer | Live |
@@ -73,8 +79,21 @@ Live students are distilled or fine-tuned from the Transfer models and tested fo
 ## Outputs for the mapper's training
 The extraction system also has a **simulator/noise-model** use: the statistics of its errors (per-joint bias, jitter, dropout, occlusion patterns) are measured on labelled data and exported as a noise profile used to domain-randomise the RL policy training ([mocap-rl](../mocap-rl/SPEC.md)). This is the only coupling between the systems, and it goes through data (a profile file), not code.
 
+### Noise profile file format
+Defined and implemented in `mocap_vision::noise`. **TOML**, like the rig description, the style presets and the retarget naming table; the Take format stays binary because it is large and streamed, and a profile is neither. A profile is small, hand-inspectable and hand-editable (an experiment wants to double the jitter and re-run), and it belongs in version control next to a dataset recipe. It is deliberately independently parseable: `mocap-rl` is a mapper crate and `tools/check_deps.py` forbids it from importing this one, so everything a consumer needs is in the text.
+
+- Header: `format = "mocap-noise-profile"`, `format_version`, `topology` (a `mocap-core` topology id), `units = "metres"`, optional `source` and `samples`.
+- `[defaults]` plus one `[[joints]]` entry per joint that deviates, each carrying `bias` (3-vector, metres), `jitter_std`, `dropout_prob`, `occlusion_prob`, `occlusion_mean_frames`. A field absent from an entry falls back to the defaults; absent from both it is zero.
+- Joints are named, not indexed, so a name is checkable against the declared topology and survives that topology gaining entries.
+- **Forward compatible**: a reader ignores fields it does not know, so a newer writer may add statistics (per-axis jitter, temporal correlation, a confidence model) without bumping `format_version`. The version is bumped only for a breaking change, and a reader refuses a version newer than it knows rather than misreading it.
+- Validation rejects a missing/foreign format marker, an unknown topology or joint, a duplicate joint, unknown units, a non-finite value, a negative standard deviation or occlusion length, and a probability outside `[0, 1]`.
+
+What the file does *not* yet contain is any measured number: the statistics need labelled corpora, which are pending (see below). `NoiseProfile::identity` is the zero profile and the clean-input baseline.
+
 ## Live quality ladder
 Ordered degradations used by the governor when budget or deadline is at risk: lower input resolution → longer detect interval → disable face/hand detail → drop cameras → smaller model tier. Each step is reported in `quality` and `sources`.
+
+Declared as `mocap_vision::ladder::LADDER`: six rungs, each naming what it degrades and to what (resolution scale, detect interval, detail on/off, camera count, model tier), so the extraction side can be reconfigured from a step number alone (`ladder::apply`). Step 0 is full quality; the rungs are monotone in every knob and strictly decreasing in a coarse cost model, and each rung changes exactly one further knob. An **out-of-range step clamps** to the last rung: the budget governor is a live control loop and must not be able to crash the pipeline. The rung labels are kept identical to `mocap-daemon`'s `governor::LADDER` by a test, since the daemon plugs extraction in through a trait and cannot depend on this crate.
 
 ## Failure modes and handling
 - Occlusion / out of frame: confidence drops, joints become `None`; tracker keeps the track alive for a configurable time.
@@ -84,6 +103,28 @@ Ordered degradations used by the governor when budget or deadline is at risk: lo
 
 ## Evaluation
 Per stage on public datasets (WIDER Face AP, WFLW NME, COCO keypoints OKS-AP, MPII PCKh); fusion on a self-captured multi-view set with a reference (e.g. existing mocap clips replayed, or synthetic renders with known ground truth). Report latency per stage on each supported backend.
+
+## Implementation status
+The crate is **framework-free by mandate** ([mocap-burn](../mocap-burn/SPEC.md)): architecture configs with eager shape validation and constant tables. It must not depend on `burn` (`tools/check_deps.py` allows that only for `mocap-nn`/`mocap-burn`); a DL backend crate turns a config into layers. Everything here is pure CPU logic.
+
+### Landed
+| Area | Module | What it pins down |
+| --- | --- | --- |
+| Hierarchy stages | `stages` | `DetectConfig`/`RefineConfig`/`DetailConfig`/`TrackConfig` and `HierarchyConfig`. Stride/resolution relationships (multiples of 32), the 5x5 floor on the deepest feature map, the 224–640 px detect range, the head's feature map matching its input resolution, box widths, confidence gates, and the cross-stage rule that each stage is at least as fine as the one above it. Every rejection names the offending field and value; each is tested individually, with the smallest valid and largest invalid case at every boundary. |
+| Cascade | `cascade` | The six steps as an ordered enum, plus `SegmentationConfig`, `RoiConfig`, `SmplxHeadConfig`, `ClassificationConfig`. Mask-first ordering, the RoI patch fitting the feature map it is cut from, step 6 requiring step 5, SMPL-X coefficient counts bounded by the released model. |
+| Output contracts | `outputs` | `OutputSet`/`OutputContract`: head widths are *derived* from [mocap-core](../mocap-core/SPEC.md) topologies (52 `arkit52`, 55 `canonical55`, 21 `hand21`, 68 `face68`, 17/133 COCO), so a config cannot declare a head whose width disagrees with the topology it claims to emit. Head pose (quaternion + translation, 7) and gaze (a unit direction per eye, 6) are declared here because the SPEC does not fix their parameterisation. |
+| SMPL-X map | `smplx` | The 55-to-55 name table and its proof (see above). |
+| Quality ladder | `ladder` | The six rungs (see above). |
+| Noise profile | `noise` | The file format, read/write and validation (see above). |
+| Legacy quirks | `posenc`, `config` | The swapped-argument sinusoid table is pinned by a test documenting that it is intentional, so nobody "fixes" it into a mismatch with the ported weights. |
+
+### Blocked, and on what
+- **Any model, backbone or head implementation** — out of scope for this crate by mandate; it belongs in [mocap-burn](../mocap-burn/SPEC.md).
+- **The Live backbone bake-off** — needs a GPU. The available device is Intel integrated with no Vulkan ICD, so no `wgpu` backend runs here.
+- **Dataset metrics** (WIDER Face AP, WFLW NME, COCO OKS-AP, MPII PCKh) — no corpora; the datasets are pending (S3).
+- **Measured noise statistics** — same: the format exists, the numbers need labelled data.
+- **Multi-camera fusion beyond declarations** — depends on the external capture system for calibration and clock sync, which [Input](#input) puts out of scope.
+- **SMPL-X model use** (training, fitting, shipping weights) — the research/non-commercial licence question is unresolved. The name table does not unblock it.
 
 ## Open questions
 - Which Live backbone wins the robustness bake-off (DINOv3 ViT-S/16 vs DINOv3 ConvNeXt-T/S vs DINOv2 vs controls)? Measure in the M2 spike, with the metrics and selection rule in the vision survey.
