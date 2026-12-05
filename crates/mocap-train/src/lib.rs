@@ -8,6 +8,7 @@ pub mod backend;
 pub mod checkpoint;
 pub mod distill;
 pub mod eval;
+pub mod export;
 pub mod feature_cache;
 pub mod fit;
 pub mod gap;
@@ -17,6 +18,7 @@ pub mod schedule;
 
 pub use backend::{StepMetrics, TrainBackend};
 pub use distill::{DistillBackend, DistillConfig, DistillReport, Teacher, TeacherOutput, distill};
+pub use export::{Export, ExportMeta, Precision, Tier};
 pub use feature_cache::{CacheKey, CacheStatus, FeatureStore, fit_head_only};
 pub use fit::{FitConfig, FitReport, fit};
 pub use gap::{GapConfig, LiveGap, MetricSet, live_gap};
