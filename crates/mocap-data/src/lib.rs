@@ -16,6 +16,7 @@ pub mod json;
 pub mod mpii;
 pub mod rng;
 pub mod sample;
+pub mod split;
 pub mod store;
 pub mod tensor;
 pub mod transform;
