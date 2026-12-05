@@ -1,0 +1,508 @@
+# Canonical Physical Body: per-segment mass, centre of mass, radii of gyration, collision
+# shape, and the per-group PD actuators (mocap-physics/SPEC.md, "Physical Body").
+#
+# Segments are the simulated links. Each lists the Canonical Rig bones welded into it; the
+# first bone is the link's own joint. Every non-face, non-optional canonical bone appears in
+# exactly one segment. The face (`jaw`, `eye_l`, `eye_r`) is not simulated: it is kinematic.
+#
+# `mass_fraction`   fraction of the subject's total mass; the table sums to 1.
+# `com_ratio`       centre of mass along the bone axis (local +Y), as a fraction of bone length.
+# `gyration`        radii of gyration about the centre of mass in the BONE frame
+#                   `[x, y (along the bone), z]`, as a fraction of bone length. Inertia is
+#                   `m * (gyration * bone_length)^2`.
+# `shape.kind`      `capsule` spans the bone from head to tail, `radius_ratio` of bone length;
+#                   `box` `half` extents and `sphere` `radius` are fractions of subject HEIGHT
+#                   and are centred on the link's centre of mass in the bone frame.
+#
+# Sources. Mass fractions, centre-of-mass ratios and radii of gyration are de Leva (1996),
+# "Adjustments to Zatsiorsky-Seluyanov's segment inertia parameters", adult male averages.
+# Where de Leva's segmentation is coarser than the rig, the figure is split or remapped and
+# the row says so. The rows marked `# slender capsule` have no de Leva entry (clavicle,
+# phalanges, toes) and use a uniform capsule of radius 1/4 length instead.
+
+schema = 1
+
+[[segment]]
+# de Leva lower trunk
+bones = ["pelvis"]
+group = "torso"
+mass_fraction = 0.1117
+com_ratio = 0.389
+gyration = [0.615, 0.587, 0.551]
+shape = { kind = "box", half = [0.080, 0.055, 0.060] }
+
+[[segment]]
+# de Leva mid trunk
+bones = ["spine"]
+group = "torso"
+mass_fraction = 0.1633
+com_ratio = 0.450
+gyration = [0.482, 0.468, 0.383]
+shape = { kind = "capsule", radius_ratio = 0.85 }
+
+[[segment]]
+# de Leva upper trunk, half less a clavicle
+bones = ["chest"]
+group = "torso"
+mass_fraction = 0.0748
+com_ratio = 0.500
+gyration = [0.716, 0.659, 0.454]
+shape = { kind = "capsule", radius_ratio = 0.90 }
+
+[[segment]]
+# de Leva upper trunk, half less a clavicle
+bones = ["upper_chest"]
+group = "torso"
+mass_fraction = 0.0748
+com_ratio = 0.500
+gyration = [0.716, 0.659, 0.454]
+shape = { kind = "capsule", radius_ratio = 0.90 }
+
+[[segment]]
+# de Leva head+neck, neck share
+bones = ["neck"]
+group = "head"
+mass_fraction = 0.01
+com_ratio = 0.500
+gyration = [0.362, 0.312, 0.376]
+shape = { kind = "capsule", radius_ratio = 0.45 }
+
+[[segment]]
+# de Leva head+neck, head share
+bones = ["head"]
+group = "head"
+mass_fraction = 0.0594
+com_ratio = 0.500
+gyration = [0.362, 0.312, 0.376]
+shape = { kind = "sphere", radius = 0.085 }
+
+[[segment]]
+# slender capsule; taken out of de Leva"s upper trunk
+bones = ["clavicle_l"]
+group = "arm"
+mass_fraction = 0.005
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.25 }
+
+[[segment]]
+# de Leva upper arm
+bones = ["upper_arm_l"]
+group = "arm"
+mass_fraction = 0.0271
+com_ratio = 0.577
+gyration = [0.285, 0.158, 0.269]
+shape = { kind = "capsule", radius_ratio = 0.17 }
+
+[[segment]]
+# de Leva forearm
+bones = ["forearm_l"]
+group = "arm"
+mass_fraction = 0.0162
+com_ratio = 0.457
+gyration = [0.276, 0.121, 0.265]
+shape = { kind = "capsule", radius_ratio = 0.14 }
+
+[[segment]]
+# de Leva hand, palm share (the phalanges carry the rest)
+bones = ["hand_l"]
+group = "hand"
+mass_fraction = 0.0034
+com_ratio = 0.500
+gyration = [0.628, 0.401, 0.513]
+shape = { kind = "capsule", radius_ratio = 0.40 }
+
+[[segment]]
+# de Leva thigh
+bones = ["thigh_l"]
+group = "leg"
+mass_fraction = 0.1416
+com_ratio = 0.410
+gyration = [0.329, 0.149, 0.329]
+shape = { kind = "capsule", radius_ratio = 0.19 }
+
+[[segment]]
+# de Leva shank
+bones = ["shin_l"]
+group = "leg"
+mass_fraction = 0.0433
+com_ratio = 0.446
+gyration = [0.255, 0.103, 0.249]
+shape = { kind = "capsule", radius_ratio = 0.14 }
+
+[[segment]]
+# de Leva foot, less the toe
+bones = ["foot_l"]
+group = "foot"
+mass_fraction = 0.0118
+com_ratio = 0.440
+gyration = [0.257, 0.124, 0.245]
+shape = { kind = "box", half = [0.026, 0.072, 0.020] }
+
+[[segment]]
+# slender capsule; taken out of de Leva"s foot
+bones = ["toe_l"]
+group = "foot"
+mass_fraction = 0.0019
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "box", half = [0.026, 0.020, 0.014] }
+
+[[segment]]
+# slender capsule; share of de Leva"s hand
+bones = ["thumb_1_l"]
+group = "finger"
+mass_fraction = 0.00026
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["thumb_2_l"]
+group = "finger"
+mass_fraction = 0.00018
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["thumb_3_l"]
+group = "finger"
+mass_fraction = 0.0001
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["index_1_l"]
+group = "finger"
+mass_fraction = 0.00026
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["index_2_l"]
+group = "finger"
+mass_fraction = 0.00018
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["index_3_l"]
+group = "finger"
+mass_fraction = 0.0001
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["middle_1_l"]
+group = "finger"
+mass_fraction = 0.00026
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["middle_2_l"]
+group = "finger"
+mass_fraction = 0.00018
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["middle_3_l"]
+group = "finger"
+mass_fraction = 0.0001
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["ring_1_l"]
+group = "finger"
+mass_fraction = 0.00026
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["ring_2_l"]
+group = "finger"
+mass_fraction = 0.00018
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["ring_3_l"]
+group = "finger"
+mass_fraction = 0.0001
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["pinky_1_l"]
+group = "finger"
+mass_fraction = 0.00026
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["pinky_2_l"]
+group = "finger"
+mass_fraction = 0.00018
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["pinky_3_l"]
+group = "finger"
+mass_fraction = 0.0001
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+# slender capsule; taken out of de Leva"s upper trunk
+bones = ["clavicle_r"]
+group = "arm"
+mass_fraction = 0.005
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.25 }
+
+[[segment]]
+# de Leva upper arm
+bones = ["upper_arm_r"]
+group = "arm"
+mass_fraction = 0.0271
+com_ratio = 0.577
+gyration = [0.285, 0.158, 0.269]
+shape = { kind = "capsule", radius_ratio = 0.17 }
+
+[[segment]]
+# de Leva forearm
+bones = ["forearm_r"]
+group = "arm"
+mass_fraction = 0.0162
+com_ratio = 0.457
+gyration = [0.276, 0.121, 0.265]
+shape = { kind = "capsule", radius_ratio = 0.14 }
+
+[[segment]]
+# de Leva hand, palm share (the phalanges carry the rest)
+bones = ["hand_r"]
+group = "hand"
+mass_fraction = 0.0034
+com_ratio = 0.500
+gyration = [0.628, 0.401, 0.513]
+shape = { kind = "capsule", radius_ratio = 0.40 }
+
+[[segment]]
+# de Leva thigh
+bones = ["thigh_r"]
+group = "leg"
+mass_fraction = 0.1416
+com_ratio = 0.410
+gyration = [0.329, 0.149, 0.329]
+shape = { kind = "capsule", radius_ratio = 0.19 }
+
+[[segment]]
+# de Leva shank
+bones = ["shin_r"]
+group = "leg"
+mass_fraction = 0.0433
+com_ratio = 0.446
+gyration = [0.255, 0.103, 0.249]
+shape = { kind = "capsule", radius_ratio = 0.14 }
+
+[[segment]]
+# de Leva foot, less the toe
+bones = ["foot_r"]
+group = "foot"
+mass_fraction = 0.0118
+com_ratio = 0.440
+gyration = [0.257, 0.124, 0.245]
+shape = { kind = "box", half = [0.026, 0.072, 0.020] }
+
+[[segment]]
+# slender capsule; taken out of de Leva"s foot
+bones = ["toe_r"]
+group = "foot"
+mass_fraction = 0.0019
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "box", half = [0.026, 0.020, 0.014] }
+
+[[segment]]
+# slender capsule; share of de Leva"s hand
+bones = ["thumb_1_r"]
+group = "finger"
+mass_fraction = 0.00026
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["thumb_2_r"]
+group = "finger"
+mass_fraction = 0.00018
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["thumb_3_r"]
+group = "finger"
+mass_fraction = 0.0001
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["index_1_r"]
+group = "finger"
+mass_fraction = 0.00026
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["index_2_r"]
+group = "finger"
+mass_fraction = 0.00018
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["index_3_r"]
+group = "finger"
+mass_fraction = 0.0001
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["middle_1_r"]
+group = "finger"
+mass_fraction = 0.00026
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["middle_2_r"]
+group = "finger"
+mass_fraction = 0.00018
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["middle_3_r"]
+group = "finger"
+mass_fraction = 0.0001
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["ring_1_r"]
+group = "finger"
+mass_fraction = 0.00026
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["ring_2_r"]
+group = "finger"
+mass_fraction = 0.00018
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["ring_3_r"]
+group = "finger"
+mass_fraction = 0.0001
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["pinky_1_r"]
+group = "finger"
+mass_fraction = 0.00026
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["pinky_2_r"]
+group = "finger"
+mass_fraction = 0.00018
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+[[segment]]
+bones = ["pinky_3_r"]
+group = "finger"
+mass_fraction = 0.0001
+com_ratio = 0.500
+gyration = [0.316, 0.177, 0.316]
+shape = { kind = "capsule", radius_ratio = 0.28 }
+
+# PD actuators per rig group, applied to every simulated joint in the group. Absolute
+# units (N m / rad, N m s / rad, N m); they are not scaled by the subject.
+
+[[actuator]]
+group = "torso"
+kp = 500.0
+kd = 50.0
+torque_limit = 300.0
+
+[[actuator]]
+group = "head"
+kp = 200.0
+kd = 20.0
+torque_limit = 100.0
+
+[[actuator]]
+group = "arm"
+kp = 200.0
+kd = 20.0
+torque_limit = 120.0
+
+[[actuator]]
+group = "hand"
+kp = 60.0
+kd = 6.0
+torque_limit = 25.0
+
+[[actuator]]
+group = "finger"
+kp = 5.0
+kd = 0.5
+torque_limit = 2.0
+
+[[actuator]]
+group = "leg"
+kp = 600.0
+kd = 60.0
+torque_limit = 400.0
+
+[[actuator]]
+group = "foot"
+kp = 150.0
+kd = 15.0
+torque_limit = 100.0
