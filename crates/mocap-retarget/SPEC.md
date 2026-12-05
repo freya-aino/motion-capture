@@ -1,6 +1,6 @@
 # mocap-retarget
 
-Status: draft · Owner: freya · Last revised: 2026-11-06
+Status: draft · Owner: freya · Last revised: 2026-12-05
 
 The **retargeting engine**: maps motion between the Canonical Rig ([mocap-rig](../mocap-rig/SPEC.md)) and arbitrary skeletons that meet the same specification (humanoid, five-digit hands, Faceit-style face), in both directions, and runs the animation post-processing between physics and export.
 
@@ -78,3 +78,32 @@ One sampled representation, two writers, selected by mode ([modes](../../docs/mo
 - Licences of R2ET and MeshRet code and any pretrained weights; both release code, terms unchecked.
 - Which engine first, and does squash/stretch ship to the engine as bone scale, morph targets or not at all in Live mode?
 - Corrective shape keys: pose-driven correctives are the only way to recover what twist bones would do, but engines may not support drivers; are they exported, baked into weights, or omitted?
+
+## Implementation status
+
+Landed (geometric stages, `mocap-core` + `mocap-rig` only; 67 inline tests):
+
+| Area | Module | Notes |
+| --- | --- | --- |
+| Conformance report | `conformance.rs` | Required/optional bones, helper bones warned and never driven, rest deviation, channels, five-digit check, face shapes. A failing target is refused with `Report::describe` as the message. |
+| Target setup | `target.rs` | `TargetRig`: armature, mapping, rest offsets, proportions, channels, face map. Refuses a non-injective or non-conformant target. |
+| Auto-mapping | `mapping.rs`, `data/naming.toml` | Five passes: baseline (`Joint::baseline`, all-or-nothing on coverage), canonical names, naming tables (Mixamo/Unreal/Unity/Biped/Rigify-deform), aliases as substrings, then pelvis-rooted topology with left/right resolved by the rest pose. Injective by construction. |
+| Rest alignment | `align.rs` | Per-bone rest offsets `R_s^-1 * R_t`, computed once at setup. |
+| 1. Rotation transfer | `rotation.rs` | World-rotation transfer in the aligned rest frame. Differing chain counts (neck, spine) redistribute for free, because a mapped bone's world rotation is pinned and its local rotation is solved against its actual parent. Undriven bones hold their rest rotation. Lossless: no limit clamping here. |
+| 2. Root and scale | `root.rs` | Leg-length ratio (hip height as fallback) on the root translation and the contact track. |
+| 3. Effector re-solve | `effectors.rs` | Per-limb reach rescaling blended with pair-midpoint proximity rescaling (clap, touch), solved by `mocap_rig::solver::WholeBody` with the transferred pose as warm start and prior; contacts as strict tasks. Both rescalings are the identity at equal proportions, so the solve is a no-op there and stage 1's exactness survives. |
+| 4. Hands | `hands.rs` | Fingertip re-solve through `ik::finger`, tip targets rebased on the target's digit base and scaled by the finger ratio. A digit already on target is skipped, which keeps the stage idempotent. |
+| 5. Face | `face.rs` | `FaceMap`: ARKit-52 identity plus per-shape weighted terms, gain, limits and mutually exclusive pairs. |
+| Seams | `lib.rs` | `RetargetOut`, `Residual`, `NoResidual`, and `IkRetarget` wiring stages 1-5 for both modes. |
+
+Deferred, with the reason:
+
+- **Learned residual stage** (R2ET/MeshRet): licences still unchecked, and it needs paired training data and Rigify meshes that do not exist yet. The `Residual` trait and `NoResidual` are in place so it can be slotted in behind `RetargetOut` without touching the stages above.
+- **Stage 6, limits and cleanup** (and the penetration work that follows it): needs `mocap_physics::metrics::penetration_depth`, which is being built in parallel. Stage 3 therefore runs with soft limits off and relies on the solver's hard-limit projection; clamping to the target's soft limits is stage 6's to do.
+- **Animation post-processing, the deformation layer and both export writers** (Blender, glTF): not started. `TargetRig::channels` records which deformation channels a target declares and `IkRetarget` already drops the rest.
+- **Round-trip (retarget-in)**: only retarget-out is implemented; the hub-and-spoke direction from an external skeleton to the Canonical Rig is not.
+
+### Measurement notes
+
+- The identity verification holds to one `f32` ulp per joint, which is as exact as the representation allows. `Quat::angle_to` cannot *see* that: it is `2 * acos` of an `f32` dot product, so two rotations one ulp apart read as ~7e-4 rad and an `f32`-normalised quaternion's unit error alone reads as ~2e-4 rad. The identity tests therefore assert `angle_to < 1e-3` (the house tolerance) *and* a `f64`-accumulated angle below 1e-6.
+- The spec's 5 % hand-proximity bound is met only with stage 3's own solve weights (`effectors::transfer_options`); with `SolveOptions::transfer()` as shipped, a 10 cm clap onto 0.8x arms lands 9.5 % wide.

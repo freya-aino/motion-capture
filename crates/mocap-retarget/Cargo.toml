@@ -9,3 +9,9 @@ publish.workspace = true
 mocap-core.workspace = true
 mocap-rig.workspace = true
 mocap-physics.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+mocap-rig = { workspace = true, features = ["testutil"] }

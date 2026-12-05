@@ -1,0 +1,661 @@
+# Bone-name tables for auto-mapping (mocap-retarget SPEC.md, "Auto-mapping").
+#
+# One entry per Canonical Rig bone; `names` lists the aliases of the common conventions:
+# Mixamo, Unreal, Unity humanoid, 3ds Max Biped, Blender/Rigify deform bones and a few
+# character-generator sets. Matching is case- and separator-insensitive (see
+# `mapping::normalize`), so only one spelling per convention is needed.
+#
+# The plain Rigify meta-rig names (`spine`, `spine.001`, ...) are deliberately absent: they
+# collide with the canonical names themselves and are handled by the baseline pass, which
+# reads `mocap_rig::rig::Joint::baseline`.
+#
+# Generated once and edited by hand; no name may appear under two bones (enforced by a test).
+
+[[bone]]
+canonical = "pelvis"
+names = [
+  "Hips",
+  "Bip01_Pelvis",
+  "DEF-spine",
+  "Root_M",
+  "CC_Base_Hip",
+  "Armature_Hips",
+]
+
+[[bone]]
+canonical = "spine"
+names = [
+  "Spine",
+  "spine_01",
+  "Bip01_Spine",
+  "DEF-spine.001",
+  "Spine_M",
+  "CC_Base_Waist",
+]
+
+[[bone]]
+canonical = "chest"
+names = [
+  "Chest",
+  "Spine1",
+  "spine_02",
+  "Bip01_Spine1",
+  "DEF-spine.002",
+  "CC_Base_Spine01",
+]
+
+[[bone]]
+canonical = "upper_chest"
+names = [
+  "UpperChest",
+  "Upper Chest",
+  "Spine2",
+  "spine_03",
+  "Bip01_Spine2",
+  "DEF-spine.003",
+  "CC_Base_Spine02",
+]
+
+[[bone]]
+canonical = "neck"
+names = [
+  "Neck",
+  "neck_01",
+  "Bip01_Neck",
+  "DEF-spine.004",
+  "Neck_M",
+]
+
+[[bone]]
+canonical = "head"
+names = [
+  "Head",
+  "Bip01_Head",
+  "DEF-spine.006",
+  "Head_M",
+  "CC_Base_Head",
+]
+
+[[bone]]
+canonical = "jaw"
+names = [
+  "Jaw",
+  "jaw_01",
+  "DEF-jaw",
+  "Bip01_Jaw",
+  "CC_Base_JawRoot",
+]
+
+[[bone]]
+canonical = "eye_l"
+names = [
+  "LeftEye",
+  "Left Eye",
+  "eye_l",
+  "DEF-eye.L",
+  "Bip01_LeftEye",
+  "CC_Base_LeftEye",
+]
+
+[[bone]]
+canonical = "eye_r"
+names = [
+  "RightEye",
+  "Right Eye",
+  "eye_r",
+  "DEF-eye.R",
+  "Bip01_RightEye",
+  "CC_Base_RightEye",
+]
+
+[[bone]]
+canonical = "clavicle_l"
+names = [
+  "LeftShoulder",
+  "Left Shoulder",
+  "clavicle_l",
+  "Bip01_LeftClavicle",
+  "DEF-shoulder.L",
+  "Scapula_L",
+]
+
+[[bone]]
+canonical = "upper_arm_l"
+names = [
+  "LeftArm",
+  "LeftUpperArm",
+  "Left Upper Arm",
+  "upperarm_l",
+  "Bip01_LeftUpperArm",
+  "DEF-upper_arm.L",
+  "Shoulder_L",
+  "arm_l",
+]
+
+[[bone]]
+canonical = "forearm_l"
+names = [
+  "LeftForeArm",
+  "LeftLowerArm",
+  "Left Lower Arm",
+  "lowerarm_l",
+  "Bip01_LeftForearm",
+  "DEF-forearm.L",
+  "Elbow_L",
+]
+
+[[bone]]
+canonical = "hand_l"
+names = [
+  "LeftHand",
+  "Left Hand",
+  "hand_l",
+  "Bip01_LeftHand",
+  "DEF-hand.L",
+  "Wrist_L",
+]
+
+[[bone]]
+canonical = "thumb_1_l"
+names = [
+  "LeftHandThumb1",
+  "Left Thumb Proximal",
+  "thumb_01_l",
+  "Bip01_LeftFinger00",
+  "DEF-thumb.01.L",
+  "Thumb1_L",
+  "thumb.01.L",
+]
+
+[[bone]]
+canonical = "thumb_2_l"
+names = [
+  "LeftHandThumb2",
+  "Left Thumb Intermediate",
+  "thumb_02_l",
+  "Bip01_LeftFinger01",
+  "DEF-thumb.02.L",
+  "Thumb2_L",
+  "thumb.02.L",
+]
+
+[[bone]]
+canonical = "thumb_3_l"
+names = [
+  "LeftHandThumb3",
+  "Left Thumb Distal",
+  "thumb_03_l",
+  "Bip01_LeftFinger02",
+  "DEF-thumb.03.L",
+  "Thumb3_L",
+  "thumb.03.L",
+]
+
+[[bone]]
+canonical = "index_1_l"
+names = [
+  "LeftHandIndex1",
+  "Left Index Proximal",
+  "index_01_l",
+  "Bip01_LeftFinger10",
+  "DEF-f_index.01.L",
+  "Index1_L",
+  "f_index.01.L",
+]
+
+[[bone]]
+canonical = "index_2_l"
+names = [
+  "LeftHandIndex2",
+  "Left Index Intermediate",
+  "index_02_l",
+  "Bip01_LeftFinger11",
+  "DEF-f_index.02.L",
+  "Index2_L",
+  "f_index.02.L",
+]
+
+[[bone]]
+canonical = "index_3_l"
+names = [
+  "LeftHandIndex3",
+  "Left Index Distal",
+  "index_03_l",
+  "Bip01_LeftFinger12",
+  "DEF-f_index.03.L",
+  "Index3_L",
+  "f_index.03.L",
+]
+
+[[bone]]
+canonical = "middle_1_l"
+names = [
+  "LeftHandMiddle1",
+  "Left Middle Proximal",
+  "middle_01_l",
+  "Bip01_LeftFinger20",
+  "DEF-f_middle.01.L",
+  "Middle1_L",
+  "f_middle.01.L",
+]
+
+[[bone]]
+canonical = "middle_2_l"
+names = [
+  "LeftHandMiddle2",
+  "Left Middle Intermediate",
+  "middle_02_l",
+  "Bip01_LeftFinger21",
+  "DEF-f_middle.02.L",
+  "Middle2_L",
+  "f_middle.02.L",
+]
+
+[[bone]]
+canonical = "middle_3_l"
+names = [
+  "LeftHandMiddle3",
+  "Left Middle Distal",
+  "middle_03_l",
+  "Bip01_LeftFinger22",
+  "DEF-f_middle.03.L",
+  "Middle3_L",
+  "f_middle.03.L",
+]
+
+[[bone]]
+canonical = "ring_1_l"
+names = [
+  "LeftHandRing1",
+  "Left Ring Proximal",
+  "ring_01_l",
+  "Bip01_LeftFinger30",
+  "DEF-f_ring.01.L",
+  "Ring1_L",
+  "f_ring.01.L",
+]
+
+[[bone]]
+canonical = "ring_2_l"
+names = [
+  "LeftHandRing2",
+  "Left Ring Intermediate",
+  "ring_02_l",
+  "Bip01_LeftFinger31",
+  "DEF-f_ring.02.L",
+  "Ring2_L",
+  "f_ring.02.L",
+]
+
+[[bone]]
+canonical = "ring_3_l"
+names = [
+  "LeftHandRing3",
+  "Left Ring Distal",
+  "ring_03_l",
+  "Bip01_LeftFinger32",
+  "DEF-f_ring.03.L",
+  "Ring3_L",
+  "f_ring.03.L",
+]
+
+[[bone]]
+canonical = "pinky_1_l"
+names = [
+  "LeftHandPinky1",
+  "Left Pinky Proximal",
+  "pinky_01_l",
+  "Bip01_LeftFinger40",
+  "DEF-f_pinky.01.L",
+  "Pinky1_L",
+  "f_pinky.01.L",
+]
+
+[[bone]]
+canonical = "pinky_2_l"
+names = [
+  "LeftHandPinky2",
+  "Left Pinky Intermediate",
+  "pinky_02_l",
+  "Bip01_LeftFinger41",
+  "DEF-f_pinky.02.L",
+  "Pinky2_L",
+  "f_pinky.02.L",
+]
+
+[[bone]]
+canonical = "pinky_3_l"
+names = [
+  "LeftHandPinky3",
+  "Left Pinky Distal",
+  "pinky_03_l",
+  "Bip01_LeftFinger42",
+  "DEF-f_pinky.03.L",
+  "Pinky3_L",
+  "f_pinky.03.L",
+]
+
+[[bone]]
+canonical = "thigh_l"
+names = [
+  "LeftUpLeg",
+  "LeftUpperLeg",
+  "Left Upper Leg",
+  "thigh_l",
+  "Bip01_LeftThigh",
+  "DEF-thigh.L",
+  "Hip_L",
+]
+
+[[bone]]
+canonical = "shin_l"
+names = [
+  "LeftLeg",
+  "LeftLowerLeg",
+  "Left Lower Leg",
+  "calf_l",
+  "Bip01_LeftCalf",
+  "DEF-shin.L",
+  "Knee_L",
+  "shin_l",
+]
+
+[[bone]]
+canonical = "foot_l"
+names = [
+  "LeftFoot",
+  "Left Foot",
+  "foot_l",
+  "Bip01_LeftFoot",
+  "DEF-foot.L",
+  "Ankle_L",
+]
+
+[[bone]]
+canonical = "toe_l"
+names = [
+  "LeftToeBase",
+  "LeftToes",
+  "Left Toes",
+  "ball_l",
+  "Bip01_LeftToe0",
+  "DEF-toe.L",
+  "Toes_L",
+  "toe_l",
+]
+
+[[bone]]
+canonical = "clavicle_r"
+names = [
+  "RightShoulder",
+  "Right Shoulder",
+  "clavicle_r",
+  "Bip01_RightClavicle",
+  "DEF-shoulder.R",
+  "Scapula_R",
+]
+
+[[bone]]
+canonical = "upper_arm_r"
+names = [
+  "RightArm",
+  "RightUpperArm",
+  "Right Upper Arm",
+  "upperarm_r",
+  "Bip01_RightUpperArm",
+  "DEF-upper_arm.R",
+  "Shoulder_R",
+  "arm_r",
+]
+
+[[bone]]
+canonical = "forearm_r"
+names = [
+  "RightForeArm",
+  "RightLowerArm",
+  "Right Lower Arm",
+  "lowerarm_r",
+  "Bip01_RightForearm",
+  "DEF-forearm.R",
+  "Elbow_R",
+]
+
+[[bone]]
+canonical = "hand_r"
+names = [
+  "RightHand",
+  "Right Hand",
+  "hand_r",
+  "Bip01_RightHand",
+  "DEF-hand.R",
+  "Wrist_R",
+]
+
+[[bone]]
+canonical = "thumb_1_r"
+names = [
+  "RightHandThumb1",
+  "Right Thumb Proximal",
+  "thumb_01_r",
+  "Bip01_RightFinger00",
+  "DEF-thumb.01.R",
+  "Thumb1_R",
+  "thumb.01.R",
+]
+
+[[bone]]
+canonical = "thumb_2_r"
+names = [
+  "RightHandThumb2",
+  "Right Thumb Intermediate",
+  "thumb_02_r",
+  "Bip01_RightFinger01",
+  "DEF-thumb.02.R",
+  "Thumb2_R",
+  "thumb.02.R",
+]
+
+[[bone]]
+canonical = "thumb_3_r"
+names = [
+  "RightHandThumb3",
+  "Right Thumb Distal",
+  "thumb_03_r",
+  "Bip01_RightFinger02",
+  "DEF-thumb.03.R",
+  "Thumb3_R",
+  "thumb.03.R",
+]
+
+[[bone]]
+canonical = "index_1_r"
+names = [
+  "RightHandIndex1",
+  "Right Index Proximal",
+  "index_01_r",
+  "Bip01_RightFinger10",
+  "DEF-f_index.01.R",
+  "Index1_R",
+  "f_index.01.R",
+]
+
+[[bone]]
+canonical = "index_2_r"
+names = [
+  "RightHandIndex2",
+  "Right Index Intermediate",
+  "index_02_r",
+  "Bip01_RightFinger11",
+  "DEF-f_index.02.R",
+  "Index2_R",
+  "f_index.02.R",
+]
+
+[[bone]]
+canonical = "index_3_r"
+names = [
+  "RightHandIndex3",
+  "Right Index Distal",
+  "index_03_r",
+  "Bip01_RightFinger12",
+  "DEF-f_index.03.R",
+  "Index3_R",
+  "f_index.03.R",
+]
+
+[[bone]]
+canonical = "middle_1_r"
+names = [
+  "RightHandMiddle1",
+  "Right Middle Proximal",
+  "middle_01_r",
+  "Bip01_RightFinger20",
+  "DEF-f_middle.01.R",
+  "Middle1_R",
+  "f_middle.01.R",
+]
+
+[[bone]]
+canonical = "middle_2_r"
+names = [
+  "RightHandMiddle2",
+  "Right Middle Intermediate",
+  "middle_02_r",
+  "Bip01_RightFinger21",
+  "DEF-f_middle.02.R",
+  "Middle2_R",
+  "f_middle.02.R",
+]
+
+[[bone]]
+canonical = "middle_3_r"
+names = [
+  "RightHandMiddle3",
+  "Right Middle Distal",
+  "middle_03_r",
+  "Bip01_RightFinger22",
+  "DEF-f_middle.03.R",
+  "Middle3_R",
+  "f_middle.03.R",
+]
+
+[[bone]]
+canonical = "ring_1_r"
+names = [
+  "RightHandRing1",
+  "Right Ring Proximal",
+  "ring_01_r",
+  "Bip01_RightFinger30",
+  "DEF-f_ring.01.R",
+  "Ring1_R",
+  "f_ring.01.R",
+]
+
+[[bone]]
+canonical = "ring_2_r"
+names = [
+  "RightHandRing2",
+  "Right Ring Intermediate",
+  "ring_02_r",
+  "Bip01_RightFinger31",
+  "DEF-f_ring.02.R",
+  "Ring2_R",
+  "f_ring.02.R",
+]
+
+[[bone]]
+canonical = "ring_3_r"
+names = [
+  "RightHandRing3",
+  "Right Ring Distal",
+  "ring_03_r",
+  "Bip01_RightFinger32",
+  "DEF-f_ring.03.R",
+  "Ring3_R",
+  "f_ring.03.R",
+]
+
+[[bone]]
+canonical = "pinky_1_r"
+names = [
+  "RightHandPinky1",
+  "Right Pinky Proximal",
+  "pinky_01_r",
+  "Bip01_RightFinger40",
+  "DEF-f_pinky.01.R",
+  "Pinky1_R",
+  "f_pinky.01.R",
+]
+
+[[bone]]
+canonical = "pinky_2_r"
+names = [
+  "RightHandPinky2",
+  "Right Pinky Intermediate",
+  "pinky_02_r",
+  "Bip01_RightFinger41",
+  "DEF-f_pinky.02.R",
+  "Pinky2_R",
+  "f_pinky.02.R",
+]
+
+[[bone]]
+canonical = "pinky_3_r"
+names = [
+  "RightHandPinky3",
+  "Right Pinky Distal",
+  "pinky_03_r",
+  "Bip01_RightFinger42",
+  "DEF-f_pinky.03.R",
+  "Pinky3_R",
+  "f_pinky.03.R",
+]
+
+[[bone]]
+canonical = "thigh_r"
+names = [
+  "RightUpLeg",
+  "RightUpperLeg",
+  "Right Upper Leg",
+  "thigh_r",
+  "Bip01_RightThigh",
+  "DEF-thigh.R",
+  "Hip_R",
+]
+
+[[bone]]
+canonical = "shin_r"
+names = [
+  "RightLeg",
+  "RightLowerLeg",
+  "Right Lower Leg",
+  "calf_r",
+  "Bip01_RightCalf",
+  "DEF-shin.R",
+  "Knee_R",
+  "shin_r",
+]
+
+[[bone]]
+canonical = "foot_r"
+names = [
+  "RightFoot",
+  "Right Foot",
+  "foot_r",
+  "Bip01_RightFoot",
+  "DEF-foot.R",
+  "Ankle_R",
+]
+
+[[bone]]
+canonical = "toe_r"
+names = [
+  "RightToeBase",
+  "RightToes",
+  "Right Toes",
+  "ball_r",
+  "Bip01_RightToe0",
+  "DEF-toe.R",
+  "Toes_R",
+  "toe_r",
+]
