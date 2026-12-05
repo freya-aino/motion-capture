@@ -8,9 +8,16 @@
 //! 3. [`effectors::resolve_effectors`] - effector re-solve with `mocap_rig::solver::WholeBody`.
 //! 4. [`hands::transfer_hands`] - five-digit chains and fingertip IK.
 //! 5. [`face::map_face`] - ARKit-52 weights to the target's shapes.
+//! 6. [`cleanup::cleanup`] - the target's own limits, penetration relief, contacts preserved.
 //!
-//! Stage 6 (limit and penetration cleanup) and the learned residual stage are not implemented;
-//! their seams are [`Residual`] / [`NoResidual`] and [`RetargetOut`].
+//! Before any of that, [`post`] runs the animation post-processing on the Canonical Rig (IK
+//! re-application, temporal cleanup, deformation channels), which is done once per take rather
+//! than once per character. [`Pipeline`] is the whole retarget-out path: post-processing, then
+//! stages 1-6, with the [`Residual`] seam between the IK re-solve and the cleanup. [`clip`]
+//! then reduces the keyframes and splits the curves into the layers the Blender writer emits.
+//!
+//! The learned residual itself is not implemented; its seam is [`Residual`] / [`NoResidual`],
+//! and [`Pipeline<NoResidual>`] is the deterministic baseline and fallback.
 //!
 //! A target skeleton is described by [`TargetRig`], built from a canonical-to-target bone
 //! [`mapping`] (auto-mapped by [`mapping::automap`]) and checked by [`conformance::conformance`].
@@ -20,11 +27,15 @@
 //! loaded with). [`joint_index`] scans `Rig::joints` instead.
 
 pub mod align;
+pub mod cleanup;
+pub mod clip;
+pub mod collision;
 pub mod conformance;
 pub mod effectors;
 pub mod face;
 pub mod hands;
 pub mod mapping;
+pub mod post;
 pub mod root;
 pub mod rotation;
 pub mod target;
@@ -37,7 +48,9 @@ pub use face::{FaceMap, map_face};
 pub use mapping::automap;
 pub use target::TargetRig;
 
+use cleanup::{CleanupOptions, CleanupReport};
 use mocap_core::pose::{Pose, PoseFrame};
+use mocap_physics::Body;
 use mocap_rig::kinematics::{WorldPose, fk_into, rest_pose};
 use mocap_rig::rig::Rig;
 use mocap_rig::solver::{SolveOptions, SolveReport, WholeBody};
@@ -87,33 +100,67 @@ pub struct IkRetarget {
     target: TargetRig,
     solver: WholeBody,
     options: SolveOptions,
+    cleanup: CleanupOptions,
+    /// The target's collision stand-in and its collidable link pairs, built once at setup,
+    /// with the source's own stand-in alongside it: stage 6 relieves only the penetration the
+    /// retarget added, so it needs to measure both sides (see [`cleanup`]).
+    body: Body,
+    source_body: Body,
+    pairs: Vec<(usize, usize)>,
+    source_pairs: Vec<(usize, usize)>,
     world: WorldPose,
     pose: Pose,
     report: SolveReport,
+    cleanup_report: CleanupReport,
 }
 
 impl IkRetarget {
-    pub fn new(canonical: Rig, target: TargetRig, options: SolveOptions) -> IkRetarget {
+    pub fn new(
+        canonical: Rig,
+        target: TargetRig,
+        options: SolveOptions,
+        cleanup: CleanupOptions,
+    ) -> IkRetarget {
         let solver = WholeBody::new(&target.rig);
+        let body = collision::target_body(&target);
+        let pairs = collision::collidable_pairs(&body);
+        let source_body = collision::source_body(&canonical);
+        let source_pairs = collision::collidable_pairs(&source_body);
         IkRetarget {
             world: WorldPose::new(canonical.len()),
             pose: rest_pose(&target.rig),
             canonical,
             solver,
             options,
+            cleanup,
+            body,
+            source_body,
+            pairs,
+            source_pairs,
             target,
             report: SolveReport::default(),
+            cleanup_report: CleanupReport::default(),
         }
     }
 
     /// Transfer mode: the converging effector solve.
     pub fn transfer(canonical: Rig, target: TargetRig) -> IkRetarget {
-        IkRetarget::new(canonical, target, effectors::transfer_options())
+        IkRetarget::new(
+            canonical,
+            target,
+            effectors::transfer_options(),
+            cleanup::transfer_options(),
+        )
     }
 
     /// Live mode: the same stages at the causal iteration budget.
     pub fn live(canonical: Rig, target: TargetRig) -> IkRetarget {
-        IkRetarget::new(canonical, target, effectors::live_options())
+        IkRetarget::new(
+            canonical,
+            target,
+            effectors::live_options(),
+            cleanup::live_options(),
+        )
     }
 
     pub fn target(&self) -> &TargetRig {
@@ -124,10 +171,37 @@ impl IkRetarget {
     pub fn report(&self) -> &SolveReport {
         &self.report
     }
+
+    /// Report of the last frame's stage 6 (limits and cleanup).
+    pub fn cleanup_report(&self) -> &CleanupReport {
+        &self.cleanup_report
+    }
+
+    /// The target's collision stand-in (see [`collision`]).
+    pub fn body(&self) -> &Body {
+        &self.body
+    }
+
+    pub fn pairs(&self) -> &[(usize, usize)] {
+        &self.pairs
+    }
 }
 
 impl RetargetOut for IkRetarget {
     fn retarget(&mut self, p: &PoseFrame) -> PoseFrame {
+        self.retarget_with(p, |_| {})
+    }
+}
+
+impl IkRetarget {
+    /// [`RetargetOut::retarget`] with `residual` run where the spec puts the learned stage:
+    /// after the effector re-solve and the hands, *before* stage 6, so the limit and contact
+    /// cleanup has the last word on whatever the residual did.
+    pub fn retarget_with(
+        &mut self,
+        p: &PoseFrame,
+        mut residual: impl FnMut(&mut PoseFrame),
+    ) -> PoseFrame {
         fk_into(&self.canonical, &p.pose, &mut self.world);
         // 1. Rotation transfer, 2. root and scale.
         rotation::transfer_from_world(
@@ -159,16 +233,35 @@ impl RetargetOut for IkRetarget {
             .map(|(k, v)| (k.clone(), *v))
             .collect();
         let sc = root::root_scale(&self.canonical, &self.target);
-        PoseFrame {
+        let mut out = PoseFrame {
             track_id: p.track_id,
             frame_index: p.frame_index,
             timestamp: p.timestamp,
             skeleton_id: self.target.rig.name.clone(),
             face_set: (!self.pose.face.is_empty()).then(|| self.target.face.set.clone()),
-            pose: self.pose.clone(),
+            pose: std::mem::replace(&mut self.pose, Pose::rest(0, [0.0; 3])),
             confidence: self.confidence(&p.confidence),
             contacts: root::scale_contacts(sc, &p.contacts),
-        }
+        };
+        // The learned residual stage sits here, between the IK re-solve and the cleanup.
+        residual(&mut out);
+        // 6. Limits and cleanup, against the contact track already in the target's world.
+        let budget =
+            collision::self_penetration(&self.source_body, &self.world, &self.source_pairs);
+        self.cleanup_report = cleanup::cleanup(
+            &self.canonical,
+            &self.target,
+            &self.body,
+            &self.pairs,
+            &mut self.solver,
+            &out.contacts,
+            budget,
+            &mut out.pose,
+            &self.cleanup,
+        );
+        // Keep the solved pose as the next frame's warm start and prior.
+        self.pose.clone_from(&out.pose);
+        out
     }
 }
 
@@ -195,6 +288,83 @@ pub struct NoResidual;
 
 impl Residual for NoResidual {
     fn correct(&mut self, _w: &[PoseFrame], _p: &mut PoseFrame) {}
+}
+
+/// How many processed frames the residual gets to look back over.
+pub const WINDOW: usize = 16;
+
+/// The whole retarget-out path: post-processing on the Canonical Rig, then stages 1-6 on the
+/// character, with the [`Residual`] seam in the spec's place between the IK re-solve and the
+/// cleanup.
+///
+/// `Pipeline<NoResidual>` is the deterministic baseline and the fallback; swapping in another
+/// [`Residual`] changes nothing else, which is what lets the identity and round-trip tests
+/// apply to every variant.
+pub struct Pipeline<R: Residual = NoResidual> {
+    post: post::Post,
+    ik: IkRetarget,
+    residual: R,
+    /// The last [`WINDOW`] *post-processed* source frames, oldest first.
+    window: Vec<PoseFrame>,
+}
+
+impl<R: Residual> Pipeline<R> {
+    pub fn new(post: post::Post, ik: IkRetarget, residual: R) -> Pipeline<R> {
+        Pipeline {
+            post,
+            ik,
+            residual,
+            window: Vec::with_capacity(WINDOW),
+        }
+    }
+
+    /// Transfer mode: the converging solves and the full post-processing pass.
+    pub fn transfer(canonical: Rig, target: TargetRig, residual: R) -> Pipeline<R> {
+        let post = post::Post::transfer(canonical.clone());
+        Pipeline::new(post, IkRetarget::transfer(canonical, target), residual)
+    }
+
+    /// Live mode: the same stages, causal, at the smaller budgets.
+    pub fn live(canonical: Rig, target: TargetRig, residual: R) -> Pipeline<R> {
+        let post = post::Post::live(canonical.clone());
+        Pipeline::new(post, IkRetarget::live(canonical, target), residual)
+    }
+
+    pub fn post(&self) -> &post::Post {
+        &self.post
+    }
+
+    pub fn ik(&self) -> &IkRetarget {
+        &self.ik
+    }
+
+    pub fn residual(&self) -> &R {
+        &self.residual
+    }
+
+    /// Start a new take: no previous frame, no contact locks, no residual window.
+    pub fn reset(&mut self) {
+        self.post.reset();
+        self.window.clear();
+    }
+}
+
+impl<R: Residual> RetargetOut for Pipeline<R> {
+    fn retarget(&mut self, p: &PoseFrame) -> PoseFrame {
+        let pre = self.post.process(p);
+        let Pipeline {
+            ik,
+            residual,
+            window,
+            ..
+        } = self;
+        let out = ik.retarget_with(&pre, |f| residual.correct(window, f));
+        if window.len() == WINDOW {
+            window.remove(0);
+        }
+        window.push(pre);
+        out
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +411,11 @@ mod tests {
             );
         }
         assert!(r.report().position_rms < 1e-4, "residual");
+        assert!(
+            r.cleanup_report().is_noop(),
+            "stage 6 must not touch a clean frame: {:?}",
+            r.cleanup_report()
+        );
     }
 
     #[test]
@@ -271,6 +446,150 @@ mod tests {
             before.pose.rotations[3].0, after.pose.rotations[3].0,
             "rotations must be bit-identical, not merely close"
         );
+    }
+
+    /// Round trip (SPEC.md, "Verification"): canonical -> a 1.2x-leg character -> canonical.
+    ///
+    /// The way back is just another retarget-out whose source happens to be the character: a
+    /// proportioned clone meets the Canonical spec, so the hub-and-spoke rule is not bent
+    /// (retarget-*in* from a foreign skeleton is still not implemented).
+    ///
+    /// Measured with stage 6's penetration relaxation off, because that step is not invertible
+    /// by design: longer legs carry proportionally fatter capsules, so they genuinely overlap
+    /// more than the source did, and relieving that is stage 6 doing its job rather than
+    /// losing information. The next test pins what it costs.
+    #[test]
+    fn the_round_trip_through_a_longer_legged_character_comes_back_within_tolerance() {
+        let (worst_root, worst_angle, name, relaxed) = round_trip(0);
+        assert_eq!(
+            relaxed, 0,
+            "the relaxation must be off for this measurement"
+        );
+        assert!(worst_root < 1e-3, "pelvis came back {worst_root} m off");
+        assert!(worst_angle < 1e-3, "{name} came back {worst_angle} rad off");
+    }
+
+    /// What the penetration relaxation costs the round trip, measured rather than assumed.
+    #[test]
+    fn the_penetration_relaxation_is_what_keeps_the_round_trip_from_being_exact() {
+        let (worst_root, worst_angle, name, relaxed) = round_trip(4);
+        assert!(relaxed > 0, "the fixture must give it something to relieve");
+        // The root is untouched either way: stage 6 pins it (see `cleanup::transfer_options`).
+        assert!(worst_root < 1e-3, "pelvis came back {worst_root} m off");
+        // Measured: 0.065 rad on a thigh, where the two sides' capsules were pushed apart.
+        assert!(worst_angle > 1e-3, "nothing moved, so the fixture is wrong");
+        assert!(worst_angle < 0.08, "{name} came back {worst_angle} rad off");
+    }
+
+    /// `canonical -> 1.2x legs -> canonical` over 20 poses, with `passes` relaxation passes.
+    ///
+    /// Returns `(worst root error, worst joint error, that joint, relaxation passes accepted)`.
+    fn round_trip(passes: usize) -> (f32, f32, String, usize) {
+        let rig = Rig::canonical();
+        let legs = fixture::proportioned(&rig, mocap_rig::Group::Leg, 1.2);
+        let opts = cleanup::CleanupOptions {
+            passes,
+            ..cleanup::transfer_options()
+        };
+        let build = |from: &Rig, to: Rig| {
+            let target = TargetRig::automapped(from, to).expect("a canonical-spec clone");
+            IkRetarget::new(
+                from.clone(),
+                target,
+                effectors::transfer_options(),
+                opts.clone(),
+            )
+        };
+        let mut there = build(&rig, legs.clone());
+        let mut again = build(&legs, rig.clone());
+        let mut rng = mocap_rig::testutil::Lcg(1234);
+        let (mut root, mut angle, mut name, mut relaxed) = (0.0f32, 0.0f32, String::new(), 0);
+        for _ in 0..20 {
+            let mut input = frame();
+            input.pose = mocap_rig::testutil::random_pose(&rig, &mut rng, 0.3);
+            let middle = there.retarget(&input);
+            relaxed += there.cleanup_report().accepted;
+            let result = again.retarget(&middle);
+            relaxed += again.cleanup_report().accepted;
+            root = root.max(mocap_core::math::distance(
+                result.pose.root_position,
+                input.pose.root_position,
+            ));
+            for i in 0..rig.len() {
+                let a = result.pose.rotations[i].angle_to(input.pose.rotations[i]);
+                if a > angle {
+                    angle = a;
+                    name = rig.joints[i].name.clone();
+                }
+            }
+        }
+        (root, angle, name, relaxed)
+    }
+
+    #[test]
+    fn no_residual_leaves_the_pipelines_output_bit_identical() {
+        let rig = Rig::canonical();
+        let target = || TargetRig::automapped(&rig, fixture::mixamo(&rig)).expect("conforms");
+        let mut with = Pipeline::transfer(rig.clone(), target(), NoResidual);
+        // The same stages with no residual seam at all, for comparison.
+        let mut post = post::Post::transfer(rig.clone());
+        let mut ik = IkRetarget::transfer(rig.clone(), target());
+        let mut rng = mocap_rig::testutil::Lcg(99);
+        for i in 0..8 {
+            let mut input = frame();
+            input.frame_index = i;
+            input.timestamp = i as f64 / 60.0;
+            input.pose = mocap_rig::testutil::random_pose(&rig, &mut rng, 0.3);
+            let a = with.retarget(&input);
+            let b = ik.retarget(&post.process(&input));
+            assert_eq!(a, b, "frame {i} must be bit-identical, not merely close");
+        }
+    }
+
+    /// A residual test double: counts its calls and records the window it was handed.
+    #[derive(Default)]
+    struct Counting {
+        calls: usize,
+        windows: Vec<usize>,
+    }
+
+    impl Residual for Counting {
+        fn correct(&mut self, w: &[PoseFrame], _p: &mut PoseFrame) {
+            self.calls += 1;
+            self.windows.push(w.len());
+        }
+    }
+
+    #[test]
+    fn the_residual_runs_exactly_once_per_frame_over_a_growing_bounded_window() {
+        let rig = Rig::canonical();
+        let target = TargetRig::automapped(&rig, rig.clone()).expect("conforms");
+        let mut p = Pipeline::live(rig.clone(), target, Counting::default());
+        let frames = WINDOW + 5;
+        for i in 0..frames {
+            let mut input = frame();
+            input.frame_index = i as u64;
+            input.timestamp = i as f64 / 60.0;
+            p.retarget(&input);
+            assert_eq!(p.residual().calls, i + 1, "one call per frame");
+        }
+        // The window grows with the take and is then held at WINDOW.
+        assert_eq!(&p.residual().windows[..4], &[0, 1, 2, 3]);
+        assert!(
+            p.residual().windows[WINDOW..].iter().all(|n| *n == WINDOW),
+            "{:?}",
+            p.residual().windows
+        );
+        p.reset();
+        let mut input = frame();
+        input.frame_index = 99;
+        p.retarget(&input);
+        assert_eq!(
+            *p.residual().windows.last().expect("a call"),
+            0,
+            "reset starts a new take"
+        );
+        assert_eq!(p.residual().calls, frames + 1);
     }
 
     #[test]

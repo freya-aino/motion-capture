@@ -172,12 +172,33 @@ pub fn effector_tasks(
         }
     }
     // Contacts: strict, at the scaled world point the source is locked to.
-    for c in contacts {
-        if let Some((t, point)) = contact_point(canonical, target, &c.effector) {
-            tasks.push(Task::contact(t, point, scale(c.position, sc.root)));
+    push_contact_tasks(
+        canonical,
+        target,
+        contacts
+            .iter()
+            .map(|c| (c.effector.as_str(), scale(c.position, sc.root))),
+        &mut tasks,
+    );
+    tasks
+}
+
+/// Strict contact tasks for `(effector name, world point)` pairs, appended to `tasks`.
+///
+/// The points are already in the target's world (see [`crate::root::scale_contacts`]). An
+/// effector the mapping does not reach is skipped rather than mis-solved. Stage 6 re-uses this
+/// so its penetration relaxation keeps the feet exactly where stage 3 planted them.
+pub fn push_contact_tasks<'a>(
+    canonical: &Rig,
+    target: &TargetRig,
+    contacts: impl IntoIterator<Item = (&'a str, Vec3)>,
+    tasks: &mut Vec<Task>,
+) {
+    for (effector, position) in contacts {
+        if let Some((t, point)) = contact_point(canonical, target, effector) {
+            tasks.push(Task::contact(t, point, position));
         }
     }
-    tasks
 }
 
 /// Orientation task at the rest-aligned source rotation (exactly what stage 1 produced).
@@ -186,23 +207,30 @@ fn push_orientation(tasks: &mut Vec<Task>, target: &TargetRig, w: &WorldPose, s:
     tasks.push(Task::orientation(t, goal, ORIENTATION_WEIGHT));
 }
 
+/// Canonical joint and point an effector (system bone) name acts on, on the source rig.
+///
+/// `None` for the effectors that are not bone-attached: the ground, the centre of mass and the
+/// gaze target.
+pub fn source_point(canonical: &Rig, effector: &str) -> Option<(usize, Point)> {
+    let bone = canonical.system_bone(effector)?;
+    match bone.placement {
+        Placement::Head(s) => Some((s, Point::Head)),
+        Placement::Tail(s) => Some((s, Point::Tail)),
+        Placement::Marker(m) => {
+            let marker = canonical.markers.get(m)?;
+            Some((marker.joint, Point::Local(marker.local)))
+        }
+        _ => None,
+    }
+}
+
 /// Target joint and point a canonical effector (system bone) name acts on.
 pub fn contact_point(
     canonical: &Rig,
     target: &TargetRig,
     effector: &str,
 ) -> Option<(usize, Point)> {
-    let bone = canonical.system_bone(effector)?;
-    let (s, point) = match bone.placement {
-        Placement::Head(s) => (s, Point::Head),
-        Placement::Tail(s) => (s, Point::Tail),
-        Placement::Marker(m) => {
-            let marker = canonical.markers.get(m)?;
-            (marker.joint, Point::Local(marker.local))
-        }
-        // The ground, the centre of mass and the gaze target are not bone-attached.
-        _ => return None,
-    };
+    let (s, point) = source_point(canonical, effector)?;
     let t = target.target(s)?;
     // A marker's local offset is in the source bone's frame: rescale it to the target bone.
     let point = match point {
