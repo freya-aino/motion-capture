@@ -23,13 +23,29 @@ that no other crate depends on `burn` directly.
 - **Generic blocks** (`blocks`): convolution blocks (`ConvBlock`, `BottleneckBlock`, `C2f`,
   `Sppf`), `AttentionBlock`, and `constant_table` for non-trainable tables. Blocks that name a
   `mocap-vision` or `mocap-train` type stay in `mocap-burn`.
-- **Optimisation** (`sam`): Sharpness-Aware Minimisation perturb/restore around any Burn
-  optimiser step.
+- **Optimisation** (`sam`, `optim`): Sharpness-Aware Minimisation perturb/restore around any
+  Burn optimiser step, and `optim::step`, which runs one optimiser step with that double pass
+  optional. `OptimSpec` describes SGD or Adam framework-free, so a recipe can be serialised.
+  `mocap-burn`'s trainer keeps its own copy of the step on purpose: its loss returns `Ok(None)`
+  for a batch with no valid target, which does not fit `step`'s signature.
+- **Networks** (`mlp`, `policy`): `Mlp` over an `MlpConfig` (widths, `Activation`, layer norm,
+  and an `output_gain` of `0.0` for an untrained output of exactly zero), and `ActorCritic`, a
+  diagonal-Gaussian actor with a state-independent log standard deviation, a value critic and
+  an optional shared trunk.
+- **Reinforcement learning** (`ppo`): `PpoLearner` updates an `ActorCritic` from a `Rollout` of
+  flat `f32` vectors that `mocap-rl` fills in. Advantages are used as given, because whitening
+  a rollout with no spread in them would make the whole update `NaN`.
+- **Running normalisation** (`norm`): `RunningNorm`, Welford mean and variance over the
+  observations, framework-free and `serde`-able so it checkpoints with a policy.
+- **Checkpoints** (`checkpoint`): `pack`/`unpack` section framing — the `u64` LE length of
+  every section but the last, then the sections — which is the layout `mocap-burn`'s trainer
+  already saves, generalised from two sections to `n`.
+
+The RL-facing API (`Mlp::forward_flat`, `ActorCritic::act`, `Rollout`) takes and returns plain
+slices, so the mapper side never names a tensor type.
 
 ## Planned
-Generic multilayer perceptrons, a running normaliser, actor-critic networks, a PPO update over
-framework-free rollouts, checkpoint framing, and a VQVAE for the motion prior. The RL-facing API
-takes and returns plain slices, so the mapper side never names a tensor type.
+A VQVAE for the motion prior.
 
 ## Backends
 `flex` (pure-Rust CPU) is the default and the reference for tests; `wgpu` is the
