@@ -11,3 +11,6 @@ mocap-io.workspace = true
 mocap-rig.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+mocap-rig = { workspace = true, features = ["testutil"] }

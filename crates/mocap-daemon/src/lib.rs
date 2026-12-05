@@ -4,6 +4,7 @@
 //! connections is small. One thread per listener, per connection (plus a writer), per session
 //! (source and processing) and per job.
 
+pub mod causality;
 pub mod client;
 pub mod governor;
 pub mod jobs;
@@ -13,7 +14,7 @@ pub mod server;
 pub mod session;
 
 pub use client::Client;
-pub use server::{Daemon, DaemonConfig};
+pub use server::{DEFAULT_TCP_PORT, Daemon, DaemonConfig};
 
 /// Protocol version spoken by the daemon, checked in the client handshake (see SPEC.md).
 pub const PROTOCOL_VERSION: (u16, u16) = mocap_core::protocol::PROTOCOL_VERSION;

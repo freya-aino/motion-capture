@@ -437,3 +437,546 @@ impl Session {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::governor::NoGpu;
+    use crate::pipeline::{Extraction, Identity, Mapper, PassThrough};
+    use mocap_core::math::Quat;
+    use mocap_core::pose::PoseFrame;
+    use mocap_core::protocol::ServerMessage;
+    use mocap_core::stream::Subject;
+    use mocap_rig::testutil::{Lcg, random_pose};
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU32;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mocap-session-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        dir.join(name)
+    }
+
+    fn env(rig: &Arc<Rig>, queue_capacity: usize) -> SessionEnv {
+        SessionEnv {
+            rig: rig.clone(),
+            budget: LiveBudget::default(),
+            sim_hz: 60.0,
+            queue_capacity,
+            gpu: Box::new(NoGpu),
+        }
+    }
+
+    fn options(mode: Mode, source: SourceSpec) -> SessionOptions {
+        SessionOptions {
+            mode,
+            tier: None,
+            source,
+            engine_rate_hz: None,
+        }
+    }
+
+    fn default_stages(rig: &Rig) -> Stages {
+        crate::pipeline::default_stages(&options(Mode::Live, SourceSpec::Push), rig)
+    }
+
+    /// One frame carrying a pose for each of `tracks`, so that per-track state is observable.
+    fn frame(rig: &Rig, index: u64, tracks: &[(u64, f32)]) -> Frame {
+        let mut f = Frame::new("session", index, index as f64 / 30.0);
+        for &(track, angle) in tracks {
+            let mut p = mocap_rig::rest_pose(rig);
+            p.rotations[rig.idx("forearm_l")] = Quat::from_axis_angle([1.0, 0.0, 0.0], angle);
+            let mut s = Subject::new(track);
+            s.body = Some(mocap_rig::canonical::observe(rig, &p, true));
+            f.subjects.push(s);
+        }
+        f
+    }
+
+    fn write_take(path: &std::path::Path, frames: u64) {
+        let rig = Rig::canonical();
+        let mut rng = Lcg(0x5e55);
+        let mut w = TakeWriter::create(path, TakeHeader::new("src", Mode::Transfer)).expect("open");
+        for i in 0..frames {
+            let p = random_pose(&rig, &mut rng, 0.3);
+            let mut f = Frame::new("src", i, i as f64 / 30.0);
+            let mut s = Subject::new(1);
+            s.body = Some(mocap_rig::canonical::observe(&rig, &p, true));
+            f.subjects.push(s);
+            w.push(f).expect("push");
+        }
+        w.finish().expect("finish");
+    }
+
+    /// Collects the poses a subscriber receives, waiting only on silence.
+    fn drain_poses(outbox: &Outbox, want: usize) -> Vec<PoseFrame> {
+        let mut got = vec![];
+        while got.len() < want {
+            match outbox.pop_timeout(Duration::from_secs(10)) {
+                Some(ServerMessage::Event(Event::Pose { frame, .. })) => got.push(frame),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn the_back_pressure_policy_follows_the_mode() {
+        let rig = Arc::new(Rig::canonical());
+        for (mode, want) in [
+            (Mode::Live, Policy::DropOldest),
+            (Mode::Transfer, Policy::Block),
+        ] {
+            let s = Session::new(
+                1,
+                options(mode, SourceSpec::Push),
+                "canonical".into(),
+                default_stages(&rig),
+                env(&rig, 4),
+            );
+            assert_eq!(s.policy(), want, "{mode:?}");
+            s.close();
+        }
+    }
+
+    /// A stage slow enough that the input queue fills while the test pushes.
+    struct Slow(Duration);
+    impl Mapper for Slow {
+        fn map(&mut self, _f: &Frame, _s: &Style) -> Vec<PoseFrame> {
+            std::thread::sleep(self.0);
+            vec![]
+        }
+    }
+
+    fn slow_stages(d: Duration) -> Stages {
+        Stages {
+            extraction: Box::new(PassThrough),
+            mapper: Box::new(Slow(d)),
+            retarget: Box::new(Identity),
+        }
+    }
+
+    /// docs/modes.md: Live *drops oldest*, Transfer *blocks and never drops*. The session is
+    /// where the policy is chosen; `queue.rs` tests the mechanism itself.
+    #[test]
+    fn live_drops_under_load_and_transfer_does_not() {
+        let rig = Arc::new(Rig::canonical());
+        let push = |mode| {
+            let s = Session::new(
+                1,
+                options(mode, SourceSpec::Push),
+                "canonical".into(),
+                slow_stages(Duration::from_millis(20)),
+                env(&rig, 2),
+            );
+            for i in 0..12 {
+                assert!(s.push_frame(frame(&rig, i, &[])), "push must be accepted");
+            }
+            // Every frame has been accounted for once the pipeline is idle.
+            while s.info().frames_out + s.info().dropped < 12 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let info = s.info();
+            s.close();
+            info
+        };
+        let live = push(Mode::Live);
+        assert_eq!(live.frames_in, 12);
+        assert!(live.dropped > 0, "Live must drop oldest under load");
+        assert_eq!(live.frames_out + live.dropped, 12);
+        let transfer = push(Mode::Transfer);
+        assert_eq!(
+            (transfer.frames_in, transfer.frames_out, transfer.dropped),
+            (12, 12, 0),
+            "Transfer must never drop a frame"
+        );
+    }
+
+    #[test]
+    fn each_track_gets_its_own_solver_state() {
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Live, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 16),
+        );
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
+        s.subscribe(1, vec![StreamKind::Poses], outbox.clone());
+        // Two subjects held at different elbow angles for several frames.
+        for i in 0..4 {
+            assert!(s.push_frame(frame(&rig, i, &[(1, 0.0), (2, 0.6)])));
+        }
+        let poses = drain_poses(&outbox, 8);
+        assert_eq!(poses.len(), 8);
+        let fa = rig.idx("forearm_l");
+        let angle = |track: u64| {
+            poses
+                .iter()
+                .filter(|p| p.track_id == track)
+                .map(|p| p.pose.rotations[fa].angle_to(Quat::IDENTITY))
+                .next_back()
+                .expect("a pose per track")
+        };
+        // Each track keeps its own pose: state does not leak between them. The noise floor of
+        // `angle_to` is ~9e-4 rad, so nothing here is asserted tighter than 1e-3.
+        assert!(angle(1) < 0.05, "track 1: {}", angle(1));
+        assert!((angle(2) - 0.6).abs() < 0.05, "track 2: {}", angle(2));
+        s.close();
+    }
+
+    #[test]
+    fn a_push_session_cycles_between_idle_and_capturing() {
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Live, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 4),
+        );
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
+        s.subscribe(1, vec![], outbox.clone());
+        assert_eq!(s.state(), SessionState::Idle);
+        s.start_capture().expect("start");
+        assert_eq!(s.state(), SessionState::Capturing);
+        // Idempotent: a second start does not reset or duplicate anything.
+        s.start_capture().expect("start again");
+        assert_eq!(s.state(), SessionState::Capturing);
+        s.stop_capture();
+        assert_eq!(s.state(), SessionState::Idle);
+        // Stopping when already idle is a no-op.
+        s.stop_capture();
+        assert_eq!(s.state(), SessionState::Idle);
+        // State changes reach every subscriber regardless of the streams it asked for.
+        let states: Vec<SessionState> = std::iter::from_fn(|| outbox.pop_timeout(Duration::ZERO))
+            .filter_map(|m| match m {
+                ServerMessage::Event(Event::SessionState { state, .. }) => Some(state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![SessionState::Capturing, SessionState::Idle],
+            "an unchanged state must not be republished"
+        );
+        s.close();
+    }
+
+    #[test]
+    fn a_take_source_finishes_and_then_replays_again() {
+        let path = tmp("replay.take");
+        write_take(&path, 6);
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(
+                Mode::Transfer,
+                SourceSpec::Take {
+                    path: path.display().to_string(),
+                    realtime: false,
+                    looped: false,
+                },
+            ),
+            "canonical".into(),
+            slow_stages(Duration::ZERO),
+            env(&rig, 8),
+        );
+        s.start_capture().expect("start");
+        while s.state() != SessionState::Finished {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.info().frames_in, 6);
+        // A finished source can be started again: `stop_capture` joins the old source thread
+        // first, so the second run does not race the first.
+        s.stop_capture();
+        s.start_capture().expect("restart");
+        while s.state() != SessionState::Finished {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.info().frames_in, 12);
+        s.close();
+    }
+
+    #[test]
+    fn a_missing_source_file_fails_without_changing_the_state() {
+        let rig = Arc::new(Rig::canonical());
+        for source in [
+            SourceSpec::Take {
+                path: "/nonexistent.take".into(),
+                realtime: false,
+                looped: false,
+            },
+            SourceSpec::Bvh {
+                path: "/nonexistent.bvh".into(),
+                realtime: false,
+            },
+        ] {
+            let s = Session::new(
+                1,
+                options(Mode::Transfer, source),
+                "canonical".into(),
+                slow_stages(Duration::ZERO),
+                env(&rig, 4),
+            );
+            assert!(s.start_capture().is_err());
+            assert_eq!(s.state(), SessionState::Idle, "a failed start stays idle");
+            s.close();
+        }
+    }
+
+    #[test]
+    fn closing_joins_the_threads_and_is_safe_twice() {
+        let path = tmp("close.take");
+        write_take(&path, 8);
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(
+                Mode::Transfer,
+                SourceSpec::Take {
+                    path: path.display().to_string(),
+                    realtime: true,
+                    looped: true,
+                },
+            ),
+            "canonical".into(),
+            slow_stages(Duration::from_millis(5)),
+            env(&rig, 4),
+        );
+        s.start_capture().expect("start");
+        s.close();
+        // Both threads have been joined and taken, and the input queue is closed, so nothing is
+        // still running behind the session.
+        assert!(s.source.lock().expect("lock").is_none());
+        assert!(s.worker.lock().expect("lock").is_none());
+        assert!(s.input.is_closed());
+        assert!(
+            !s.push_frame(frame(&rig, 0, &[])),
+            "a closed session takes no frames"
+        );
+        s.close();
+    }
+
+    #[test]
+    fn recording_is_exclusive_and_reports_its_path() {
+        let path = tmp("rec.take");
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Transfer, SourceSpec::Push),
+            "student-s".into(),
+            default_stages(&rig),
+            env(&rig, 8),
+        );
+        assert!(s.stop_recording().is_err(), "not recording yet");
+        s.start_recording(&path.display().to_string())
+            .expect("start");
+        assert_eq!(s.info().recording, Some(path.display().to_string()));
+        assert_eq!(
+            s.start_recording(&path.display().to_string()),
+            Err("already recording".into())
+        );
+        for i in 0..3 {
+            s.push_frame(frame(&rig, i, &[(1, 0.1)]));
+        }
+        let (got, frames) = s.stop_recording().expect("stop");
+        assert_eq!((got, frames), (path.display().to_string(), 3));
+        assert_eq!(s.info().recording, None);
+        // The tier is recorded with the Take, so a Live recording can be re-processed later
+        // (docs/modes.md, "Live to Transfer workflow").
+        let r = TakeReader::open(&path).expect("open");
+        assert_eq!(
+            r.header.metadata.get(keys::TIER),
+            Some(&Value::Text("student-s".into()))
+        );
+        s.close();
+    }
+
+    #[test]
+    fn subscriptions_are_one_per_connection_and_removable() {
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Live, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 8),
+        );
+        let first: Arc<Outbox> = Arc::new(Queue::new(16));
+        let second: Arc<Outbox> = Arc::new(Queue::new(16));
+        s.subscribe(1, vec![StreamKind::Poses], first.clone());
+        // The same connection re-subscribing replaces its earlier registration rather than
+        // doubling every event.
+        s.subscribe(1, vec![StreamKind::Poses], second.clone());
+        s.push_frame(frame(&rig, 0, &[(1, 0.2)]));
+        assert!(drain_poses(&second, 1).len() == 1);
+        assert!(first.is_empty(), "the replaced outbox must get nothing");
+        s.unsubscribe(1);
+        s.unsubscribe(1);
+        s.push_frame(frame(&rig, 1, &[(1, 0.2)]));
+        // Nothing arrives after unsubscribing (a short wait: this asserts absence).
+        assert_eq!(second.pop_timeout(Duration::from_millis(200)), None);
+        s.close();
+    }
+
+    #[test]
+    fn only_live_sessions_report_a_governor() {
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Transfer, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 8),
+        );
+        for i in 0..4 {
+            s.push_frame(frame(&rig, i, &[(1, 0.0)]));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            s.governor_status(),
+            None,
+            "Transfer has no budget governor (docs/modes.md)"
+        );
+        s.close();
+    }
+
+    /// Records the quality-ladder steps the governor pushes down to extraction.
+    struct Degradable(Arc<AtomicU32>);
+    impl Extraction for Degradable {
+        fn process(&mut self, frame: Frame) -> Frame {
+            frame
+        }
+        fn set_ladder_step(&mut self, step: u32) {
+            self.0.store(step, Ordering::SeqCst);
+        }
+    }
+
+    /// docs/modes.md, design rule 7: the governor *moves the session along a quality ladder*.
+    /// This is the wiring test - a step decided by the governor must reach the extraction stage
+    /// and be reported in the frame metadata - so it drives a mapper that cannot meet the 30 Hz
+    /// deadline and waits for the governor to react. No assertion on how long that takes: the
+    /// governor's evaluation interval is wall-clock, but the frame rate is not.
+    #[test]
+    fn a_ladder_step_reaches_the_extraction_stage() {
+        let rig = Arc::new(Rig::canonical());
+        let step = Arc::new(AtomicU32::new(0));
+        let s = Session::new(
+            1,
+            options(Mode::Live, SourceSpec::Push),
+            "canonical".into(),
+            Stages {
+                extraction: Box::new(Degradable(step.clone())),
+                // 40 ms per frame against a 33 ms deadline: p99 is over budget at once.
+                mapper: Box::new(Slow(Duration::from_millis(40))),
+                retarget: Box::new(Identity),
+            },
+            env(&rig, 2),
+        );
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
+        s.subscribe(
+            1,
+            vec![StreamKind::Frames, StreamKind::Governor],
+            outbox.clone(),
+        );
+        let mut i = 0;
+        let give_up = Instant::now() + Duration::from_secs(60);
+        while step.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < give_up, "the governor never stepped down");
+            s.push_frame(frame(&rig, i, &[(1, 0.0)]));
+            i += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(step.load(Ordering::SeqCst), 1, "one rung at a time");
+        // The degradation is visible to clients, in the frames and in the governor report.
+        let mut saw_step = false;
+        let mut saw_report = false;
+        while let Some(m) = outbox.pop_timeout(Duration::from_secs(5)) {
+            match m {
+                ServerMessage::Event(Event::Frame { frame, .. }) => {
+                    assert_eq!(frame.mode(), Some(Mode::Live));
+                    if frame.metadata.get(keys::LADDER_STEP) == Some(&Value::Int(1)) {
+                        saw_step = true;
+                    }
+                }
+                ServerMessage::Event(Event::Governor { status, .. }) => {
+                    assert!(status.over_budget);
+                    assert_eq!(status.tier, "canonical");
+                    saw_report = true;
+                }
+                _ => {}
+            }
+            if saw_step && saw_report {
+                break;
+            }
+            s.push_frame(frame(&rig, i, &[(1, 0.0)]));
+            i += 1;
+        }
+        assert!(
+            saw_step,
+            "the ladder step must be reported in frame metadata"
+        );
+        assert!(
+            saw_report,
+            "the governor must report its status to subscribers"
+        );
+        assert!(s.governor_status().is_some_and(|g| g.ladder_step >= 1));
+        s.close();
+    }
+
+    #[test]
+    fn an_invalid_frame_is_dropped_without_stopping_the_pipeline() {
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Live, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 8),
+        );
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
+        s.subscribe(1, vec![StreamKind::Poses], outbox.clone());
+        // Two frames claiming the same index: the stream validator rejects the second.
+        s.push_frame(frame(&rig, 0, &[(1, 0.1)]));
+        s.push_frame(frame(&rig, 0, &[(1, 0.1)]));
+        s.push_frame(frame(&rig, 1, &[(1, 0.1)]));
+        let poses = drain_poses(&outbox, 3);
+        assert_eq!(poses.len(), 2, "the duplicate frame must be dropped");
+        assert_eq!(s.info().frames_out, 2);
+        s.close();
+    }
+
+    #[test]
+    fn a_pushed_calibration_is_adopted() {
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Transfer, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 8),
+        );
+        s.push_calibration(Calibration::default());
+        s.push_frame(frame(&rig, 0, &[(1, 0.0)]));
+        while s.info().frames_out < 1 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The calibration reaches the recording header, which is the observable effect.
+        let path = tmp("calibrated.take");
+        s.start_recording(&path.display().to_string()).expect("rec");
+        s.push_frame(frame(&rig, 1, &[(1, 0.0)]));
+        let (_, frames) = s.stop_recording().expect("stop");
+        assert_eq!(frames, 1);
+        assert!(
+            TakeReader::open(&path)
+                .expect("open")
+                .header
+                .calibration
+                .is_some()
+        );
+        s.close();
+    }
+}

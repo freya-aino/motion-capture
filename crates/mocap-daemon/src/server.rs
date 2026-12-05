@@ -27,6 +27,14 @@ use std::time::{Duration, Instant};
 
 pub const SERVER_NAME: &str = concat!("mocap-daemon ", env!("CARGO_PKG_VERSION"));
 
+/// Published default port for the TCP loopback transport.
+///
+/// Part of the protocol contract, not a daemon implementation detail: a client that has no way
+/// to be told a port (the Blender addon's connection panel, an engine plugin) must default to
+/// this one, and the daemon's own default listener uses it ([`DaemonConfig::default_tcp`]).
+/// Anything else makes the two sides guess at each other.
+pub const DEFAULT_TCP_PORT: u16 = 9510;
+
 /// What the daemon advertises in the handshake.
 pub const CAPABILITIES: [&str; 9] = [
     "frames",
@@ -77,6 +85,12 @@ impl DaemonConfig {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join("mocap.sock")
+    }
+
+    /// Default TCP listener: loopback on [`DEFAULT_TCP_PORT`]. Remote addresses are refused, so
+    /// the host is fixed.
+    pub fn default_tcp() -> SocketAddr {
+        SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, DEFAULT_TCP_PORT))
     }
 }
 
@@ -531,4 +545,372 @@ fn start_job(inner: &Arc<Inner>, outbox: &Arc<Outbox>, kind: JobKind) -> Reply {
     jobs.retain(|_, j| !j.is_finished());
     jobs.insert(id, job);
     Reply::JobStarted { job: id }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mocap_core::mode::Mode;
+    use mocap_core::protocol::{SessionOptions, SourceSpec, StreamKind, Style};
+
+    fn config() -> DaemonConfig {
+        let mut c = DaemonConfig::new(Rig::canonical());
+        c.tcp = Some("127.0.0.1:0".parse().expect("loopback"));
+        c
+    }
+
+    /// The dispatch arms under test need an `Inner`, which `Daemon::start` builds privately.
+    fn inner(config: DaemonConfig) -> Arc<Inner> {
+        Arc::new(Inner {
+            config,
+            sessions: Mutex::new(BTreeMap::new()),
+            jobs: Mutex::new(BTreeMap::new()),
+            next_id: AtomicU64::new(1),
+            next_conn: AtomicU64::new(1),
+            started: Instant::now(),
+            shutdown: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn default_socket_is_under_the_runtime_dir() {
+        let p = DaemonConfig::default_socket();
+        assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("mocap.sock"));
+        // Reading the environment, not writing it: a test that set XDG_RUNTIME_DIR would race
+        // every other test in the binary.
+        let expected = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        assert_eq!(p.parent(), Some(expected.as_path()));
+    }
+
+    #[test]
+    fn default_tcp_is_the_published_loopback_port() {
+        let a = DaemonConfig::default_tcp();
+        assert!(a.ip().is_loopback());
+        assert_eq!(a.port(), DEFAULT_TCP_PORT);
+        assert_eq!(DEFAULT_TCP_PORT, 9510, "the published port must not drift");
+    }
+
+    #[test]
+    fn a_daemon_needs_a_listener() {
+        assert!(matches!(
+            Daemon::start(DaemonConfig::new(Rig::canonical())),
+            Err(ServeError::NoListener)
+        ));
+    }
+
+    #[test]
+    fn a_taken_port_is_refused_rather_than_shadowed() {
+        let held = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = held.local_addr().expect("addr");
+        let mut c = DaemonConfig::new(Rig::canonical());
+        c.tcp = Some(addr);
+        match Daemon::start(c) {
+            Err(ServeError::Bind(what, _)) => assert_eq!(what, addr.to_string()),
+            other => panic!("a second bind must fail: {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn startup_and_shutdown_are_idempotent() {
+        let d = Daemon::start(config()).expect("start");
+        assert!(!d.is_shut_down());
+        assert!(d.tcp_addr.is_some_and(|a| a.port() != 0));
+        d.shutdown();
+        assert!(d.is_shut_down());
+        // A second (and third) shutdown is a no-op, not a double close of sessions and jobs.
+        d.shutdown();
+        d.shutdown();
+        assert!(d.is_shut_down());
+        // `wait` joins the listener threads, which the shutdown flag has already stopped.
+        d.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_removes_the_socket_file() {
+        let dir = std::env::temp_dir().join(format!("mocap-server-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("wait.sock");
+        let mut c = DaemonConfig::new(Rig::canonical());
+        c.socket = Some(path.clone());
+        let d = Daemon::start(c).expect("start");
+        assert!(path.exists());
+        assert_eq!(d.socket.as_deref(), Some(path.as_path()));
+        d.shutdown();
+        d.wait();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn status_and_session_listing_report_what_is_running() {
+        let inner = inner(config());
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(16));
+        let Ok(Reply::Status(s)) = handle(&inner, 1, &outbox, Command::Status) else {
+            panic!("status")
+        };
+        assert_eq!((s.sessions, s.jobs), (0, 0));
+        assert_eq!(s.protocol, PROTOCOL_VERSION);
+        assert!(s.server.starts_with("mocap-daemon"));
+        assert!(s.uptime_s >= 0.0);
+        assert_eq!(
+            handle(&inner, 1, &outbox, Command::ListSessions),
+            Ok(Reply::Sessions(vec![]))
+        );
+
+        let opts = SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: None,
+        };
+        let Ok(Reply::SessionCreated { session }) =
+            handle(&inner, 1, &outbox, Command::CreateSession(opts))
+        else {
+            panic!("create")
+        };
+        let Ok(Reply::Sessions(list)) = handle(&inner, 1, &outbox, Command::ListSessions) else {
+            panic!("list")
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            (list[0].session, list[0].tier.as_str()),
+            (session, "canonical")
+        );
+        let Ok(Reply::Status(s)) = handle(&inner, 1, &outbox, Command::Status) else {
+            panic!("status")
+        };
+        assert_eq!(s.sessions, 1);
+        shutdown(&inner);
+    }
+
+    #[test]
+    fn commands_for_an_unknown_session_fail_with_its_id() {
+        let inner = inner(config());
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(16));
+        let missing = [
+            Command::CloseSession { session: 77 },
+            Command::StartCapture { session: 77 },
+            Command::StopCapture { session: 77 },
+            Command::StartRecording {
+                session: 77,
+                path: "x.take".into(),
+            },
+            Command::StopRecording { session: 77 },
+            Command::Subscribe {
+                session: 77,
+                streams: vec![StreamKind::Poses],
+            },
+            Command::Unsubscribe { session: 77 },
+            Command::SetStyle {
+                session: 77,
+                style: Style::default(),
+            },
+        ];
+        for c in missing {
+            let label = format!("{c:?}");
+            assert_eq!(
+                handle(&inner, 1, &outbox, c),
+                Err("no session 77".into()),
+                "{label}"
+            );
+        }
+        assert_eq!(
+            handle(&inner, 1, &outbox, Command::CancelJob { job: 77 }),
+            Err("no job 77".into())
+        );
+        assert!(
+            handle(
+                &inner,
+                1,
+                &outbox,
+                Command::LoadTake {
+                    path: "/nonexistent.take".into()
+                }
+            )
+            .is_err()
+        );
+        shutdown(&inner);
+    }
+
+    #[test]
+    fn subscribe_unsubscribe_and_style_validation_round_trip() {
+        let inner = inner(config());
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(16));
+        let Ok(Reply::SessionCreated { session }) = handle(
+            &inner,
+            1,
+            &outbox,
+            Command::CreateSession(SessionOptions {
+                mode: Mode::Transfer,
+                tier: None,
+                source: SourceSpec::Push,
+                engine_rate_hz: None,
+            }),
+        ) else {
+            panic!("create")
+        };
+        for c in [
+            Command::Subscribe {
+                session,
+                streams: vec![StreamKind::Poses, StreamKind::Engine],
+            },
+            Command::Unsubscribe { session },
+            Command::StartCapture { session },
+            Command::StopCapture { session },
+            Command::SetStyle {
+                session,
+                style: Style {
+                    s: 1.0,
+                    ..Style::default()
+                },
+            },
+            // `Shutdown` only answers; `serve_connection` is what stops the listeners.
+            Command::Shutdown,
+        ] {
+            let label = format!("{c:?}");
+            assert_eq!(handle(&inner, 1, &outbox, c), Ok(Reply::Ok), "{label}");
+        }
+        assert!(!inner.shutdown.load(Ordering::SeqCst));
+        // `s` outside [0, 1] is rejected at the edge, so no stage ever sees it.
+        for s in [-0.1, 1.1, f32::NAN] {
+            assert!(
+                handle(
+                    &inner,
+                    1,
+                    &outbox,
+                    Command::SetStyle {
+                        session,
+                        style: Style {
+                            s,
+                            ..Style::default()
+                        }
+                    }
+                )
+                .is_err(),
+                "s = {s} must be refused"
+            );
+        }
+        // Closing twice: the first removes the session, the second cannot find it.
+        assert_eq!(
+            handle(&inner, 1, &outbox, Command::CloseSession { session }),
+            Ok(Reply::Ok)
+        );
+        assert!(
+            handle(&inner, 1, &outbox, Command::CloseSession { session }).is_err(),
+            "a closed session must not be closable again"
+        );
+        shutdown(&inner);
+    }
+
+    #[test]
+    fn a_live_session_that_does_not_fit_the_vram_cap_is_refused() {
+        struct SmallCard;
+        impl GpuProbe for SmallCard {
+            fn utilisation(&mut self) -> Option<f32> {
+                None
+            }
+            fn vram_used(&mut self) -> Option<u64> {
+                None
+            }
+            fn vram_total(&mut self) -> Option<u64> {
+                Some(1 << 30)
+            }
+        }
+        let mut c = config();
+        c.tiers = vec![Tier {
+            name: "big".into(),
+            vram_bytes: 8 << 30,
+        }];
+        c.gpu = Arc::new(|| Box::new(SmallCard));
+        let inner = inner(c);
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(16));
+        let opts = |mode| {
+            Command::CreateSession(SessionOptions {
+                mode,
+                tier: None,
+                source: SourceSpec::Push,
+                engine_rate_hz: None,
+            })
+        };
+        let e = handle(&inner, 1, &outbox, opts(Mode::Live)).expect_err("must not fit");
+        assert!(e.contains("big"), "{e}");
+        // Transfer has no cap, so the same tier is fine there (docs/modes.md).
+        assert!(matches!(
+            handle(&inner, 1, &outbox, opts(Mode::Transfer)),
+            Ok(Reply::SessionCreated { .. })
+        ));
+        shutdown(&inner);
+    }
+
+    #[test]
+    fn finished_jobs_are_reaped_when_a_new_one_starts() {
+        let inner = inner(config());
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
+        let missing_take = || JobKind::Bake {
+            // A job on a missing Take fails immediately, so it becomes reapable on its own.
+            take: "/nonexistent.take".into(),
+            start: None,
+            end: None,
+            step: 1,
+        };
+        let Reply::JobStarted { job: first } = start_job(&inner, &outbox, missing_take()) else {
+            panic!("started")
+        };
+        inner.jobs.lock().expect("lock")[&first].join();
+        let Reply::JobStarted { job: second } = start_job(&inner, &outbox, missing_take()) else {
+            panic!("started")
+        };
+        assert!(second > first);
+        let jobs = inner.jobs.lock().expect("lock");
+        assert_eq!(jobs.keys().copied().collect::<Vec<_>>(), vec![second]);
+        drop(jobs);
+        shutdown(&inner);
+    }
+
+    #[test]
+    fn shutdown_closes_sessions_and_cancels_jobs() {
+        let inner = inner(config());
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
+        handle(
+            &inner,
+            1,
+            &outbox,
+            Command::CreateSession(SessionOptions {
+                mode: Mode::Live,
+                tier: None,
+                source: SourceSpec::Push,
+                engine_rate_hz: None,
+            }),
+        )
+        .expect("create");
+        start_job(
+            &inner,
+            &outbox,
+            JobKind::Bake {
+                take: "/nonexistent.take".into(),
+                start: None,
+                end: None,
+                step: 1,
+            },
+        );
+        shutdown(&inner);
+        assert!(inner.shutdown.load(Ordering::SeqCst));
+        assert!(inner.sessions.lock().expect("lock").is_empty());
+        assert!(inner.jobs.lock().expect("lock").is_empty());
+        // Idempotent: nothing is joined or closed twice.
+        shutdown(&inner);
+    }
+
+    #[test]
+    fn capabilities_are_distinct_and_advertise_the_documented_streams() {
+        let mut seen: Vec<&str> = CAPABILITIES.to_vec();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), CAPABILITIES.len(), "duplicate capability");
+        for required in ["frames", "poses", "engine", "governor"] {
+            assert!(CAPABILITIES.contains(&required), "missing {required}");
+        }
+    }
 }

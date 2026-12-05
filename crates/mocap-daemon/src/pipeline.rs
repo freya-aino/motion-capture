@@ -195,4 +195,177 @@ mod tests {
         assert!((mid - 0.1 * (1.0 / 60.0) / 0.034).abs() < 1e-3);
         assert!(out.iter().map(|p| p.frame_index).eq(0..7));
     }
+
+    use mocap_core::stream::Subject;
+    use mocap_rig::canonical::LiveSolver;
+    use mocap_rig::testutil::{Lcg, random_pose};
+
+    fn clip(rig: &Rig, n: u64) -> Vec<Frame> {
+        let mut rng = Lcg(0xc11b);
+        (0..n)
+            .map(|i| {
+                let p = random_pose(rig, &mut rng, 0.5);
+                let mut f = Frame::new("pipeline", i, i as f64 / 30.0);
+                let mut s = Subject::new(1);
+                s.body = Some(mocap_rig::canonical::observe(rig, &p, true));
+                f.subjects.push(s);
+                f
+            })
+            .collect()
+    }
+
+    fn mapped(rig: &Rig, frames: &[Frame], style: &Style) -> Vec<PoseFrame> {
+        let mut m = CanonicalMapper::new(rig.clone());
+        frames.iter().flat_map(|f| m.map(f, style)).collect()
+    }
+
+    /// docs/modes.md, shared invariants: *`s = 0` is physical realism in both modes*. At `s = 0`
+    /// the mapper's style step must therefore be a no-op, not merely a small perturbation: the
+    /// output has to equal the plain solve with the rig's channel clamp and nothing else.
+    #[test]
+    fn s_zero_is_exactly_the_unstyled_path() {
+        let rig = Rig::canonical();
+        let frames = clip(&rig, 12);
+        let styled = mapped(&rig, &frames, &Style::default());
+
+        let mut solver = LiveSolver::new(rig.clone(), CanonicalOptions::default());
+        let unstyled: Vec<PoseFrame> = frames
+            .iter()
+            .flat_map(|f| {
+                let mut out = solver.frame(f);
+                for p in &mut out {
+                    clamp_channels(&rig, &mut p.pose);
+                }
+                out
+            })
+            .collect();
+        assert_eq!(styled.len(), 12);
+        // Bit-identical: `PoseFrame`'s `PartialEq` compares every quaternion component, which is
+        // stricter than anything reachable through `Quat::angle_to` (noise floor ~9e-4 rad).
+        assert_eq!(styled, unstyled, "s = 0 must not touch the pose");
+    }
+
+    /// Squash/stretch is gated on `s > 0`, so enabling it at `s = 0` must change nothing. The
+    /// overlap operator is stateful, which is exactly why this is worth asserting.
+    #[test]
+    fn squash_stretch_at_s_zero_changes_nothing() {
+        let rig = Rig::canonical();
+        let frames = clip(&rig, 12);
+        let off = mapped(&rig, &frames, &Style::default());
+        let on = mapped(
+            &rig,
+            &frames,
+            &Style {
+                s: 0.0,
+                squash_stretch: true,
+                ..Style::default()
+            },
+        );
+        assert_eq!(on, off);
+        // ...and above zero it does change something, so the test above is not vacuous.
+        let loud = mapped(
+            &rig,
+            &frames,
+            &Style {
+                s: 1.0,
+                squash_stretch: true,
+                ..Style::default()
+            },
+        );
+        assert_ne!(loud, off, "s = 1 with squash/stretch must do something");
+    }
+
+    /// The same clip through the same mapper twice is bit-identical, at `s = 0` and above it:
+    /// docs/modes.md requires Transfer to be fully reproducible, and the Live path is
+    /// reproducible too given the same frame schedule.
+    #[test]
+    fn mapping_the_same_clip_twice_is_bit_identical() {
+        let rig = Rig::canonical();
+        let frames = clip(&rig, 12);
+        for style in [
+            Style::default(),
+            Style {
+                s: 0.5,
+                squash_stretch: true,
+                ..Style::default()
+            },
+        ] {
+            let a = mapped(&rig, &frames, &style);
+            let b = mapped(&rig, &frames, &style);
+            assert_eq!(a, b, "s = {} is not reproducible", style.s);
+        }
+    }
+
+    /// Channels are clamped to the rig's bounds and then scaled by `s`, so at `s = 0` the
+    /// deformation layer is at rest whatever an upstream stage wrote.
+    #[test]
+    fn channels_are_at_rest_at_s_zero() {
+        let rig = Rig::canonical();
+        let frames = clip(&rig, 4);
+        // At s = 0 every channel is zero (rest); at s = 1 they are whatever the rig allows.
+        for p in mapped(&rig, &frames, &Style::default()) {
+            for (name, v) in &p.pose.channels {
+                assert_eq!(*v, 0.0, "channel {name} must be at rest at s = 0");
+            }
+        }
+    }
+
+    /// The engine resampler never looks ahead: with only one pose in hand it emits that pose and
+    /// nothing else, so it adds at most one input frame of latency.
+    #[test]
+    fn the_engine_resampler_does_not_look_ahead() {
+        let mut r = EngineResampler::new(60.0);
+        let mut out = vec![];
+        r.push(pose(0.0, 0.0), &mut out);
+        assert_eq!(out.len(), 1, "the first pose is emitted as-is");
+        assert_eq!(out[0].timestamp, 0.0);
+        out.clear();
+        // A second pose 1/60 s later yields exactly one sample, interpolated between the two.
+        r.push(pose(1.0 / 60.0, 0.1), &mut out);
+        assert_eq!(out.len(), 1);
+        assert!((out[0].timestamp - 1.0 / 60.0).abs() < 1e-9);
+        // Tracks are independent: a new track starts its own clock.
+        let mut second = pose(0.5, 0.0);
+        second.track_id = 2;
+        out.clear();
+        r.push(second, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].track_id, out[0].frame_index), (2, 0));
+    }
+
+    /// A rate of zero or less would divide by zero; the resampler clamps it to 1 Hz.
+    #[test]
+    fn a_non_positive_engine_rate_is_clamped() {
+        for rate in [0.0, -30.0] {
+            let mut r = EngineResampler::new(rate);
+            let mut out = vec![];
+            r.push(pose(0.0, 0.0), &mut out);
+            r.push(pose(2.5, 0.0), &mut out);
+            // 1 Hz: the pose at t = 0, then samples at t = 1 and t = 2.
+            let times: Vec<f64> = out.iter().map(|p| p.timestamp).collect();
+            assert_eq!(times, vec![0.0, 1.0, 2.0], "rate {rate}");
+        }
+    }
+
+    /// Two poses with the same timestamp cannot be interpolated; the resampler takes the newer
+    /// one rather than producing a NaN.
+    #[test]
+    fn a_zero_length_span_takes_the_newer_pose() {
+        let mut r = EngineResampler::new(60.0);
+        let mut out = vec![];
+        r.push(pose(0.0, 0.0), &mut out);
+        out.clear();
+        // Same timestamp as the sample that is due: span is zero.
+        r.push(pose(1.0 / 60.0, 0.3), &mut out);
+        out.clear();
+        r.push(pose(1.0 / 60.0, 0.6), &mut out);
+        for p in &out {
+            assert!(
+                p.pose
+                    .rotations
+                    .iter()
+                    .all(|q| q.0.iter().all(|c| c.is_finite()))
+            );
+        }
+    }
 }
