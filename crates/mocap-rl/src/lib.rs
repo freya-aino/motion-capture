@@ -1,1 +1,57 @@
-//! RL environments, PPO and policy networks for the Physical Body (see SPEC.md).
+//! RL environments, PPO plumbing and reward terms for the Physical Body (see SPEC.md).
+//!
+//! This crate owns everything about the reinforcement-learning task except the tensors: the
+//! observation and action layouts, the reward, episode handling, the vectorised environment,
+//! the procedural reference clips, the target corruption, rollout collection with GAE, the
+//! training loop and the evaluation metrics. Tensors are reached only through [`mocap_nn`]'s
+//! slice-based API, so `burn` never appears here (`tools/check_deps.py`).
+//!
+//! **What this is not.** There is no mocap corpus in this repository and no usable GPU, so
+//! every clip a policy here can be trained on is procedural ([`clips`]) and every number the
+//! tests assert is a property of the implementation, not a measurement of motion quality.
+//! Nothing trained with this crate is a validated result.
+//!
+//! The pieces:
+//!
+//! - [`obs`], [`action`]: the frozen, self-describing observation and action layouts.
+//! - [`reward`]: the tracking and regularisation terms.
+//! - [`episode`]: termination and reference-state initialisation.
+//! - [`env`]: [`env::TrackingEnv`] over any [`mocap_physics::PhysicsBackend`].
+//! - [`clips`]: the procedural reference clips that stand in for a dataset.
+//! - [`noise`]: target corruption from a `mocap-vision` noise profile, read as data.
+//! - [`rollout`]: GAE, advantage normalisation and [`mocap_nn::ppo::Rollout`] filling.
+//! - [`train`]: the PPO training loop and its checkpoints.
+//! - [`metrics`]: the evaluation harness.
+
+pub mod action;
+pub mod obs;
+
+pub use action::ActionLayout;
+pub use obs::{ObsContext, ObsLayout, ObsOffsets};
+
+/// Everything that can go wrong in this crate.
+#[derive(Debug, thiserror::Error)]
+pub enum RlError {
+    #[error("{what} expected {expected} values, got {got}")]
+    Width {
+        what: &'static str,
+        expected: usize,
+        got: usize,
+    },
+    #[error("invalid {what}: {why}")]
+    Invalid { what: &'static str, why: String },
+    #[error("noise profile: {0}")]
+    Profile(String),
+    #[error("noise profile is not valid TOML: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error(
+        "this checkpoint was trained on body {want:#018x}, but the body in hand is {got:#018x}"
+    )]
+    BodyMismatch { want: u64, got: u64 },
+    #[error("checkpoint: {0}")]
+    Checkpoint(String),
+    #[error("physics: {0}")]
+    Physics(String),
+    #[error(transparent)]
+    Nn(#[from] mocap_nn::NnError),
+}
