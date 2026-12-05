@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+
+id = "mocap_blender"
+version = "0.1.0"
+name = "Motion Capture"
+tagline = "Drive Rigify characters from the local mocap daemon"
+maintainer = "freya"
+type = "add-on"
+
+# Baseline pinned in addons/blender/SPEC.md and crates/mocap-rig/SPEC.md.
+blender_version_min = "5.2.3"
+
+license = ["SPDX:GPL-3.0-only"]

@@ -1,4 +1,4 @@
-//! Architecture definitions for the extraction models (spec 03, 04). Must not depend on the
+//! Architecture definitions for the extraction models (see SPEC.md). Must not depend on the
 //! physics side.
 //!
 //! Only framework-independent descriptions live here: configs with shape validation and the

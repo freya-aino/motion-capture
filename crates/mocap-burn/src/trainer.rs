@@ -13,7 +13,8 @@
 
 use crate::convert::{from_burn, to_burn};
 use crate::iou::iou_loss;
-use crate::model::Detector;
+use crate::model::{BackboneSpec, BoxParam, Detector};
+use crate::sam;
 use burn::module::Module;
 use burn::optim::{
     GradientsParams, ModuleOptimizer, SgdConfig, decay::WeightDecayConfig, momentum::MomentumConfig,
@@ -37,8 +38,15 @@ pub enum BurnError {
 #[derive(Clone, Debug)]
 pub struct TrainerConfig {
     pub head: HeadConfig,
-    pub backbone_depth: usize,
+    pub backbone: BackboneSpec,
+    /// Train only the head (backbone outputs are detached).
+    pub freeze_backbone: bool,
+    pub box_param: BoxParam,
     pub loss: IouKind,
+    /// SAM neighbourhood radius; `None` trains with plain SGD.
+    pub sam_rho: Option<f32>,
+    /// Adaptive (scale-invariant) SAM, as in the legacy `adaptive=True`.
+    pub sam_adaptive: bool,
     pub momentum: f64,
     pub weight_decay: f64,
     pub seed: u64,
@@ -49,8 +57,12 @@ impl TrainerConfig {
     pub fn new(head: HeadConfig) -> TrainerConfig {
         TrainerConfig {
             head,
-            backbone_depth: 1,
+            backbone: BackboneSpec::Yolo { depth: 1 },
+            freeze_backbone: false,
+            box_param: BoxParam::default(),
             loss: IouKind::EIoU,
+            sam_rho: None,
+            sam_adaptive: true,
             momentum: 0.9,
             weight_decay: 5e-4,
             seed: 0,
@@ -136,20 +148,27 @@ pub fn detection_loss(
 }
 
 impl BurnTrainer {
-    pub fn new(cfg: TrainerConfig, device: Device) -> BurnTrainer {
+    pub fn new(cfg: TrainerConfig, device: Device) -> Result<BurnTrainer, BurnError> {
         let device = device.autodiff();
         device.seed(cfg.seed);
-        let model = Detector::new(&cfg.head, cfg.backbone_depth, &device);
+        let model = Detector::new(
+            &cfg.head,
+            &cfg.backbone,
+            cfg.box_param,
+            cfg.freeze_backbone,
+            &device,
+        )
+        .map_err(BurnError::State)?;
         let optim = SgdConfig::new()
             .with_momentum(Some(MomentumConfig::new().with_momentum(cfg.momentum)))
             .with_weight_decay(Some(WeightDecayConfig::new(cfg.weight_decay as f32)))
             .init();
-        BurnTrainer {
+        Ok(BurnTrainer {
             model: Some(model),
             optim,
             device,
             cfg,
-        }
+        })
     }
 
     fn model(&self) -> &Detector {
@@ -172,14 +191,24 @@ impl TrainBackend for BurnTrainer {
             .model
             .take()
             .expect("model is always present between steps");
-        let preds = model.forward(to_burn::<4>(&batch.images, &self.device));
+        let images = to_burn::<4>(&batch.images, &self.device);
         let targets = to_burn::<3>(&batch.boxes, &self.device);
-        let Some((loss, iou, n)) = detection_loss(&preds, targets, self.cfg.loss) else {
+        let preds = model.forward(images.clone());
+        let Some((loss, iou, n)) = detection_loss(&preds, targets.clone(), self.cfg.loss) else {
             self.model = Some(model);
             return Ok(None);
         };
         let loss_value = loss.clone().into_scalar::<f32>();
-        let grads = GradientsParams::from_grads(loss.backward(), &model);
+        let mut grads = GradientsParams::from_grads(loss.backward(), &model);
+        let mut model = model;
+        if let Some(rho) = self.cfg.sam_rho {
+            let (perturbed, delta) = sam::perturb(model, &grads, rho, self.cfg.sam_adaptive);
+            let preds = perturbed.forward(images);
+            let (loss2, _, _) = detection_loss(&preds, targets, self.cfg.loss)
+                .expect("the batch already has valid targets");
+            grads = GradientsParams::from_grads(loss2.backward(), &perturbed);
+            model = sam::restore(perturbed, delta);
+        }
         self.model = Some(self.optim.step(lr as f64, model, grads));
         Ok(Some(StepMetrics {
             loss: loss_value,

@@ -1,4 +1,4 @@
-//! Framework-agnostic data model (spec 04).
+//! Framework-agnostic data model.
 //!
 //! Everything here is plain Rust buffers and traits: no tensor library, no DL framework.
 //! A training backend only ever sees [`Batch`] / [`TensorF32`], so the framework behind the
@@ -14,6 +14,7 @@ pub mod sample;
 pub mod store;
 pub mod tensor;
 pub mod transform;
+pub mod weights;
 pub mod wider_face;
 
 pub use batch::{Batch, DataLoader};
@@ -22,3 +23,4 @@ pub use error::DataError;
 pub use sample::{BBox, Example, ImageBuf, Sample};
 pub use store::{LocalStore, MemoryStore, ObjectStore};
 pub use tensor::TensorF32;
+pub use weights::WeightMap;

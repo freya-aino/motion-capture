@@ -1,6 +1,6 @@
-# 06 Retargeting and Style
+# mocap-style
 
-Status: draft · Owner: freya · Last revised: 2026-11-01
+Status: draft · Owner: freya · Last revised: 2026-11-06
 
 ## Pipeline
 ```
@@ -11,12 +11,6 @@ Perception Stream ─▶ cleanup/Motion Intent ─▶ STYLE(s, text, camera) ─
 ```
 The style layer sits on the **input side** of the physics policy. The policy is a deep model; its inputs can be altered before they reach it, which is what makes the temperature controllable without modifying the physics.
 
-## Retargeting
-Goal: transfer Physical Body motion to a digital character with different proportions and bone naming.
-- **Rig description**: armature hierarchy, rest pose, bone-to-body-joint mapping (auto-suggested from names, user-editable), per-bone rotation offsets, scale/proportion data.
-- **Solve**: joint-rotation transfer with rest-pose alignment; root translation scaled by leg length ratio; foot and hand contact preservation via IK (foot-locking, optional hand targets); limits from the character if provided.
-- **Face**: expression distribution/landmarks mapped to the character's blendshapes or face bones via a user-defined mapping.
-- **Export**: sampled per-frame bone transforms and shape-key weights to the daemon client (Blender) and, later, to files (BVH/glTF animation).
 
 ## Style temperature
 Scalar `s ∈ [0, 1]`.
@@ -31,29 +25,30 @@ Scalar `s ∈ [0, 1]`.
 - **Camera-referenced staging**: given a target camera (position, lens), adjust the pose to read clearly from that view: silhouette clarity (separate limbs from torso), keep key features in frame, bias contact points to the view. Requires an optimisation or learned module taking camera parameters. The target camera comes from the client (Blender active/selected camera).
 - **Text guidance**: a prompt (e.g. "bouncy, heavy, tired") embedded by a small text encoder into a style latent that conditions the style module and the policy.
 
+### Animation methods and the rig
+Style operators that need deformation (squash and stretch, limb stretch, spine curves, smear, overlap) write to the Canonical Rig's **deformation layer** ([mocap-rig](../mocap-rig/SPEC.md)); the operators themselves live in the Motion Intent (timing, exaggeration) or the post-processing step (deformation), never in the physics.
+
 ### Implementation options (to evaluate in M7)
 1. **Procedural operators** with hand-designed parameters scaled by `s` (cheap, predictable, limited).
 2. **Learned style module**: a network that maps (Motion Intent window, camera, text embedding, `s`) → altered Motion Intent window, trained on stylised animation data and/or synthetic exaggerations with a loss that keeps `s = 0` as identity.
 3. **Policy-conditioned styles**: train the RL policy with style rewards (e.g. adversarial style prior) conditioned on `s`.
 Recommendation: start with 1 to define behaviour and test the plumbing, then add 2; use 3 only if physical feasibility problems appear.
 
-### Squash and stretch
-Rigid bodies cannot deform, so squash and stretch is a **non-physical deformation channel** applied on the Retarget Rig *after* simulation:
-- Driven by physical signals: root/limb velocity and acceleration, impact events, contact compression.
-- Output: per-bone scale/stretch and shape-key/lattice-style deformations on the character, volume-preserving by construction (stretch along an axis, squash across it).
-- Amount scaled by `s`; at `s = 0` it is exactly zero.
-- Exported as extra animation channels so Blender can bake them; characters without deformation support simply ignore the channel.
 
 ### Guarantees to be decided
 What stays physically valid at `s = 1`? Options: (a) nothing, (b) foot contacts remain plausible and no interpenetration, (c) the underlying simulated body is always valid and only the deformation/pre-processing departs. Spec direction: **(c)**, as it keeps the physical body trustworthy and isolates stylisation to defined places.
 
 ## Evaluation
-- Plausibility metrics (05) as a function of `s`: expected monotonic degradation, with `s = 0` best.
+- Plausibility metrics (mocap-rl) as a function of `s`: expected monotonic degradation, with `s = 0` best.
 - Identity test: output at `s = 0` equals the non-styled pipeline output.
 - Qualitative review reel and a small user study (rate realism vs appeal across `s` values and prompts).
+
+
+## Modes
+- **Transfer**: any implementation option, including the learned module with full-clip (bidirectional) context and camera-referenced staging with lookahead.
+- **Live**: procedural operators only, causal, with at most the declared lookahead; camera-referenced staging uses the current camera and no lookahead (or a small fixed one). Must fit the Live budget ([modes](../../docs/modes.md)).
 
 ## Open questions
 - Where does the style module get its training data (hand-keyed stylised clips, existing animation libraries, synthetic)?
 - Text encoder choice (small local model; licence and size).
 - How is the camera provided in live mode, and does camera-referenced staging run causally or with lookahead?
-- Must squash/stretch be exportable outside Blender (Unity/Unreal)?

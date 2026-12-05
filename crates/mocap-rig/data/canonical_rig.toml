@@ -1,0 +1,835 @@
+# Canonical Rig description (see ../SPEC.md). Hand-authored; rest transforms live in
+# rest_pose.toml, extracted from the pinned Blender baseline by tools/extract_rigify_rest.py.
+#
+# Per bone: `baseline` lists the Rigify human meta-rig bones the canonical bone maps to (more
+# than one = a chain folded into this bone, head of the first to tail of the last).
+# Limits are hard limits in degrees: `x` and `z` bound the swing (rotation about the bone's local
+# X and Z axes), `twist` the rotation about the bone axis (local Y). Soft limits are
+# `soft_ratio` times the hard ones. Positive X is flexion for limbs, spine and fingers
+# (verified against Blender 5.2: elbow and knee bend, fingers curl, spine bends forward).
+
+schema = 1
+name = "canonical"
+face_set = "arkit52"
+soft_ratio = 0.8
+# Squash pivots: points held fixed by compensating root translation when the body squashes.
+pivots = ["contact", "pelvis", "head"]
+# Overlap (follow-through) chains: spring-damper offsets on existing bones.
+overlap = [
+  { chain = ["neck", "head"], stiffness = 120.0, damping = 14.0 },
+  { chain = ["spine", "chest", "upper_chest"], stiffness = 200.0, damping = 20.0 },
+  { chain = ["hand_l"], stiffness = 90.0, damping = 10.0 },
+  { chain = ["hand_r"], stiffness = 90.0, damping = 10.0 },
+]
+
+[baseline]
+blender = "5.2.3"
+rig = "Rigify human meta-rig"
+fixture = "rigify_human_metarig.json"
+
+[[bone]]
+name = "pelvis"
+baseline = ["spine"]
+group = "torso"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-180, 180], z = [-180, 180], twist = [-180, 180] }
+
+[[bone]]
+name = "spine"
+baseline = ["spine.001"]
+group = "torso"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-30, 45], z = [-35, 35], twist = [-30, 30] }
+
+[[bone]]
+name = "chest"
+baseline = ["spine.002"]
+group = "torso"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-25, 35], z = [-30, 30], twist = [-30, 30] }
+
+[[bone]]
+name = "upper_chest"
+baseline = ["spine.003"]
+group = "torso"
+optional = true
+rotation_order = "XYZ"
+limits = { x = [-20, 30], z = [-25, 25], twist = [-25, 25] }
+
+[[bone]]
+name = "neck"
+baseline = ["spine.004", "spine.005"]
+group = "head"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-40, 50], z = [-40, 40], twist = [-60, 60] }
+
+[[bone]]
+name = "head"
+baseline = ["spine.006"]
+group = "head"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-40, 40], z = [-35, 35], twist = [-50, 50] }
+
+[[bone]]
+name = "jaw"
+baseline = ["jaw"]
+group = "face"
+optional = true
+rotation_order = "XYZ"
+limits = { x = [-5, 35], z = [-10, 10], twist = [-5, 5] }
+
+[[bone]]
+name = "eye_l"
+baseline = ["eye.L"]
+group = "face"
+optional = true
+rotation_order = "XYZ"
+limits = { x = [-30, 30], z = [-40, 40], twist = [-1, 1] }
+
+[[bone]]
+name = "eye_r"
+baseline = ["eye.R"]
+group = "face"
+optional = true
+rotation_order = "XYZ"
+limits = { x = [-30, 30], z = [-40, 40], twist = [-1, 1] }
+
+[[bone]]
+name = "clavicle_l"
+baseline = ["shoulder.L"]
+group = "arm"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-20, 20], z = [-30, 30], twist = [-15, 15] }
+
+[[bone]]
+name = "upper_arm_l"
+baseline = ["upper_arm.L"]
+group = "arm"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-60, 170], z = [-90, 90], twist = [-90, 90] }
+
+[[bone]]
+name = "forearm_l"
+baseline = ["forearm.L"]
+group = "arm"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 150], z = [-10, 10], twist = [-90, 90] }
+
+[[bone]]
+name = "hand_l"
+baseline = ["hand.L"]
+group = "hand"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-80, 80], z = [-30, 30], twist = [-20, 20] }
+
+[[bone]]
+name = "thumb_1_l"
+baseline = ["thumb.01.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-40, 60], z = [-40, 40], twist = [-30, 30] }
+
+[[bone]]
+name = "thumb_2_l"
+baseline = ["thumb.02.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-15, 80], z = [-10, 10], twist = [-10, 10] }
+
+[[bone]]
+name = "thumb_3_l"
+baseline = ["thumb.03.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-15, 80], z = [-10, 10], twist = [-10, 10] }
+
+[[bone]]
+name = "index_1_l"
+baseline = ["f_index.01.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-30, 90], z = [-20, 20], twist = [-10, 10] }
+
+[[bone]]
+name = "index_2_l"
+baseline = ["f_index.02.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "index_3_l"
+baseline = ["f_index.03.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "middle_1_l"
+baseline = ["f_middle.01.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-30, 90], z = [-20, 20], twist = [-10, 10] }
+
+[[bone]]
+name = "middle_2_l"
+baseline = ["f_middle.02.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "middle_3_l"
+baseline = ["f_middle.03.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "ring_1_l"
+baseline = ["f_ring.01.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-30, 90], z = [-20, 20], twist = [-10, 10] }
+
+[[bone]]
+name = "ring_2_l"
+baseline = ["f_ring.02.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "ring_3_l"
+baseline = ["f_ring.03.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "pinky_1_l"
+baseline = ["f_pinky.01.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-30, 90], z = [-20, 20], twist = [-10, 10] }
+
+[[bone]]
+name = "pinky_2_l"
+baseline = ["f_pinky.02.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "pinky_3_l"
+baseline = ["f_pinky.03.L"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "clavicle_r"
+baseline = ["shoulder.R"]
+group = "arm"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-20, 20], z = [-30, 30], twist = [-15, 15] }
+
+[[bone]]
+name = "upper_arm_r"
+baseline = ["upper_arm.R"]
+group = "arm"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-60, 170], z = [-90, 90], twist = [-90, 90] }
+
+[[bone]]
+name = "forearm_r"
+baseline = ["forearm.R"]
+group = "arm"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 150], z = [-10, 10], twist = [-90, 90] }
+
+[[bone]]
+name = "hand_r"
+baseline = ["hand.R"]
+group = "hand"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-80, 80], z = [-30, 30], twist = [-20, 20] }
+
+[[bone]]
+name = "thumb_1_r"
+baseline = ["thumb.01.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-40, 60], z = [-40, 40], twist = [-30, 30] }
+
+[[bone]]
+name = "thumb_2_r"
+baseline = ["thumb.02.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-15, 80], z = [-10, 10], twist = [-10, 10] }
+
+[[bone]]
+name = "thumb_3_r"
+baseline = ["thumb.03.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-15, 80], z = [-10, 10], twist = [-10, 10] }
+
+[[bone]]
+name = "index_1_r"
+baseline = ["f_index.01.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-30, 90], z = [-20, 20], twist = [-10, 10] }
+
+[[bone]]
+name = "index_2_r"
+baseline = ["f_index.02.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "index_3_r"
+baseline = ["f_index.03.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "middle_1_r"
+baseline = ["f_middle.01.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-30, 90], z = [-20, 20], twist = [-10, 10] }
+
+[[bone]]
+name = "middle_2_r"
+baseline = ["f_middle.02.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "middle_3_r"
+baseline = ["f_middle.03.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "ring_1_r"
+baseline = ["f_ring.01.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-30, 90], z = [-20, 20], twist = [-10, 10] }
+
+[[bone]]
+name = "ring_2_r"
+baseline = ["f_ring.02.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "ring_3_r"
+baseline = ["f_ring.03.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "pinky_1_r"
+baseline = ["f_pinky.01.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-30, 90], z = [-20, 20], twist = [-10, 10] }
+
+[[bone]]
+name = "pinky_2_r"
+baseline = ["f_pinky.02.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "pinky_3_r"
+baseline = ["f_pinky.03.R"]
+group = "finger"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
+
+[[bone]]
+name = "thigh_l"
+baseline = ["thigh.L"]
+group = "leg"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-125, 30], z = [-45, 45], twist = [-45, 45] }
+
+[[bone]]
+name = "shin_l"
+baseline = ["shin.L"]
+group = "leg"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 150], z = [-5, 5], twist = [-30, 30] }
+
+[[bone]]
+name = "foot_l"
+baseline = ["foot.L"]
+group = "foot"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-30, 50], z = [-25, 25], twist = [-30, 30] }
+
+[[bone]]
+name = "toe_l"
+baseline = ["toe.L"]
+group = "foot"
+optional = true
+rotation_order = "XYZ"
+limits = { x = [-40, 60], z = [-10, 10], twist = [-5, 5] }
+
+[[bone]]
+name = "thigh_r"
+baseline = ["thigh.R"]
+group = "leg"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-125, 30], z = [-45, 45], twist = [-45, 45] }
+
+[[bone]]
+name = "shin_r"
+baseline = ["shin.R"]
+group = "leg"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-5, 150], z = [-5, 5], twist = [-30, 30] }
+
+[[bone]]
+name = "foot_r"
+baseline = ["foot.R"]
+group = "foot"
+optional = false
+rotation_order = "XYZ"
+limits = { x = [-30, 50], z = [-25, 25], twist = [-30, 30] }
+
+[[bone]]
+name = "toe_r"
+baseline = ["toe.R"]
+group = "foot"
+optional = true
+rotation_order = "XYZ"
+limits = { x = [-40, 60], z = [-10, 10], twist = [-5, 5] }
+
+# System bones (non-deforming). `control` is the matching control of a Rigify-generated rig
+# (empty: no Blender counterpart). `at` says where the bone sits, derived from the posed rig.
+
+[[system]]
+name = "root"
+control = "root"
+at = "ground_under_pelvis"
+exported = true
+
+[[system]]
+name = "com"
+control = ""
+at = "centre_of_mass"
+exported = false
+
+[[system]]
+name = "ik_pelvis"
+control = "torso"
+at = "head:pelvis"
+exported = false
+
+[[system]]
+name = "ik_head"
+control = "head"
+at = "head:head"
+exported = false
+
+[[system]]
+name = "gaze"
+control = "eyes"
+at = "gaze_target"
+exported = false
+
+[[system]]
+name = "ik_foot_l"
+control = "foot_ik.L"
+at = "head:foot_l"
+exported = false
+
+[[system]]
+name = "ik_heel_l"
+control = "foot_heel_ik.L"
+at = "marker:heel_l"
+exported = false
+
+[[system]]
+name = "ik_toe_l"
+control = "toe_ik.L"
+at = "tail:toe_l"
+exported = false
+
+[[system]]
+name = "ik_hand_l"
+control = "hand_ik.L"
+at = "head:hand_l"
+exported = false
+
+[[system]]
+name = "ik_pole_elbow_l"
+control = "upper_arm_ik_target.L"
+at = "pole:forearm_l"
+exported = false
+
+[[system]]
+name = "ik_pole_knee_l"
+control = "thigh_ik_target.L"
+at = "pole:shin_l"
+exported = false
+
+[[system]]
+name = "ik_tip_thumb_l"
+control = "thumb.01.L.001"
+at = "tail:thumb_3_l"
+exported = false
+
+[[system]]
+name = "ik_tip_index_l"
+control = "f_index.01.L.001"
+at = "tail:index_3_l"
+exported = false
+
+[[system]]
+name = "ik_tip_middle_l"
+control = "f_middle.01.L.001"
+at = "tail:middle_3_l"
+exported = false
+
+[[system]]
+name = "ik_tip_ring_l"
+control = "f_ring.01.L.001"
+at = "tail:ring_3_l"
+exported = false
+
+[[system]]
+name = "ik_tip_pinky_l"
+control = "f_pinky.01.L.001"
+at = "tail:pinky_3_l"
+exported = false
+
+[[system]]
+name = "ik_foot_r"
+control = "foot_ik.R"
+at = "head:foot_r"
+exported = false
+
+[[system]]
+name = "ik_heel_r"
+control = "foot_heel_ik.R"
+at = "marker:heel_r"
+exported = false
+
+[[system]]
+name = "ik_toe_r"
+control = "toe_ik.R"
+at = "tail:toe_r"
+exported = false
+
+[[system]]
+name = "ik_hand_r"
+control = "hand_ik.R"
+at = "head:hand_r"
+exported = false
+
+[[system]]
+name = "ik_pole_elbow_r"
+control = "upper_arm_ik_target.R"
+at = "pole:forearm_r"
+exported = false
+
+[[system]]
+name = "ik_pole_knee_r"
+control = "thigh_ik_target.R"
+at = "pole:shin_r"
+exported = false
+
+[[system]]
+name = "ik_tip_thumb_r"
+control = "thumb.01.R.001"
+at = "tail:thumb_3_r"
+exported = false
+
+[[system]]
+name = "ik_tip_index_r"
+control = "f_index.01.R.001"
+at = "tail:index_3_r"
+exported = false
+
+[[system]]
+name = "ik_tip_middle_r"
+control = "f_middle.01.R.001"
+at = "tail:middle_3_r"
+exported = false
+
+[[system]]
+name = "ik_tip_ring_r"
+control = "f_ring.01.R.001"
+at = "tail:ring_3_r"
+exported = false
+
+[[system]]
+name = "ik_tip_pinky_r"
+control = "f_pinky.01.R.001"
+at = "tail:pinky_3_r"
+exported = false
+
+# Deformation layer (SPEC.md, "Deformation layer"). Every channel is 0 at rest and at s = 0.
+# kind: axial (bone-axis scale factor sa = 1 + value, perpendicular 1/sqrt(sa)), limb (chain
+# length factor 1 + value), spine_curve (total bend in radians distributed over the chain),
+# shape (morph-target weight on the character), smear (world-space vector component).
+
+[[channel]]
+name = "stretch_torso"
+kind = "axial"
+bones = ["spine", "chest", "upper_chest"]
+min = -0.3
+max = 0.4
+
+[[channel]]
+name = "stretch_head"
+kind = "axial"
+bones = ["head"]
+min = -0.3
+max = 0.4
+
+[[channel]]
+name = "stretch_arm_l"
+kind = "axial"
+bones = ["upper_arm_l", "forearm_l"]
+min = -0.3
+max = 0.4
+
+[[channel]]
+name = "stretch_hand_l"
+kind = "axial"
+bones = ["hand_l"]
+min = -0.3
+max = 0.3
+
+[[channel]]
+name = "stretch_leg_l"
+kind = "axial"
+bones = ["thigh_l", "shin_l"]
+min = -0.3
+max = 0.4
+
+[[channel]]
+name = "stretch_foot_l"
+kind = "axial"
+bones = ["foot_l"]
+min = -0.3
+max = 0.3
+
+[[channel]]
+name = "stretch_arm_r"
+kind = "axial"
+bones = ["upper_arm_r", "forearm_r"]
+min = -0.3
+max = 0.4
+
+[[channel]]
+name = "stretch_hand_r"
+kind = "axial"
+bones = ["hand_r"]
+min = -0.3
+max = 0.3
+
+[[channel]]
+name = "stretch_leg_r"
+kind = "axial"
+bones = ["thigh_r", "shin_r"]
+min = -0.3
+max = 0.4
+
+[[channel]]
+name = "stretch_foot_r"
+kind = "axial"
+bones = ["foot_r"]
+min = -0.3
+max = 0.3
+
+[[channel]]
+name = "limb_arm_l"
+kind = "limb"
+bones = ["upper_arm_l", "forearm_l"]
+min = 0.0
+max = 0.3
+
+[[channel]]
+name = "limb_leg_l"
+kind = "limb"
+bones = ["thigh_l", "shin_l"]
+min = 0.0
+max = 0.3
+
+[[channel]]
+name = "limb_arm_r"
+kind = "limb"
+bones = ["upper_arm_r", "forearm_r"]
+min = 0.0
+max = 0.3
+
+[[channel]]
+name = "limb_leg_r"
+kind = "limb"
+bones = ["thigh_r", "shin_r"]
+min = 0.0
+max = 0.3
+
+[[channel]]
+name = "spine_bend_forward"
+kind = "spine_curve"
+bones = ["spine", "chest", "upper_chest", "neck"]
+min = -0.6
+max = 0.6
+
+[[channel]]
+name = "spine_bend_lateral"
+kind = "spine_curve"
+bones = ["spine", "chest", "upper_chest", "neck"]
+min = -0.5
+max = 0.5
+
+[[channel]]
+name = "body_squash"
+kind = "shape"
+bones = []
+min = 0.0
+max = 1.0
+
+[[channel]]
+name = "body_stretch"
+kind = "shape"
+bones = []
+min = 0.0
+max = 1.0
+
+[[channel]]
+name = "head_squash"
+kind = "shape"
+bones = []
+min = 0.0
+max = 1.0
+
+[[channel]]
+name = "head_stretch"
+kind = "shape"
+bones = []
+min = 0.0
+max = 1.0
+
+[[channel]]
+name = "jaw_stretch"
+kind = "shape"
+bones = []
+min = 0.0
+max = 1.0
+
+[[channel]]
+name = "eye_squash_l"
+kind = "shape"
+bones = []
+min = 0.0
+max = 1.0
+
+[[channel]]
+name = "eye_squash_r"
+kind = "shape"
+bones = []
+min = 0.0
+max = 1.0
+
+[[channel]]
+name = "cheek_exaggerate"
+kind = "shape"
+bones = []
+min = 0.0
+max = 1.0
+
+[[channel]]
+name = "brow_exaggerate"
+kind = "shape"
+bones = []
+min = 0.0
+max = 1.0
+
+[[channel]]
+name = "smear_x"
+kind = "smear"
+bones = []
+min = -1.0
+max = 1.0
+
+[[channel]]
+name = "smear_y"
+kind = "smear"
+bones = []
+min = -1.0
+max = 1.0
+
+[[channel]]
+name = "smear_z"
+kind = "smear"
+bones = []
+min = -1.0
+max = 1.0
+

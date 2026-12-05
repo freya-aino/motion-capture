@@ -1,4 +1,4 @@
-//! Developer CLI: train, evaluate, record, replay, export (spec 04, 08). Subcommands land with their milestones.
+//! Developer CLI: train, evaluate, record, replay, export (see SPEC.md). Subcommands land with their milestones.
 
 mod train;
 

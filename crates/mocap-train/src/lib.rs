@@ -1,4 +1,4 @@
-//! Datasets-to-checkpoints training machinery (spec 04). Must not depend on the physics side.
+//! Datasets-to-checkpoints training machinery. Must not depend on the physics side.
 //!
 //! Everything here is framework-agnostic: the loop, schedule, metrics and checkpoint format
 //! talk to the DL framework only through [`backend::TrainBackend`], which exchanges plain

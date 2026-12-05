@@ -1,0 +1,80 @@
+# Operating Modes: Transfer and Live
+
+Status: draft · Owner: freya · Last revised: 2026-11-10
+
+The system has two first-class modes. They share contracts (the Perception Stream, the Physical Body, the Retarget Rig, the daemon protocol) and differ in model variants, temporal context and resource policy. Mode is a session setting, not a build flag: both ship in the same binary.
+
+| | **Transfer** | **Live** |
+| --- | --- | --- |
+| Purpose | Highest quality result from a recorded Take or video | Convincing motion in real time on modest resources |
+| Priority | Quality, then throughput | Latency and resource budget, then quality |
+| Temporal context | **Non-causal**: whole clip, bidirectional | **Causal**: past frames plus a small, bounded lookahead |
+| Speed | May be slower than real time; progress and cancel | Fixed per-frame deadline; never falls behind |
+| Resource budget | Uses what is available | Hard cap: see below |
+| Back-pressure | Block (never drop frames) | Drop oldest, degrade quality tier |
+| Determinism | Fully reproducible, `s = 0` exact | Best effort (timing-dependent); `s = 0` reproducible given the same frame schedule |
+| **Target** | **Blender**, as animation priors | **Game engine**, engine-ready export |
+| Typical use | Base animation that animators refine in Blender | Real-time performance driving a game character; recorded engine clips |
+
+## Transfer mode
+Used when a Take (or video) exists and the result matters more than the wait.
+- **Extraction**: larger backbones and heads, higher-resolution refine/detail stages, test-time augmentation, **bidirectional temporal encoders** over the whole clip (smoothing, occlusion filling, monocular 3D lift), global multi-camera optimisation (bundle adjustment over time, learnable triangulation).
+- **Mapper**: a **bidirectional encoder over the full clip** (motion-prior VAE/transformer) produces the Motion Intent, so every frame is informed by what comes before *and* after. The RL policy sees a long future window of the intent.
+- **Style / retarget**: learned style module with full-clip context, camera-referenced staging with lookahead, globally planned foot locking and IK.
+- **Multi-pass**: results may be refined iteratively (e.g. re-solve skeleton after the policy rollout, then re-simulate).
+- **Output (Blender, animation priors)**: baked Actions on the character's armature and Faceit shape keys. Layers are kept separate (body, hands, face, deformation) and keys are reduced to editable density, so animators can refine rather than fight dense per-frame data. Confidence is exported as a channel so low-confidence passages are visible in the timeline.
+
+## Live mode
+Used when output must follow the performer as it happens. Hard design goal: **do not get in the way of whatever else the machine is doing** (a game, Blender, a stream encoder).
+
+### Resource budget (requirement)
+On the reference machine, a Live session MUST stay within:
+- **≤ 20 % GPU utilisation**,
+- **≤ 20 % of GPU memory (VRAM)**,
+- **≤ 20 % CPU utilisation** (total across cores).
+
+*Reference machine (proposal, to confirm): a current mid/high-range gaming PC, ~12 GB VRAM GPU (RTX 4070 / RX 7800 class), 8 cores, 32 GB RAM. This makes the VRAM cap ≈ 2.4 GB.* Utilisation is measured as the session average over a 60 s window with the capture running; peaks may exceed the cap briefly but the governor (below) must pull back.
+
+### Latency (requirement)
+- Per-frame deadline at the camera rate (30–60 Hz); the simulation ticks at 60 Hz on timestamps.
+- End-to-end camera → armature latency target: **≤ ~100 ms** (proposal; measured in M2 and M6). Lookahead is limited to a few frames and counts against this.
+
+### Design rules
+1. **Distilled students**: Live models are small student networks (backbone chosen by the robustness bake-off, see the [vision survey](research/vision-survey.md)) distilled or fine-tuned from the Transfer models (same heads, same outputs, same topologies), so the Perception Stream contract is identical. Quantised (f16, int8 where accurate enough).
+2. **Cascade gating**: expensive stages run only when needed. Tracker predicts boxes between detections (detect every N frames), refine runs on crops, face/hand detail runs only when enabled and confident, cheap path when the subject is static.
+3. **Causal filters** replace bidirectional encoders: One-Euro/Kalman smoothing on confidence-weighted measurements; short causal temporal conv or GRU for the monocular lift.
+4. **Fusion is light**: confidence-weighted DLT only, a limited number of cameras (2–3), no learned triangulation, no per-frame global optimisation.
+5. **Small policy**: a compact MLP policy at fixed tick, single-environment Rapier on one CPU thread, short future window (lookahead frames only).
+6. **Procedural style only**: the learned style module and camera staging with lookahead are Transfer-only. Live uses the procedural operators scaled by `s` (causal), with squash/stretch as it is a cheap post-process.
+7. **Budget governor**: a runtime monitor measures GPU/CPU/VRAM use and frame time, and moves the session along a **quality ladder** (lower input resolution → larger detect interval → drop face/hand detail → fewer cameras → smaller model tier). Degradation is reported in frame `quality` and `sources`; it never silently exceeds the budget. VRAM is reserved up front at session start from the selected tier; a tier that does not fit is refused.
+8. **No allocations on the hot path**: pre-allocated buffers, fixed shapes, one shared wgpu device and queue.
+
+### Retargeting in both modes
+Both modes go through the Canonical Rig and the same retargeting engine; Live uses precomputed mapping and causal analytic IK, Transfer uses whole-clip IK and global foot-lock planning ([mocap-rig](../crates/mocap-rig/SPEC.md), [mocap-retarget](../crates/mocap-retarget/SPEC.md)).
+
+### Engine-ready output
+- **Skeleton**: no twist or helper bones (engines do not accept them); a fixed humanoid skeleton with five-digit hands, mappable to engine humanoid rigs (Unity Humanoid / Unreal mannequin-style retargeting), root motion included.
+- **Face**: ARKit-52 blendshape weights (the Faceit baseline), plus head pose and gaze; engines consume these as morph target weights.
+- **Deformation layer** channels (squash/stretch, limb stretch, spine curve) as bone scale and/or morph-target weights, ignored by characters without support. Only the deform skeleton plus `root` is exported; system bones (IK effectors, centre of mass) never leave the daemon. Whether engines accept bone scale is an open question; morph targets are the safe subset.
+- **Delivery**: (a) a streamed pose/weights feed over the daemon protocol or a standard live-link style endpoint, with an engine-side plugin; (b) recorded clips exported as glTF animation (FBX later). Engine(s) to support first: open question.
+- Output is sampled at a fixed rate with timestamps; no Blender-specific conventions leak into the stream (conversion at the edges).
+
+### Live → Transfer workflow
+Live sessions can record a Take (stream plus source video). That Take can be re-processed in Transfer mode later and sent to Blender as animation priors. The Perception Stream records which mode and model tier produced each frame.
+
+## Shared invariants
+- Same schema, same topologies, same Physical Body, same Retarget Rig, same `s` semantics (`s = 0` is physical realism in both).
+- A Live model is never allowed to depend on future context beyond its declared lookahead; this is checked by a causality test (perturb frame *t+k*, output at *t* must not change for *k >* lookahead).
+- **Live gap** is tracked as a metric: error of Live output vs Transfer output on the same Take, per model tier. A change that widens the gap or breaks the budget fails the benchmark gate.
+
+## Verification
+- **Budget benchmark** (`mocap bench --mode live`): runs a reference Take at camera rate and reports GPU/CPU/VRAM use, p50/p99 frame time and end-to-end latency, on each supported backend. CI gate on the CPU-side parts; GPU parts run on a labelled runner.
+- **Causality test** for every Live model and filter.
+- **Distillation quality**: Live vs Transfer metrics (OKS-AP, tracking error, foot skate) per tier.
+
+## Open questions
+- Which game engine first (Unity, Unreal, Godot) and which delivery path (live-link style plugin vs glTF/FBX clips vs both)?
+- Confirm the reference machine and whether "20 % usage" applies to GPU and CPU both, or to GPU only.
+- Is ~100 ms end-to-end the right latency target, and how much lookahead is acceptable?
+- Is 20 % of VRAM achievable with two or three cameras and a policy on a shared device, or does it force one camera?
+- Where does the motion prior sit in Live mode (a causal variant, or dropped)?

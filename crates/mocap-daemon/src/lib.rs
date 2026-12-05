@@ -1,4 +1,19 @@
-//! Process hosting both systems and serving the local socket protocol (spec 01, 07).
+//! Process hosting both systems and serving the local socket protocol (see SPEC.md).
+//!
+//! Threads and bounded queues, no async runtime: the work is GPU/CPU bound and the number of
+//! connections is small. One thread per listener, per connection (plus a writer), per session
+//! (source and processing) and per job.
 
-/// Protocol version spoken by the daemon, checked in the client handshake (spec 07).
-pub const PROTOCOL_VERSION: (u16, u16) = mocap_core::stream::SCHEMA_VERSION;
+pub mod client;
+pub mod governor;
+pub mod jobs;
+pub mod pipeline;
+pub mod queue;
+pub mod server;
+pub mod session;
+
+pub use client::Client;
+pub use server::{Daemon, DaemonConfig};
+
+/// Protocol version spoken by the daemon, checked in the client handshake (see SPEC.md).
+pub const PROTOCOL_VERSION: (u16, u16) = mocap_core::protocol::PROTOCOL_VERSION;

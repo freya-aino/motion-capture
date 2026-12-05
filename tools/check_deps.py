@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Enforce the extraction/physics separation (spec 01, "Hard dependency rule").
+"""Enforce the extraction/physics separation (docs/architecture.md, "Hard dependency rule").
 
-The extraction side and the physics/style side may only share `mocap-core`.
+The extraction side and the physics/style side may only share the neutral crates (`mocap-core`, `mocap-rig`, ...).
 """
 import json
 import subprocess
@@ -9,8 +9,8 @@ import sys
 
 EXTRACTION = {"mocap-vision", "mocap-train", "mocap-burn"}
 MAPPER = {"mocap-physics", "mocap-rl", "mocap-style", "mocap-retarget"}
-# mocap-io is shared infrastructure: it must stay free of both sides.
-NEUTRAL = {"mocap-core", "mocap-io", "mocap-data"}
+# Shared infrastructure (io, data, the Canonical Rig) must stay free of both sides.
+NEUTRAL = {"mocap-core", "mocap-io", "mocap-data", "mocap-rig"}
 
 
 def main() -> int:

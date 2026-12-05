@@ -1,1 +1,1 @@
-//! Style temperature, motion-intent transforms and text conditioning (spec 06).
+//! Style temperature, motion-intent transforms and text conditioning (see SPEC.md).

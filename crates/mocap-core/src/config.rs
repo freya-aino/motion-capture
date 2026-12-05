@@ -1,5 +1,6 @@
-//! Typed configuration loaded from TOML. Replaces the legacy hardcoded dataset paths (spec 01).
+//! Typed configuration loaded from TOML. Replaces the legacy hardcoded dataset paths (docs/architecture.md).
 
+use crate::mode::{LiveBudget, Mode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,9 +28,15 @@ pub struct Config {
     pub models_dir: PathBuf,
     #[serde(default = "default_checkpoints_dir")]
     pub checkpoints_dir: PathBuf,
-    /// Simulation tick in Hz (spec 01, time model).
+    /// Simulation tick in Hz (docs/architecture.md, time model).
     #[serde(default = "default_sim_hz")]
     pub sim_hz: f32,
+    /// Default operating mode for new sessions (docs/modes.md).
+    #[serde(default)]
+    pub mode: Mode,
+    /// Resource cap enforced on Live sessions.
+    #[serde(default)]
+    pub live_budget: LiveBudget,
 }
 
 fn default_models_dir() -> PathBuf {
@@ -49,6 +56,8 @@ impl Default for Config {
             models_dir: default_models_dir(),
             checkpoints_dir: default_checkpoints_dir(),
             sim_hz: default_sim_hz(),
+            mode: Mode::default(),
+            live_budget: LiveBudget::default(),
         }
     }
 }
@@ -96,6 +105,18 @@ mod tests {
             c.dataset_root("coco"),
             Err(ConfigError::UnknownDataset(_))
         ));
+    }
+
+    #[test]
+    fn parses_mode_and_budget() {
+        let c = Config::from_toml_str(
+            "mode = \"live\"\n[live_budget]\ngpu_util = 0.15\nmax_lookahead_frames = 3\n",
+        )
+        .unwrap();
+        assert_eq!(c.mode, Mode::Live);
+        assert_eq!(c.live_budget.gpu_util, 0.15);
+        assert_eq!(c.live_budget.cpu_util, 0.20);
+        assert_eq!(c.live_budget.max_lookahead_frames, 3);
     }
 
     #[test]

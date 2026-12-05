@@ -1,1 +1,1 @@
-//! RL environments, PPO and policy networks for the Physical Body (spec 05).
+//! RL environments, PPO and policy networks for the Physical Body (see SPEC.md).

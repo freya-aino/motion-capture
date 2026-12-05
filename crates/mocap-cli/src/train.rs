@@ -1,15 +1,23 @@
-//! `mocap train <run.toml>`: face-box detector training on WIDER Face (milestone M1).
+//! `mocap train <run.toml>` and `mocap eval <run.toml>`: face-box detector training and
+//! evaluation on WIDER Face (milestone M1).
 //!
 //! Wires config -> object store -> dataset -> split -> preprocessing -> Burn backend -> `fit`.
 //! Swapping the DL framework only changes the `BurnTrainer` construction below.
 
+use mocap_burn::convnext::ConvNextConfig;
+use mocap_burn::model::{BackboneSpec, BoxParam};
 use mocap_burn::trainer::{BurnTrainer, TrainerConfig};
 use mocap_core::config::Config;
+use mocap_data::WeightMap;
 use mocap_data::augment::Augment;
 use mocap_data::dataset::split_indices;
 use mocap_data::transform::{Preprocess, Preprocessed};
 use mocap_data::wider_face::WiderFace;
 use mocap_data::{Dataset, LocalStore, ObjectStore, Subset};
+use mocap_data::batch::DataLoader;
+use mocap_train::backend::TrainBackend;
+use mocap_train::checkpoint::Checkpoint;
+use mocap_train::eval::{DetectionMetrics, evaluate_batch};
 use mocap_train::fit::{FitConfig, fit};
 use mocap_train::loss::IouKind;
 use mocap_vision::config::ModelConfig;
@@ -36,10 +44,23 @@ pub struct RunSpec {
     pub train_fraction: f32,
     #[serde(default = "default_true")]
     pub augment: bool,
+    /// C2f depth of the `yolo` backbone.
     #[serde(default = "default_depth")]
     pub backbone_depth: usize,
+    /// Load `<models_dir>/<backbone>.safetensors` (from `tools/export_timm.py`) for a
+    /// `convnextv2_*` backbone; false trains it from random initialisation.
+    #[serde(default = "default_true")]
+    pub pretrained: bool,
     #[serde(default = "default_loss")]
     pub loss: String,
+    /// SAM radius (legacy 0.4); absent or 0 trains with plain SGD.
+    #[serde(default)]
+    pub sam_rho: f32,
+    #[serde(default = "default_true")]
+    pub sam_adaptive: bool,
+    /// `center_size` (sigmoid, default) or `raw` (legacy head output).
+    #[serde(default = "default_box_param")]
+    pub box_param: String,
     #[serde(default = "default_epochs")]
     pub epochs: u64,
     #[serde(default = "default_batch")]
@@ -75,6 +96,9 @@ fn default_true() -> bool {
 fn default_depth() -> usize {
     1
 }
+fn default_box_param() -> String {
+    "center_size".into()
+}
 fn default_loss() -> String {
     "EIoU".into()
 }
@@ -92,6 +116,49 @@ fn default_lr() -> f32 {
 }
 fn default_lr_min() -> f32 {
     1e-5
+}
+
+/// Backbone choice from `model.backbone` (`yolo` or a timm `convnextv2_*` name) and whether it
+/// starts frozen (pretrained and not `model.finetune`).
+fn backbone_spec(spec: &RunSpec, base: &Config) -> Result<(BackboneSpec, bool), String> {
+    let name = spec.model.backbone.split('.').next().unwrap_or_default();
+    let cfg = match name {
+        "yolo" => {
+            let depth = spec.backbone_depth;
+            return Ok((BackboneSpec::Yolo { depth }, false));
+        }
+        "convnextv2_atto" => ConvNextConfig::atto(),
+        "convnextv2_femto" => ConvNextConfig::femto(),
+        other => {
+            return Err(format!(
+                "unknown backbone `{other}` (yolo, convnextv2_atto, convnextv2_femto)"
+            ));
+        }
+    };
+    if !spec.pretrained {
+        return Ok((
+            BackboneSpec::ConvNext {
+                cfg,
+                pretrained: None,
+            },
+            false,
+        ));
+    }
+    let path = base.models_dir.join(format!("{name}.safetensors"));
+    let bytes = std::fs::read(&path).map_err(|e| {
+        format!(
+            "pretrained weights {} not readable ({e}); export them with tools/export_timm.py or set `pretrained = false`",
+            path.display()
+        )
+    })?;
+    let weights = WeightMap::from_safetensors(&bytes).map_err(|e| e.to_string())?;
+    Ok((
+        BackboneSpec::ConvNext {
+            cfg,
+            pretrained: Some(weights),
+        },
+        !spec.model.finetune,
+    ))
 }
 
 fn parse_loss(s: &str) -> Result<IouKind, String> {
@@ -123,7 +190,16 @@ fn device(name: &str) -> Result<burn::tensor::Device, String> {
     }
 }
 
-pub fn run(spec_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+/// Everything a run needs: the preprocessed dataset, its train/validation split and the backend.
+struct Prepared {
+    spec: RunSpec,
+    base: Config,
+    full: Preprocessed<WiderFace>,
+    parts: Vec<Vec<usize>>,
+    backend: BurnTrainer,
+}
+
+fn prepare(spec_path: &std::path::Path) -> Result<Prepared, Box<dyn std::error::Error>> {
     let spec: RunSpec = toml::from_str(&std::fs::read_to_string(spec_path)?)?;
     spec.model.validate()?;
     let base = Config::load(&spec.data_config)?;
@@ -157,17 +233,43 @@ pub fn run(spec_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>
         &[spec.train_fraction, 1.0 - spec.train_fraction],
         spec.seed,
     );
+
+    let mut tcfg = TrainerConfig::new(spec.model.head.clone());
+    let (backbone, frozen) = backbone_spec(&spec, &base)?;
+    tcfg.backbone = backbone;
+    tcfg.freeze_backbone = frozen;
+    tcfg.loss = kind;
+    tcfg.sam_rho = (spec.sam_rho > 0.0).then_some(spec.sam_rho);
+    tcfg.sam_adaptive = spec.sam_adaptive;
+    tcfg.box_param = match spec.box_param.as_str() {
+        "center_size" => BoxParam::CenterSize,
+        "raw" => BoxParam::Raw,
+        other => return Err(format!("unknown box_param `{other}` (center_size | raw)").into()),
+    };
+    tcfg.seed = spec.seed;
+    let backend = BurnTrainer::new(tcfg, device(&spec.device)?)?;
+    Ok(Prepared {
+        spec,
+        base,
+        full,
+        parts,
+        backend,
+    })
+}
+
+pub fn run(spec_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let Prepared {
+        spec,
+        base,
+        full,
+        parts,
+        mut backend,
+    } = prepare(spec_path)?;
     let (train, val) = (
         Subset::new(&full, parts[0].clone()),
         Subset::new(&full, parts[1].clone()),
     );
     tracing::info!(train = train.len(), val = val.len(), "split");
-
-    let mut tcfg = TrainerConfig::new(spec.model.head.clone());
-    tcfg.backbone_depth = spec.backbone_depth;
-    tcfg.loss = kind;
-    tcfg.seed = spec.seed;
-    let mut backend = BurnTrainer::new(tcfg, device(&spec.device)?);
 
     let ckpt_store = LocalStore::new(&base.checkpoints_dir);
     let cfg = FitConfig {
@@ -191,6 +293,49 @@ pub fn run(spec_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>
     println!(
         "best epoch {:?}, val loss {:.4}",
         report.best_epoch, report.best_val_loss
+    );
+    Ok(())
+}
+
+/// `mocap eval <run.toml> [--checkpoint best|last]`: validation metrics of a trained run.
+pub fn eval(spec_path: &std::path::Path, which: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let Prepared {
+        spec,
+        base,
+        full,
+        parts,
+        mut backend,
+    } = prepare(spec_path)?;
+    let key = format!("{}/{which}.ckpt", spec.run_name);
+    let store = LocalStore::new(&base.checkpoints_dir);
+    let ck = Checkpoint::decode(&store.get(&key).map_err(|e| format!("checkpoint {key}: {e}"))?)?;
+    backend.load_state(&ck.state)?;
+    let val = Subset::new(&full, parts[1].clone());
+    let mut loader = DataLoader::new(&val, spec.batch_size);
+    loader.num_workers = spec.num_workers;
+    let (mut loss, mut iou, mut n) = (0.0f64, 0.0f64, 0usize);
+    let mut det = DetectionMetrics::default();
+    for batch in loader.epoch(0) {
+        let batch = batch?;
+        if let Some(m) = backend.eval_step(&batch)? {
+            loss += m.loss as f64 * m.samples as f64;
+            iou += m.iou as f64 * m.samples as f64;
+            n += m.samples;
+        }
+        let pred = backend.predict(&batch.images)?;
+        det.merge(evaluate_batch(&pred, &batch.boxes, 0.5));
+    }
+    let n = n.max(1) as f64;
+    println!(
+        "{key} (epoch {}): val loss {:.4}  iou {:.3}  precision {:.3}  recall {:.3}  f1 {:.3}  matched iou {:.3}  ({} samples)",
+        ck.epoch,
+        loss / n,
+        iou / n,
+        det.precision(),
+        det.recall(),
+        det.f1(),
+        det.mean_matched_iou(),
+        val.len()
     );
     Ok(())
 }

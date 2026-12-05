@@ -1,7 +1,7 @@
 use burn::prelude::*;
 use mocap_burn::convert::{from_burn, to_burn};
 use mocap_burn::iou::iou_loss;
-use mocap_burn::model::Detector;
+use mocap_burn::model::{BackboneSpec, BoxParam, Detector};
 use mocap_burn::trainer::{BurnTrainer, TrainerConfig, detection_loss};
 use mocap_data::rng::Rng;
 use mocap_data::{Batch, DataError, Dataset, Example, MemoryStore, ObjectStore, TensorF32};
@@ -61,7 +61,15 @@ fn batch(n: usize, seed: u64) -> Batch {
 #[test]
 fn detector_outputs_four_refinements_with_expected_shape() {
     let _guard = serial();
-    let model = Detector::new(&head(), 1, &cpu()).valid();
+    let model = Detector::new(
+        &head(),
+        &BackboneSpec::Yolo { depth: 1 },
+        BoxParam::CenterSize,
+        false,
+        &cpu(),
+    )
+    .unwrap()
+    .valid();
     let out = model.forward(to_burn::<4>(&images(2, 1), &cpu()));
     for o in &out {
         assert_eq!(o.dims(), [2, 3, 4]);
@@ -146,7 +154,7 @@ fn degenerate_predictions_are_penalised_not_ignored() {
 #[test]
 fn training_reduces_loss_on_a_fixed_batch() {
     let _guard = serial();
-    let mut t = BurnTrainer::new(TrainerConfig::new(head()), cpu());
+    let mut t = BurnTrainer::new(TrainerConfig::new(head()), cpu()).unwrap();
     let b = batch(4, 7);
     let first = t.train_step(&b, 0.01).unwrap().unwrap();
     let mut last = first;
@@ -165,14 +173,14 @@ fn training_reduces_loss_on_a_fixed_batch() {
 #[test]
 fn state_roundtrip_reproduces_predictions() {
     let _guard = serial();
-    let mut a = BurnTrainer::new(TrainerConfig::new(head()), cpu());
+    let mut a = BurnTrainer::new(TrainerConfig::new(head()), cpu()).unwrap();
     let b = batch(2, 5);
     a.train_step(&b, 0.01).unwrap();
     let state = a.save_state().unwrap();
 
     let mut cfg = TrainerConfig::new(head());
     cfg.seed = 99; // different init, state must overwrite it
-    let mut c = BurnTrainer::new(cfg, cpu());
+    let mut c = BurnTrainer::new(cfg, cpu()).unwrap();
     c.load_state(&state).unwrap();
 
     let x = images(2, 11);
@@ -217,7 +225,7 @@ impl Dataset for Synthetic {
 #[test]
 fn fit_loop_runs_end_to_end_on_the_burn_backend() {
     let _guard = serial();
-    let mut t = BurnTrainer::new(TrainerConfig::new(head()), cpu());
+    let mut t = BurnTrainer::new(TrainerConfig::new(head()), cpu()).unwrap();
     let store = MemoryStore::new();
     let cfg = FitConfig {
         epochs: 3,
@@ -249,7 +257,7 @@ fn eval_mode_matches_train_mode_once_batchnorm_statistics_converge() {
     // With lr = 0 the weights are frozen; repeated train-mode passes only move the BatchNorm
     // running statistics towards the batch statistics. Eval-mode loss must then approach the
     // train-mode loss. A large gap would mean the eval path is broken, not merely immature.
-    let mut t = BurnTrainer::new(TrainerConfig::new(head()), cpu());
+    let mut t = BurnTrainer::new(TrainerConfig::new(head()), cpu()).unwrap();
     let b = batch(4, 21);
     let train_loss = t.train_step(&b, 0.0).unwrap().unwrap().loss;
     let immature = t.eval_step(&b).unwrap().unwrap().loss;
@@ -261,5 +269,122 @@ fn eval_mode_matches_train_mode_once_batchnorm_statistics_converge() {
     assert!(
         (converged - train_loss).abs() < 0.1 * train_loss.abs().max(1.0),
         "train {train_loss} vs converged eval {converged}"
+    );
+}
+
+/// Images with a bright rectangle at the target box: a detector that can localise must overfit
+/// four of them.
+fn rect_batch() -> Batch {
+    let boxes = [
+        [0.10f32, 0.15, 0.50, 0.60],
+        [0.40, 0.30, 0.85, 0.80],
+        [0.20, 0.50, 0.60, 0.90],
+        [0.55, 0.10, 0.90, 0.45],
+    ];
+    let mut r = Rng::new(11);
+    let mut img = Vec::new();
+    let mut tgt = Vec::new();
+    for b in &boxes {
+        for c in 0..3 {
+            for y in 0..SIZE {
+                for x in 0..SIZE {
+                    let (fx, fy) = (x as f32 / SIZE as f32, y as f32 / SIZE as f32);
+                    let inside = fx >= b[0] && fx < b[2] && fy >= b[1] && fy < b[3];
+                    let base = if inside { 0.9 - 0.2 * c as f32 } else { 0.1 };
+                    img.push(base + 0.05 * r.next_f32());
+                }
+            }
+        }
+        tgt.extend_from_slice(b);
+        tgt.extend_from_slice(&[0.0; 8]);
+    }
+    Batch {
+        ids: (0..4).map(|i| i.to_string()).collect(),
+        images: TensorF32::new(vec![4, 3, SIZE, SIZE], img).unwrap(),
+        boxes: TensorF32::new(vec![4, 3, 4], tgt).unwrap(),
+    }
+}
+
+#[test]
+fn detector_overfits_four_rectangles() {
+    let _guard = serial();
+    let mut t = BurnTrainer::new(TrainerConfig::new(head()), cpu()).unwrap();
+    let b = rect_batch();
+    let mut last = t.train_step(&b, 0.02).unwrap().unwrap();
+    let first = last;
+    for _ in 0..400 {
+        last = t.train_step(&b, 0.02).unwrap().unwrap();
+    }
+    eprintln!(
+        "loss {} -> {}, iou {} -> {}",
+        first.loss, last.loss, first.iou, last.iou
+    );
+    assert!(last.iou > 0.5, "iou {} -> {}", first.iou, last.iou);
+}
+
+#[test]
+fn sam_perturbation_has_radius_rho_and_restore_is_exact() {
+    use burn::module::{Module, ModuleVisitor, Param};
+    use burn::nn::{Linear, LinearConfig};
+    use burn::optim::GradientsParams;
+    use mocap_burn::sam;
+
+    #[derive(Default)]
+    struct Collect(Vec<f32>);
+    impl ModuleVisitor for Collect {
+        fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<D>>) {
+            self.0
+                .extend(p.val().into_data().try_into_vec::<f32>().unwrap());
+        }
+    }
+    fn params(m: &Linear) -> Vec<f32> {
+        let mut c = Collect::default();
+        m.visit(&mut c);
+        c.0
+    }
+
+    let _guard = serial();
+    let device = cpu().autodiff();
+    let model = LinearConfig::new(4, 3).init(&device);
+    let before = params(&model);
+    let x = Tensor::<2>::from_data(
+        TensorData::new((0..8).map(|v| v as f32 * 0.3 - 1.0).collect(), [2, 4]),
+        &device,
+    );
+    let grads =
+        GradientsParams::from_grads(model.forward(x).powi_scalar(2).sum().backward(), &model);
+    let (perturbed, delta) = sam::perturb(model, &grads, 0.05, false);
+    let moved = params(&perturbed);
+    let radius = before
+        .iter()
+        .zip(&moved)
+        .map(|(a, b)| (a - b).powi(2))
+        .sum::<f32>()
+        .sqrt();
+    assert!((radius - 0.05).abs() < 1e-5, "radius {radius}");
+    let restored = params(&sam::restore(perturbed, delta));
+    for (a, b) in before.iter().zip(&restored) {
+        assert!((a - b).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn sam_training_step_runs_and_reduces_loss() {
+    let _guard = serial();
+    let mut cfg = TrainerConfig::new(head());
+    cfg.sam_rho = Some(0.05);
+    let mut t = BurnTrainer::new(cfg, cpu()).unwrap();
+    let b = batch(4, 7);
+    let first = t.train_step(&b, 0.01).unwrap().unwrap();
+    let mut last = first;
+    for _ in 0..25 {
+        last = t.train_step(&b, 0.01).unwrap().unwrap();
+        assert!(last.loss.is_finite());
+    }
+    assert!(
+        last.loss < first.loss * 0.9,
+        "loss {} -> {}",
+        first.loss,
+        last.loss
     );
 }

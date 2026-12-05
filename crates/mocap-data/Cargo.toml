@@ -9,3 +9,4 @@ publish.workspace = true
 mocap-core.workspace = true
 thiserror.workspace = true
 image.workspace = true
+safetensors.workspace = true

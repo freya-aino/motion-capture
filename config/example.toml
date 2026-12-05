@@ -3,6 +3,16 @@ models_dir = "models"
 checkpoints_dir = "checkpoints"
 sim_hz = 60.0
 
+# "transfer" (offline, Blender animation priors) or "live" (real time, game-engine export).
+mode = "transfer"
+
+# Hard cap for Live sessions on the reference machine (fractions of the whole).
+[live_budget]
+gpu_util = 0.20
+cpu_util = 0.20
+vram_fraction = 0.20
+max_lookahead_frames = 2
+
 [datasets]
 wider_face = "/data/datasets/WIDER-Face"
 celeba = "/data/datasets/CelebA"

@@ -9,13 +9,24 @@ The project is being re-founded as a Rust-native system built around two **decou
 1. **Extraction**: hierarchical per-camera extraction (detect → refine → track) and multi-camera fusion, using fine-tuned vision models on [Burn](https://burn.dev) (wgpu, GPU-vendor-agnostic).
 2. **Physics mapper + retargeter**: maps noisy mocap, metadata, VAE latents and classifications (e.g. facial expressions) onto an RL-trained, physically constrained rigid-body humanoid, then transfers digital characters onto it. A *style temperature* from 0 (physically realistic) to 1 (fully interpreted: squash and stretch, camera-aware staging, optional text guidance) acts on the mapper's input side.
 
-A Blender addon exposes everything through a local Rust daemon.
+Two operating modes share one contract: **Transfer** (offline, bidirectional, highest quality; output goes to Blender as animation priors) and **Live** (real time, causal, within 20 % of GPU/CPU/VRAM on a modern gaming PC; engine-ready export). Motion is retargeted through one **Canonical Rig** (humanoid, five-digit hands, Faceit face, Rigify baseline). A Blender addon exposes everything through a local Rust daemon. See [docs/modes.md](docs/modes.md).
 
-The design lives in **[spec/](spec/README.md)** (draft, iterative). Milestone **M0 is done**: the Cargo workspace (`crates/`), config system, Perception Stream schema + validation, CI and the extraction/mapper dependency check (`tools/check_deps.py`) exist, and the Python prototype lives in `legacy/`. M1 is in progress: the framework-agnostic data model and training loop, a Burn port of the face-box detector and a `mocap train` command exist and are tested on synthetic data; real-data training waits for the datasets (S3).
+## Repository layout
+| Path | Contents |
+| --- | --- |
+| `crates/` | Cargo workspace; each crate has a `SPEC.md` |
+| `docs/` | Cross-cutting specs (vision, architecture, modes, roadmap, open questions) and `research/` surveys |
+| `addons/blender/` | Blender addon spec and the `mocap_blender` extension package (stub) |
+| `config/` | Example configs (`example.toml`, `train.example.toml`) |
+| `tools/` | Repo checks (`check_deps.py`, `check_docs.py`) and the weight export script |
+| `legacy/` | Python/PyTorch prototype, kept as reference |
+
+The design lives in **[docs/](docs/README.md)** (cross-cutting) and the `SPEC.md` next to each crate (draft, iterative). Milestone **M0 is done**: the Cargo workspace (`crates/`), config system, Perception Stream schema + validation, CI and the extraction/mapper dependency check (`tools/check_deps.py`) exist, and the Python prototype lives in `legacy/`. M1 is in progress: the framework-agnostic data model and training loop, a Burn port of the face-box detector and a `mocap train` command exist and are tested on synthetic data; real-data training waits for the datasets (S3).
 
 ```sh
 cargo test --workspace
 python3 tools/check_deps.py
+python3 tools/check_docs.py
 cargo run -p mocap-cli -- check-config config/example.toml
 ```
 

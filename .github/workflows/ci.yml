@@ -13,3 +13,4 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: python3 tools/check_deps.py
+      - run: python3 tools/check_docs.py

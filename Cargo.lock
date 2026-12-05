@@ -3845,6 +3845,7 @@ dependencies = [
 name = "mocap-core"
 version = "0.1.0"
 dependencies = [
+ "ciborium",
  "serde",
  "thiserror 2.0.21",
  "toml 0.8.23",
@@ -3856,14 +3857,9 @@ version = "0.1.0"
 dependencies = [
  "mocap-core",
  "mocap-io",
- "mocap-physics",
- "mocap-retarget",
- "mocap-rl",
- "mocap-style",
- "mocap-train",
- "mocap-vision",
+ "mocap-rig",
+ "thiserror 2.0.21",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -3872,6 +3868,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "mocap-core",
+ "safetensors 0.8.0",
  "thiserror 2.0.21",
 ]
 
@@ -3880,6 +3877,9 @@ name = "mocap-io"
 version = "0.1.0"
 dependencies = [
  "mocap-core",
+ "mocap-rig",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -3897,6 +3897,18 @@ version = "0.1.0"
 dependencies = [
  "mocap-core",
  "mocap-physics",
+ "mocap-rig",
+]
+
+[[package]]
+name = "mocap-rig"
+version = "0.1.0"
+dependencies = [
+ "mocap-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
 ]
 
 [[package]]
