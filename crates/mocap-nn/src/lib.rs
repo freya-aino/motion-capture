@@ -13,6 +13,7 @@ pub mod blocks;
 pub mod checkpoint;
 pub mod convert;
 pub mod error;
+pub mod norm;
 pub mod sam;
 
 /// Re-exported so dependants never declare their own `burn` version.
