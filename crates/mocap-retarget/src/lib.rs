@@ -13,7 +13,8 @@
 //! Before any of that, [`post`] runs the animation post-processing on the Canonical Rig (IK
 //! re-application, temporal cleanup, deformation channels), which is done once per take rather
 //! than once per character. [`Pipeline`] is the whole retarget-out path: post-processing, then
-//! stages 1-6, with the [`Residual`] seam between the IK re-solve and the cleanup.
+//! stages 1-6, with the [`Residual`] seam between the IK re-solve and the cleanup. [`clip`]
+//! then reduces the keyframes and splits the curves into the layers the Blender writer emits.
 //!
 //! The learned residual itself is not implemented; its seam is [`Residual`] / [`NoResidual`],
 //! and [`Pipeline<NoResidual>`] is the deterministic baseline and fallback.
@@ -27,6 +28,7 @@
 
 pub mod align;
 pub mod cleanup;
+pub mod clip;
 pub mod collision;
 pub mod conformance;
 pub mod effectors;
