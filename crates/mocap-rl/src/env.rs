@@ -221,6 +221,15 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
         self.corruption.as_ref()
     }
 
+    /// Set the style the observation and the reward see. How the plausibility-versus-`s`
+    /// curve ([`crate::metrics::plausibility_vs_s`]) is swept.
+    pub fn set_style(&mut self, style: StyleParams) {
+        self.cfg.style = style;
+        for env in 0..self.backend.envs() {
+            self.encode(env);
+        }
+    }
+
     pub fn obs_layout(&self) -> ObsLayout {
         self.obs_layout
     }
