@@ -15,7 +15,7 @@
 use crate::backend::TrainBackend;
 use crate::eval::{DetectionMetrics, evaluate_batch};
 use crate::metrics::MetricRow;
-use mocap_data::{DataError, DataLoader, Dataset, Example};
+use mocap_data::{DataError, DataLoader, Dataset, Example, TensorF32};
 
 /// The scalar metrics of a [`DetectionMetrics`], so that a difference can be taken per metric.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -144,6 +144,59 @@ pub enum GapError<S: std::error::Error + 'static, T: std::error::Error + 'static
     EmptyDataset,
 }
 
+/// Accumulates a Live gap batch by batch, so the distillation loop
+/// ([`crate::distill`]) can report it per epoch without re-running the data.
+#[derive(Clone, Debug)]
+pub struct GapAccumulator {
+    threshold: f32,
+    teacher: DetectionMetrics,
+    student: DetectionMetrics,
+    agreement: DetectionMetrics,
+    batches: usize,
+    student_failures: usize,
+}
+
+impl GapAccumulator {
+    pub fn new(match_threshold: f32) -> GapAccumulator {
+        GapAccumulator {
+            threshold: match_threshold,
+            teacher: DetectionMetrics::default(),
+            student: DetectionMetrics::default(),
+            agreement: DetectionMetrics::default(),
+            batches: 0,
+            student_failures: 0,
+        }
+    }
+
+    /// One batch both sides predicted: `[N, M, 4]` student boxes, teacher boxes and targets.
+    pub fn add(&mut self, student: &TensorF32, teacher: &TensorF32, target: &TensorF32) {
+        self.teacher
+            .merge(evaluate_batch(teacher, target, self.threshold));
+        self.student
+            .merge(evaluate_batch(student, target, self.threshold));
+        self.agreement
+            .merge(evaluate_batch(student, teacher, self.threshold));
+        self.batches += 1;
+    }
+
+    /// A batch dropped because the student failed on it. Dropped for both sides, so the
+    /// difference stays a comparison on identical data.
+    pub fn note_student_failure(&mut self) {
+        self.student_failures += 1;
+    }
+
+    /// `None` when no batch made it through.
+    pub fn finish(&self) -> Option<LiveGap> {
+        (self.batches > 0).then(|| LiveGap {
+            teacher: MetricSet::of(&self.teacher),
+            student: MetricSet::of(&self.student),
+            agreement: MetricSet::of(&self.agreement),
+            batches: self.batches,
+            student_failures: self.student_failures,
+        })
+    }
+}
+
 /// Runs the same data through both backends and reports the Live gap.
 ///
 /// A student that fails on some batches is tolerated: those batches are dropped for *both*
@@ -165,12 +218,7 @@ where
     let mut loader = DataLoader::new(data, cfg.batch_size);
     loader.num_workers = cfg.num_workers;
 
-    let (mut t_det, mut s_det, mut agree) = (
-        DetectionMetrics::default(),
-        DetectionMetrics::default(),
-        DetectionMetrics::default(),
-    );
-    let (mut batches, mut failures) = (0, 0);
+    let mut acc = GapAccumulator::new(cfg.match_threshold);
     let mut last_student_error = None;
 
     for batch in loader.epoch(0) {
@@ -178,33 +226,19 @@ where
         let t_pred = teacher
             .predict(&batch.images)
             .map_err(GapError::<S::Error, T::Error>::Teacher)?;
-        let s_pred = match student.predict(&batch.images) {
-            Ok(p) => p,
+        match student.predict(&batch.images) {
+            Ok(s_pred) => acc.add(&s_pred, &t_pred, &batch.boxes),
             Err(e) => {
                 tracing::warn!(error = %e, "student failed on a batch; skipped on both sides");
                 last_student_error = Some(e);
-                failures += 1;
-                continue;
+                acc.note_student_failure();
             }
-        };
-        t_det.merge(evaluate_batch(&t_pred, &batch.boxes, cfg.match_threshold));
-        s_det.merge(evaluate_batch(&s_pred, &batch.boxes, cfg.match_threshold));
-        agree.merge(evaluate_batch(&s_pred, &t_pred, cfg.match_threshold));
-        batches += 1;
+        }
     }
 
-    if batches == 0 {
-        return Err(match last_student_error {
-            Some(e) => GapError::Student(e),
-            None => GapError::EmptyDataset,
-        });
-    }
-    Ok(LiveGap {
-        teacher: MetricSet::of(&t_det),
-        student: MetricSet::of(&s_det),
-        agreement: MetricSet::of(&agree),
-        batches,
-        student_failures: failures,
+    acc.finish().ok_or(match last_student_error {
+        Some(e) => GapError::Student(e),
+        None => GapError::EmptyDataset,
     })
 }
 
@@ -212,24 +246,24 @@ where
 mod tests {
     use super::*;
     use crate::backend::StepMetrics;
-    use mocap_data::{Batch, TensorF32};
+    use mocap_data::Batch;
 
     #[derive(Debug, thiserror::Error)]
     #[error("stub backend error: {0}")]
-    pub(crate) struct StubError(pub(crate) String);
+    struct StubError(String);
 
     /// Predicts one box per sample: the target box shifted by `offset` and shrunk by `shrink`,
     /// so the student can be degraded by a known amount. Fails on every `fail_every`-th call.
     #[derive(Clone)]
-    pub(crate) struct StubModel {
-        pub(crate) offset: f32,
-        pub(crate) shrink: f32,
-        pub(crate) fail_every: Option<usize>,
-        pub(crate) calls: usize,
+    struct StubModel {
+        offset: f32,
+        shrink: f32,
+        fail_every: Option<usize>,
+        calls: usize,
     }
 
     impl StubModel {
-        pub(crate) fn exact() -> StubModel {
+        fn exact() -> StubModel {
             StubModel {
                 offset: 0.0,
                 shrink: 0.0,
@@ -238,7 +272,7 @@ mod tests {
             }
         }
 
-        pub(crate) fn degraded(offset: f32) -> StubModel {
+        fn degraded(offset: f32) -> StubModel {
             StubModel {
                 offset,
                 ..StubModel::exact()
@@ -248,7 +282,7 @@ mod tests {
 
     /// The stub predicts from the *targets*, which the loop hands it through the images: each
     /// synthetic image carries its box in its first four pixels (see `boxed_image`).
-    pub(crate) fn boxed_image(b: [f32; 4]) -> TensorF32 {
+    fn boxed_image(b: [f32; 4]) -> TensorF32 {
         TensorF32::new(vec![3, 2, 2], [b.to_vec(), vec![0.0; 8]].concat()).unwrap()
     }
 
@@ -279,10 +313,11 @@ mod tests {
 
         fn predict(&mut self, images: &TensorF32) -> Result<TensorF32, StubError> {
             self.calls += 1;
-            if let Some(n) = self.fail_every {
-                if self.calls % n == 0 {
-                    return Err(StubError(format!("refusing call {}", self.calls)));
-                }
+            if self
+                .fail_every
+                .is_some_and(|n| self.calls.is_multiple_of(n))
+            {
+                return Err(StubError(format!("refusing call {}", self.calls)));
             }
             let n = images.shape()[0];
             let mut out = vec![0.0; n * 4];
@@ -312,7 +347,7 @@ mod tests {
         }
     }
 
-    pub(crate) struct Boxes(pub(crate) usize);
+    struct Boxes(usize);
 
     impl Dataset for Boxes {
         type Item = Example;

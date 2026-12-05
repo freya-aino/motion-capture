@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod checkpoint;
+pub mod distill;
 pub mod eval;
 pub mod fit;
 pub mod gap;
@@ -14,6 +15,7 @@ pub mod metrics;
 pub mod schedule;
 
 pub use backend::{StepMetrics, TrainBackend};
+pub use distill::{DistillBackend, DistillConfig, DistillReport, Teacher, TeacherOutput, distill};
 pub use fit::{FitConfig, FitReport, fit};
 pub use gap::{GapConfig, LiveGap, MetricSet, live_gap};
 pub use metrics::{MetricRow, MetricsLog};

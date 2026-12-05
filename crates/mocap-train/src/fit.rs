@@ -3,6 +3,7 @@
 use crate::backend::{StepMetrics, TrainBackend};
 use crate::checkpoint::{Checkpoint, CheckpointError};
 use crate::eval::{DetectionMetrics, evaluate_batch};
+use crate::metrics::{MetricsError, MetricsLog, epoch_rows};
 use crate::schedule::cosine_lr;
 use mocap_data::{DataError, DataLoader, Dataset, Example, ObjectStore};
 
@@ -14,6 +15,8 @@ pub enum FitError<E: std::error::Error + 'static> {
     Backend(#[source] E),
     #[error("checkpoint error: {0}")]
     Checkpoint(#[from] CheckpointError),
+    #[error("metrics error: {0}")]
+    Metrics(#[from] MetricsError),
     #[error("{0} dataset is empty")]
     EmptyDataset(&'static str),
 }
@@ -126,6 +129,7 @@ where
 
     let last_key = format!("{}/last.ckpt", cfg.run_prefix);
     let best_key = format!("{}/best.ckpt", cfg.run_prefix);
+    let log = MetricsLog::new(&cfg.run_prefix);
 
     let (mut start_epoch, mut best_val) = (0, f32::INFINITY);
     let mut best_epoch = None;
@@ -171,7 +175,7 @@ where
         }
 
         let val_loss = vl.loss();
-        history.push(EpochRecord {
+        let record = EpochRecord {
             epoch,
             lr,
             train_loss: tr.loss(),
@@ -180,7 +184,32 @@ where
             val_iou: vl.iou(),
             val_precision: det.precision(),
             val_recall: det.recall(),
-        });
+        };
+        tracing::info!(
+            epoch,
+            lr,
+            train_loss = record.train_loss,
+            val_loss,
+            val_iou = record.val_iou,
+            "epoch"
+        );
+        log.append(
+            store,
+            &epoch_rows(
+                &cfg.run_prefix,
+                epoch,
+                &[
+                    ("lr", lr),
+                    ("train_loss", record.train_loss),
+                    ("train_iou", record.train_iou),
+                    ("val_loss", val_loss),
+                    ("val_iou", record.val_iou),
+                    ("val_precision", record.val_precision),
+                    ("val_recall", record.val_recall),
+                ],
+            ),
+        )?;
+        history.push(record);
 
         let improved = val_loss < best_val;
         if improved {
@@ -370,7 +399,12 @@ mod tests {
         assert!(last.val_iou > 0.8 && last.val_recall > 0.9, "{last:?}");
         assert!(r.best_epoch.is_some());
         assert!(last.lr < first.lr);
-        for f in ["run/best.ckpt", "run/last.ckpt", "run/history.csv"] {
+        for f in [
+            "run/best.ckpt",
+            "run/last.ckpt",
+            "run/history.csv",
+            "run/metrics.csv",
+        ] {
             assert!(store.get(f).is_ok(), "{f}");
         }
         assert_eq!(m.train_calls, 12 * 8);
@@ -426,6 +460,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resumed.w, straight.w);
+    }
+
+    #[test]
+    fn the_metrics_log_keeps_the_epochs_of_a_resumed_run() {
+        let store = MemoryStore::new();
+        let mut c = cfg("run");
+        c.stop_at = Some(5);
+        fit(&mut model(), &Synthetic(64), &Synthetic(16), &store, &c).unwrap();
+        c.stop_at = None;
+        c.resume = true;
+        fit(&mut model(), &Synthetic(64), &Synthetic(16), &store, &c).unwrap();
+
+        let log = crate::metrics::MetricsLog::new("run");
+        let rows = log.read(&store).unwrap();
+        let epochs: Vec<u64> = rows
+            .iter()
+            .filter(|r| r.metric == "val_loss")
+            .map(|r| r.epoch)
+            .collect();
+        assert_eq!(epochs, (0..12).collect::<Vec<_>>());
+        // The wide-form `history.csv` only covers the session that wrote it.
+        let csv = String::from_utf8(store.get("run/history.csv").unwrap()).unwrap();
+        assert_eq!(csv.lines().count(), 1 + 7);
     }
 
     #[test]
