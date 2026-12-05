@@ -252,30 +252,25 @@ mod tests {
     #[error("stub backend error: {0}")]
     struct StubError(String);
 
-    /// Predicts one box per sample: the target box shifted by `offset` and shrunk by `shrink`,
-    /// so the student can be degraded by a known amount. Fails on every `fail_every`-th call.
+    /// Predicts one box per sample: the target box displaced by `offset`, so a student can be
+    /// degraded by a known amount. Fails on every `fail_every`-th prediction.
     #[derive(Clone)]
     struct StubModel {
         offset: f32,
-        shrink: f32,
         fail_every: Option<usize>,
         calls: usize,
     }
 
     impl StubModel {
         fn exact() -> StubModel {
-            StubModel {
-                offset: 0.0,
-                shrink: 0.0,
-                fail_every: None,
-                calls: 0,
-            }
+            StubModel::degraded(0.0)
         }
 
         fn degraded(offset: f32) -> StubModel {
             StubModel {
                 offset,
-                ..StubModel::exact()
+                fail_every: None,
+                calls: 0,
             }
         }
     }
@@ -293,14 +288,9 @@ mod tests {
     impl TrainBackend for StubModel {
         type Error = StubError;
 
+        // The gap only ever predicts; the two step methods are here to satisfy the trait.
         fn train_step(&mut self, b: &Batch, _lr: f32) -> Result<Option<StepMetrics>, StubError> {
-            // Each step halves the remaining offset: agreement with a teacher improves.
-            self.offset *= 0.5;
-            Ok(Some(StepMetrics {
-                loss: self.offset.abs(),
-                iou: 1.0 - self.offset.abs(),
-                samples: b.len(),
-            }))
+            self.eval_step(b)
         }
 
         fn eval_step(&mut self, b: &Batch) -> Result<Option<StepMetrics>, StubError> {
@@ -323,13 +313,7 @@ mod tests {
             let mut out = vec![0.0; n * 4];
             for i in 0..n {
                 let b = read_box(images.row(i));
-                let s = self.shrink;
-                out[i * 4..i * 4 + 4].copy_from_slice(&[
-                    b[0] + self.offset + s,
-                    b[1] + self.offset + s,
-                    b[2] + self.offset - s,
-                    b[3] + self.offset - s,
-                ]);
+                out[i * 4..i * 4 + 4].copy_from_slice(&b.map(|v| v + self.offset));
             }
             TensorF32::new(vec![n, 1, 4], out).map_err(|e| StubError(e.to_string()))
         }
