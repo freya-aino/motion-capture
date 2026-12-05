@@ -12,8 +12,10 @@
 //! - [`actuator`]: the PD actuator model.
 //! - [`metrics`]: foot skate, penetration, support-polygon margin, fall detection.
 
+pub mod body;
 pub mod desc;
 
+pub use body::{ActuatedJoint, Body, Link, MassProperties, Shape};
 pub use desc::{ActuatorDesc, BodyDesc, SegmentDesc, ShapeDesc, Subject};
 
 use mocap_rig::Group;
