@@ -410,4 +410,219 @@ mod tests {
             assert!(process_cpu_seconds().is_some());
         }
     }
+
+    /// The quality ladder is a state machine with a floor and a ceiling: it walks down one rung
+    /// per evaluation while pressure lasts, stops at the last rung instead of running off the
+    /// end, and walks back up one rung at a time, never past full quality.
+    #[test]
+    fn the_ladder_has_a_floor_and_a_ceiling() {
+        let mut g = Governor::new(
+            LiveBudget::default(),
+            "small",
+            Duration::from_millis(33),
+            Box::new(FakeGpu(0.9, GB, 12 * GB)),
+        );
+        g.interval = Duration::ZERO;
+        g.recover_after = Duration::ZERO;
+        let t = Instant::now();
+        let last = (LADDER.len() - 1) as u32;
+        for expected in 1..=last {
+            assert_eq!(g.evaluate(t), Some(expected));
+        }
+        // At the bottom: still over budget, but there is nothing left to give up.
+        assert_eq!(g.step(), last);
+        assert_eq!(g.evaluate(t), None, "the ladder must not run off its end");
+        assert_eq!(g.step(), last);
+
+        g.gpu = Box::new(FakeGpu(0.0, 0, 12 * GB));
+        g.set_util(Some(0.0));
+        for expected in (0..last).rev() {
+            assert_eq!(g.evaluate(t), Some(expected));
+        }
+        assert_eq!(g.step(), 0);
+        assert_eq!(g.evaluate(t), None, "full quality is the ceiling");
+    }
+
+    /// Recovery needs *sustained* headroom: one quiet sample is not enough, and pressure in the
+    /// middle restarts the clock. Otherwise the session would oscillate across the budget.
+    #[test]
+    fn stepping_back_up_needs_sustained_headroom() {
+        let mut g = Governor::new(
+            LiveBudget::default(),
+            "small",
+            Duration::from_millis(33),
+            Box::new(FakeGpu(0.9, GB, 12 * GB)),
+        );
+        g.interval = Duration::ZERO;
+        g.recover_after = Duration::from_secs(5);
+        let t = Instant::now();
+        assert_eq!(g.evaluate(t), Some(1));
+
+        g.gpu = Box::new(FakeGpu(0.0, 0, 12 * GB));
+        g.set_util(Some(0.0));
+        assert_eq!(
+            g.evaluate(t),
+            None,
+            "the first quiet sample only starts the clock"
+        );
+        assert_eq!(g.evaluate(t + Duration::from_secs(4)), None);
+        // Pressure returns: the headroom clock restarts from scratch.
+        g.gpu = Box::new(FakeGpu(0.9, GB, 12 * GB));
+        assert_eq!(g.evaluate(t + Duration::from_secs(5)), Some(2));
+        g.gpu = Box::new(FakeGpu(0.0, 0, 12 * GB));
+        g.set_util(Some(0.0));
+        assert_eq!(g.evaluate(t + Duration::from_secs(6)), None);
+        assert_eq!(g.evaluate(t + Duration::from_secs(10)), None);
+        assert_eq!(g.evaluate(t + Duration::from_secs(11)), Some(1));
+    }
+
+    /// `interval` is a real rate limit: evaluations inside it are ignored entirely, so the
+    /// governor cannot thrash once per frame.
+    #[test]
+    fn evaluation_is_rate_limited_by_the_interval() {
+        let mut g = Governor::new(
+            LiveBudget::default(),
+            "t",
+            Duration::from_millis(33),
+            Box::new(FakeGpu(0.9, GB, 12 * GB)),
+        );
+        g.interval = Duration::from_secs(1);
+        let t = Instant::now();
+        assert_eq!(g.evaluate(t), None, "too soon after construction");
+        assert_eq!(g.evaluate(t + Duration::from_millis(999)), None);
+        assert_eq!(g.evaluate(t + Duration::from_secs(1)), Some(1));
+        assert_eq!(g.evaluate(t + Duration::from_millis(1500)), None);
+        assert_eq!(g.evaluate(t + Duration::from_secs(2)), Some(2));
+    }
+
+    /// VRAM over the Live cap is pressure in its own right, with no CPU, GPU or deadline signal.
+    #[test]
+    fn vram_over_the_cap_is_over_budget() {
+        // 12 GB card, 20 % cap = 2.4 GB; this process holds 3 GB.
+        let mut g = Governor::new(
+            LiveBudget::default(),
+            "t",
+            Duration::from_secs(1),
+            Box::new(FakeGpu(0.0, 3 * GB, 12 * GB)),
+        );
+        g.interval = Duration::ZERO;
+        g.set_util(Some(0.0));
+        assert_eq!(g.evaluate(Instant::now()), Some(1));
+        let s = g.status();
+        assert!(s.over_budget);
+        assert_eq!(s.vram_bytes, Some(3 * GB));
+        // Unknown total VRAM cannot be judged, so it is not treated as pressure.
+        let mut g = Governor::new(
+            LiveBudget::default(),
+            "t",
+            Duration::from_secs(1),
+            Box::new(NoGpu),
+        );
+        g.interval = Duration::ZERO;
+        g.set_util(Some(0.0));
+        assert_eq!(g.evaluate(Instant::now()), None);
+        assert!(!g.status().over_budget);
+    }
+
+    /// `GovernorStatus` is what clients see (docs/modes.md: *it exposes current use and tier*),
+    /// so every field must be the measurement, not a placeholder.
+    #[test]
+    fn status_reports_measurements_truthfully() {
+        let mut g = Governor::new(
+            LiveBudget::default(),
+            "student-s",
+            Duration::from_millis(33),
+            Box::new(FakeGpu(0.42, 2 * GB, 16 * GB)),
+        );
+        g.interval = Duration::ZERO;
+        // Before any sample: no invented numbers.
+        let s = g.status();
+        assert_eq!(s.tier, "student-s");
+        assert_eq!((s.ladder_step, s.ladder_label.as_str()), (0, LADDER[0]));
+        assert_eq!((s.gpu_util, s.vram_bytes), (None, None));
+        assert_eq!((s.frame_time_p50_ms, s.latency_p50_ms), (0.0, 0.0));
+
+        for ms in [10.0, 12.0, 14.0, 16.0, 18.0] {
+            g.record(
+                Duration::from_secs_f32(ms / 1e3),
+                Some(Duration::from_secs_f32(ms * 2.0 / 1e3)),
+            );
+        }
+        g.evaluate(Instant::now());
+        let s = g.status();
+        assert_eq!(s.gpu_util, Some(0.42));
+        assert_eq!(s.vram_bytes, Some(2 * GB));
+        assert!((s.frame_time_p50_ms - 14.0).abs() < 0.1, "{s:?}");
+        assert!((s.frame_time_p99_ms - 18.0).abs() < 0.1, "{s:?}");
+        assert!((s.latency_p50_ms - 28.0).abs() < 0.1, "{s:?}");
+        // GPU at 42 % is over the 20 % cap, so the report must say so and the label must track
+        // the step the governor actually took.
+        assert!(s.over_budget);
+        assert_eq!(s.ladder_step, 1);
+        assert_eq!(s.ladder_label, LADDER[1]);
+        assert_eq!(s.ladder_label, LADDER[s.ladder_step as usize]);
+    }
+
+    #[test]
+    fn the_window_is_a_rolling_percentile() {
+        let mut w = Window::new(4);
+        assert!(w.is_empty());
+        assert_eq!(w.percentile(0.5), 0.0, "an empty window has no opinion");
+        for v in [1.0, 2.0, 3.0, 4.0, 5.0] {
+            w.push(v);
+        }
+        // Capped at 4 samples: the first is gone.
+        assert_eq!(w.len(), 4);
+        assert_eq!(w.percentile(0.0), 2.0);
+        assert_eq!(w.percentile(1.0), 5.0);
+        // Out of order in, sorted out.
+        let mut w = Window::new(3);
+        for v in [9.0, 1.0, 5.0] {
+            w.push(v);
+        }
+        assert_eq!(w.percentile(0.5), 5.0);
+    }
+
+    /// A tier that fits exactly is accepted: the cap is inclusive, so the reference machine's
+    /// 2.4 GB budget is usable in full.
+    #[test]
+    fn a_tier_that_fits_exactly_is_accepted() {
+        let budget = LiveBudget::default();
+        let cap = budget.vram_bytes(12 * GB);
+        let tiers = [
+            Tier {
+                name: "exact".into(),
+                vram_bytes: cap,
+            },
+            Tier {
+                name: "tiny".into(),
+                vram_bytes: 0,
+            },
+        ];
+        assert_eq!(
+            reserve_tier(&tiers, None, &budget, Some(12 * GB))
+                .expect("fits")
+                .name,
+            "exact"
+        );
+        assert_eq!(
+            reserve_tier(&tiers, Some("exact"), &budget, Some(12 * GB))
+                .expect("fits")
+                .name,
+            "exact"
+        );
+        // One byte more does not.
+        let over = [Tier {
+            name: "over".into(),
+            vram_bytes: cap + 1,
+        }];
+        assert_eq!(
+            reserve_tier(&over, None, &budget, Some(12 * GB)),
+            Err(ReserveError::DoesNotFit {
+                tier: "over".into(),
+                need: cap + 1,
+                cap
+            })
+        );
+    }
 }
