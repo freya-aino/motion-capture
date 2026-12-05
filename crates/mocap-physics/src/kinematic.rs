@@ -1,0 +1,520 @@
+//! The dependency-free backend: ballistic root, first-order PD joints, a ground plane.
+
+use crate::actuator::pd_torque;
+use crate::backend::PhysicsBackend;
+use crate::state::{Action, BodyState, ContactPoint};
+use crate::{Body, PhysicsError};
+use mocap_core::math::{Quat, Vec3, add, length, scale};
+use mocap_rig::kinematics::{WorldPose, fk_into};
+
+/// Earth gravity along -Y, m/s^2.
+pub const GRAVITY: Vec3 = [0.0, -9.81, 0.0];
+
+/// Tunables of the [`KinematicBackend`]. The defaults are a body standing on the `y = 0`
+/// plane under earth gravity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KinematicConfig {
+    pub gravity: Vec3,
+    /// Height of the ground plane.
+    pub ground_y: f32,
+    /// Fraction of a joint's commanded speed bled off per second.
+    pub joint_damping: f32,
+    /// Fraction of the root's linear velocity bled off per second.
+    pub linear_damping: f32,
+    /// Fraction of the tangential velocity a contact removes per step: 0 is frictionless, 1
+    /// sticks. Not a friction coefficient.
+    pub friction: f32,
+    /// Ceiling on a commanded joint speed, rad/s. Keeps the light links (the phalanges, whose
+    /// moment of inertia is a few microgram metres squared) from snapping at absurd rates.
+    pub max_joint_speed: f32,
+    /// Floor under the moment of inertia used to turn a torque into a speed, kg m^2.
+    pub inertia_floor: f32,
+}
+
+impl Default for KinematicConfig {
+    fn default() -> KinematicConfig {
+        KinematicConfig {
+            gravity: GRAVITY,
+            ground_y: 0.0,
+            joint_damping: 2.0,
+            linear_damping: 0.0,
+            friction: 0.8,
+            max_joint_speed: 30.0,
+            inertia_floor: 1e-4,
+        }
+    }
+}
+
+/// A behavioural stand-in for a physics engine, and **not a correct multibody solver**.
+///
+/// What it does: integrates the root ballistically under gravity, drives each joint with a
+/// first-order PD law (the actuator torque is read as a commanded angular velocity through the
+/// link's mean moment of inertia), clamps every joint into its hard limits, and resolves
+/// ground contact by lifting the body out of the plane and killing the approach velocity.
+///
+/// What it does not do: there is **no articulated-body inertia** and **no constraint solver**.
+/// Joints do not react on their parents, a limb's mass does not move the root, contact forces
+/// are not solved — the reported force is each contact's share of the body weight — and
+/// nothing about momentum or energy is conserved. Its results are therefore not physics: they
+/// are a repeatable, dependency-free approximation of how a body under PD control behaves,
+/// good enough to exercise the [`PhysicsBackend`] seam, the action box, the contact plumbing
+/// and the metrics in CI, and to serve as the oracle the Rapier backend is checked against
+/// (SPEC.md, "Simulation backends"). Any claim about dynamics must come from Rapier, not here.
+///
+/// It is deterministic: the same states and actions give bit-identical results.
+#[derive(Clone, Debug)]
+pub struct KinematicBackend {
+    body: Body,
+    config: KinematicConfig,
+    states: Vec<BodyState>,
+    contacts: Vec<Vec<ContactPoint>>,
+    /// Mean moment of inertia of the link each actuated joint drives, kg m^2.
+    inertia: Vec<f32>,
+    scratch: WorldPose,
+}
+
+impl KinematicBackend {
+    pub fn new(body: Body, envs: usize) -> KinematicBackend {
+        KinematicBackend::with_config(body, envs, KinematicConfig::default())
+    }
+
+    pub fn with_config(body: Body, envs: usize, config: KinematicConfig) -> KinematicBackend {
+        let envs = envs.max(1);
+        let rest = BodyState::rest(&body);
+        let inertia = body
+            .joints
+            .iter()
+            .map(|a| {
+                let l = body
+                    .link_of_joint(a.joint)
+                    .expect("every actuated joint owns a link");
+                (l.inertia[0] + l.inertia[1] + l.inertia[2]) / 3.0
+            })
+            .collect();
+        let scratch = WorldPose::new(body.rig.len());
+        KinematicBackend {
+            body,
+            config,
+            states: vec![rest; envs],
+            contacts: vec![Vec::new(); envs],
+            inertia,
+            scratch,
+        }
+    }
+
+    pub fn config(&self) -> &KinematicConfig {
+        &self.config
+    }
+
+    pub fn set_config(&mut self, config: KinematicConfig) {
+        self.config = config;
+    }
+
+    fn step_env(&mut self, env: usize, action: &Action, dt: f32) -> Result<(), PhysicsError> {
+        let cfg = self.config;
+        let joint_keep = (1.0 - cfg.joint_damping * dt).clamp(0.0, 1.0);
+
+        // Joints: a first-order PD law. A joint already on its target with no velocity is left
+        // untouched, bit for bit, rather than taken through a rotation of zero.
+        for (k, a) in self.body.joints.iter().enumerate() {
+            let s = &mut self.states[env];
+            let current = s.rotations[a.joint];
+            let target = action.target(&self.body, k);
+            let torque = pd_torque(
+                current,
+                s.joint_velocity[a.joint],
+                target,
+                a.kp,
+                a.kd,
+                a.torque_limit,
+            );
+            let mut omega = scale(torque, 1.0 / self.inertia[k].max(cfg.inertia_floor));
+            let speed = length(omega);
+            if speed > cfg.max_joint_speed {
+                omega = scale(omega, cfg.max_joint_speed / speed);
+            }
+            omega = scale(omega, joint_keep);
+            s.joint_velocity[a.joint] = omega;
+            if omega == [0.0; 3] {
+                continue;
+            }
+            let next = (Quat::from_rotation_vector(scale(omega, dt)) * current).normalized();
+            s.rotations[a.joint] = self.body.rig.joints[a.joint].hard.clamp(next);
+        }
+
+        // Root: ballistic. The position step is exact for a constant acceleration, so free
+        // fall follows 1/2 g t^2 rather than drifting by 1/2 g dt t.
+        {
+            let s = &mut self.states[env];
+            let v = s.root_velocity;
+            s.root.translation = add(
+                add(s.root.translation, scale(v, dt)),
+                scale(cfg.gravity, 0.5 * dt * dt),
+            );
+            s.root_velocity = add(v, scale(cfg.gravity, dt));
+            if cfg.linear_damping > 0.0 {
+                let keep = (1.0 - cfg.linear_damping * dt).clamp(0.0, 1.0);
+                s.root_velocity = scale(s.root_velocity, keep);
+            }
+            if s.root_angular != [0.0; 3] {
+                let spin = Quat::from_rotation_vector(scale(s.root_angular, dt));
+                let world = spin * s.root.rotation;
+                s.set_root_world(&self.body, world);
+            }
+            s.time += f64::from(dt);
+            if !s.is_finite() {
+                return Err(PhysicsError::NotFinite { env, time: s.time });
+            }
+        }
+
+        self.resolve_ground(env);
+        Ok(())
+    }
+
+    /// Ground contact: find the deepest overlap with the plane, lift the whole body out of it
+    /// by that much and stop it approaching. Inelastic, with no restitution and no solver.
+    fn resolve_ground(&mut self, env: usize) {
+        let cfg = self.config;
+        let pose = self.states[env].to_pose(&self.body);
+        fk_into(&self.body.rig, &pose, &mut self.scratch);
+
+        let contacts = &mut self.contacts[env];
+        contacts.clear();
+        let mut deepest = 0.0f32;
+        for (link, l) in self.body.links.iter().enumerate() {
+            for (c, r) in l.shape.contact_spheres(l.com_local) {
+                let p = self.scratch.point(l.joint, c);
+                let depth = cfg.ground_y + r - p[1];
+                if depth > -1e-3 {
+                    deepest = deepest.max(depth);
+                    contacts.push(ContactPoint {
+                        link,
+                        position: [p[0], p[1] - r, p[2]],
+                        normal: [0.0, 1.0, 0.0],
+                        force: 0.0,
+                        depth,
+                    });
+                }
+            }
+        }
+        if contacts.is_empty() {
+            return;
+        }
+
+        let s = &mut self.states[env];
+        if deepest > 0.0 {
+            s.root.translation[1] += deepest;
+            if s.root_velocity[1] < 0.0 {
+                s.root_velocity[1] = 0.0;
+            }
+            let keep = (1.0 - cfg.friction).clamp(0.0, 1.0);
+            s.root_velocity[0] *= keep;
+            s.root_velocity[2] *= keep;
+        }
+
+        // The lift was a pure translation, so every contact moves with it. Drop the points the
+        // lift took clear of the plane and share the body weight over the ones left touching.
+        for c in contacts.iter_mut() {
+            c.position[1] += deepest;
+            c.depth -= deepest;
+        }
+        contacts.retain(|c| c.depth > -1e-3);
+        let share = self.body.total_mass * length(cfg.gravity) / contacts.len().max(1) as f32;
+        for c in contacts.iter_mut() {
+            c.depth = c.depth.max(0.0);
+            c.force = share;
+        }
+    }
+}
+
+impl PhysicsBackend for KinematicBackend {
+    type Error = PhysicsError;
+
+    fn body(&self) -> &Body {
+        &self.body
+    }
+
+    fn envs(&self) -> usize {
+        self.states.len()
+    }
+
+    fn reset(&mut self, env: usize, state: &BodyState) {
+        self.set_state(env, state);
+        self.contacts[env].clear();
+    }
+
+    fn set_state(&mut self, env: usize, state: &BodyState) {
+        self.states[env] = state.clone();
+        let n = self.body.rig.len();
+        self.states[env].rotations.resize(n, Quat::IDENTITY);
+        self.states[env].joint_velocity.resize(n, [0.0; 3]);
+    }
+
+    fn state(&self, env: usize) -> &BodyState {
+        &self.states[env]
+    }
+
+    fn step(&mut self, actions: &[Action], dt: f32) -> Result<(), PhysicsError> {
+        if actions.len() != self.states.len() {
+            return Err(PhysicsError::ActionCount {
+                expected: self.states.len(),
+                got: actions.len(),
+            });
+        }
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err(PhysicsError::Invalid {
+                what: "dt".into(),
+                why: "must be finite and positive".into(),
+            });
+        }
+        let want = self.body.joints.len();
+        for (env, a) in actions.iter().enumerate() {
+            if a.len() != want {
+                return Err(PhysicsError::ActionWidth {
+                    env,
+                    expected: want,
+                    got: a.len(),
+                });
+            }
+        }
+        for env in 0..self.states.len() {
+            self.step_env(env, &actions[env], dt)?;
+        }
+        Ok(())
+    }
+
+    fn contacts(&self, env: usize) -> &[ContactPoint] {
+        &self.contacts[env]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::penetration_depth;
+    use mocap_core::math::distance;
+    use mocap_rig::kinematics::rest_pose;
+
+    const DT: f32 = 1.0 / 240.0;
+
+    /// The rest pose lifted so the whole body starts clear of the ground.
+    fn dropped(body: &Body, height: f32) -> BodyState {
+        let mut p = rest_pose(&body.rig);
+        p.root_position[1] += height;
+        BodyState::from_pose(body, &p)
+    }
+
+    fn still(backend: &KinematicBackend) -> Vec<Action> {
+        (0..backend.envs())
+            .map(|e| Action::from_state(backend.body(), backend.state(e)))
+            .collect()
+    }
+
+    #[test]
+    fn free_fall_follows_half_g_t_squared() {
+        let body = Body::canonical();
+        let mut b = KinematicBackend::new(body.clone(), 1);
+        let start = dropped(&body, 100.0);
+        b.reset(0, &start);
+        let actions = vec![Action::rest(&body)];
+        let steps = 240;
+        for _ in 0..steps {
+            b.step(&actions, DT).expect("steps");
+        }
+        let t = DT * steps as f32;
+        let want = start.root.translation[1] + 0.5 * GRAVITY[1] * t * t;
+        let got = b.state(0).root.translation[1];
+        assert!((got - want).abs() < 1e-3, "{got} vs {want}");
+        assert!((b.state(0).time - f64::from(t)).abs() < 1e-9);
+        assert!((b.state(0).root_velocity[1] - GRAVITY[1] * t).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_settled_body_neither_sinks_nor_drifts() {
+        let body = Body::canonical();
+        let mut b = KinematicBackend::new(body.clone(), 1);
+        b.reset(0, &dropped(&body, 0.3));
+        let actions = vec![Action::rest(&body)];
+        // Fall and settle.
+        for _ in 0..240 {
+            b.step(&actions, DT).expect("steps");
+        }
+        assert!(!b.contacts(0).is_empty(), "the body never reached the ground");
+        let settled = b.state(0).root.translation;
+        for _ in 0..480 {
+            b.step(&actions, DT).expect("steps");
+            let p = penetration_depth(&body, b.state(0), b.config().ground_y);
+            assert!(p.abs() < 1e-3, "penetration {p}");
+        }
+        let drift = distance(settled, b.state(0).root.translation);
+        assert!(drift < 1e-3, "drift {drift}");
+    }
+
+    #[test]
+    fn a_target_equal_to_the_current_rotation_moves_no_joint_at_all() {
+        let body = Body::canonical();
+        let mut b = KinematicBackend::new(body.clone(), 1);
+        let start = dropped(&body, 100.0);
+        b.reset(0, &start);
+        let actions = still(&b);
+        for _ in 0..10 {
+            b.step(&actions, DT).expect("steps");
+        }
+        let s = b.state(0);
+        for (i, j) in body.rig.joints.iter().enumerate() {
+            assert_eq!(s.rotations[i].0, start.rotations[i].0, "{}", j.name);
+            assert_eq!(s.joint_velocity[i], [0.0; 3], "{}", j.name);
+        }
+    }
+
+    #[test]
+    fn two_runs_are_bit_identical() {
+        let body = Body::canonical();
+        let run = || {
+            let mut b = KinematicBackend::new(body.clone(), 1);
+            b.reset(0, &dropped(&body, 0.4));
+            let mut a = Action::rest(&body);
+            for (k, t) in a.0.iter_mut().enumerate() {
+                let v = (k % 7) as f32 / 7.0 - 0.5;
+                *t = [v, -v, 0.5 * v];
+            }
+            let actions = vec![a];
+            for _ in 0..300 {
+                b.step(&actions, DT).expect("steps");
+            }
+            (b.state(0).clone(), b.contacts(0).to_vec())
+        };
+        let (a, ca) = run();
+        let (c, cc) = run();
+        assert_eq!(a, c);
+        assert_eq!(ca, cc);
+    }
+
+    #[test]
+    fn total_energy_does_not_increase_without_gravity_or_damping() {
+        let body = Body::canonical();
+        let config = KinematicConfig {
+            gravity: [0.0; 3],
+            joint_damping: 0.0,
+            linear_damping: 0.0,
+            ..KinematicConfig::default()
+        };
+        let mut b = KinematicBackend::with_config(body.clone(), 1, config);
+        let mut start = dropped(&body, 50.0);
+        start.root_velocity = [0.3, 0.1, -0.2];
+        b.reset(0, &start);
+        let actions = still(&b);
+        // A proxy, not the body's true energy: the backend has no articulated-body inertia,
+        // so this only shows that stepping never *injects* energy.
+        let energy = |b: &KinematicBackend| {
+            let s = b.state(0);
+            let v = s.root_velocity;
+            let mut e = 0.5 * body.total_mass * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            for (k, a) in body.joints.iter().enumerate() {
+                let w = s.joint_velocity[a.joint];
+                e += 0.5 * b.inertia[k] * (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+            }
+            e
+        };
+        let mut previous = energy(&b);
+        for _ in 0..240 {
+            b.step(&actions, DT).expect("steps");
+            let now = energy(&b);
+            assert!(now <= previous + 1e-6, "{previous} -> {now}");
+            previous = now;
+        }
+    }
+
+    #[test]
+    fn a_joint_driven_to_a_target_arrives_and_stays_inside_its_limits() {
+        let body = Body::canonical();
+        let mut b = KinematicBackend::new(body.clone(), 1);
+        b.reset(0, &dropped(&body, 100.0));
+        let elbow = body
+            .joints
+            .iter()
+            .position(|a| body.rig.joints[a.joint].name == "forearm_l")
+            .expect("the left forearm is actuated");
+        let mut a = Action::rest(&body);
+        a.0[elbow] = [1.0, 0.0, 0.0];
+        let actions = vec![a.clone()];
+        for _ in 0..480 {
+            b.step(&actions, DT).expect("steps");
+        }
+        let joint = body.joints[elbow].joint;
+        let got = b.state(0).rotations[joint];
+        assert!(
+            got.angle_to(a.target(&body, elbow)) < 1e-2,
+            "{}",
+            body.rig.joints[joint].name
+        );
+        for (i, j) in body.rig.joints.iter().enumerate() {
+            assert!(j.hard.excess(b.state(0).rotations[i]) < 2e-3, "{}", j.name);
+        }
+    }
+
+    #[test]
+    fn every_environment_steps_on_its_own_action() {
+        let body = Body::canonical();
+        let mut b = KinematicBackend::new(body.clone(), 3);
+        for e in 0..3 {
+            b.reset(e, &dropped(&body, 1.0 + e as f32));
+        }
+        let actions = vec![Action::rest(&body); 3];
+        b.step(&actions, DT).expect("steps");
+        assert!(b.state(0).root.translation[1] < b.state(1).root.translation[1]);
+        assert!(b.state(1).root.translation[1] < b.state(2).root.translation[1]);
+    }
+
+    #[test]
+    fn a_misshaped_action_batch_is_rejected() {
+        let body = Body::canonical();
+        let mut b = KinematicBackend::new(body.clone(), 2);
+        assert!(matches!(
+            b.step(&[Action::rest(&body)], DT),
+            Err(PhysicsError::ActionCount {
+                expected: 2,
+                got: 1
+            })
+        ));
+        let short = vec![Action(vec![[0.0; 3]; 2]), Action::rest(&body)];
+        assert!(matches!(
+            b.step(&short, DT),
+            Err(PhysicsError::ActionWidth { env: 0, .. })
+        ));
+        assert!(matches!(
+            b.step(&vec![Action::rest(&body); 2], 0.0),
+            Err(PhysicsError::Invalid { .. })
+        ));
+    }
+
+    #[test]
+    fn a_backend_is_reachable_through_a_trait_object() {
+        let mut b = KinematicBackend::new(Body::canonical(), 2);
+        let dynamic: &mut dyn PhysicsBackend<Error = PhysicsError> = &mut b;
+        assert_eq!(dynamic.envs(), 2);
+        let actions = vec![Action::rest(dynamic.body()), Action::rest(dynamic.body())];
+        dynamic.step(&actions, DT).expect("steps");
+        assert!(dynamic.state(1).time > 0.0);
+    }
+
+    #[test]
+    fn contacts_report_the_ground_normal_and_share_the_body_weight() {
+        let body = Body::canonical();
+        let mut b = KinematicBackend::new(body.clone(), 1);
+        b.reset(0, &dropped(&body, 0.2));
+        let actions = vec![Action::rest(&body)];
+        for _ in 0..240 {
+            b.step(&actions, DT).expect("steps");
+        }
+        let c = b.contacts(0);
+        assert!(!c.is_empty());
+        let total: f32 = c.iter().map(|c| c.force).sum();
+        assert!((total - body.total_mass * 9.81).abs() < 1.0, "{total}");
+        for p in c {
+            assert_eq!(p.normal, [0.0, 1.0, 0.0]);
+            assert!(p.depth >= 0.0 && p.depth < 1e-3);
+            assert!(p.link < body.links.len());
+        }
+    }
+}
