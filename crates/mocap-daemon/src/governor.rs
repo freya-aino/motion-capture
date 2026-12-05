@@ -57,6 +57,32 @@ pub fn process_cpu_seconds() -> Option<f64> {
     Some((utime + stime) / 100.0)
 }
 
+/// Where the governor reads CPU utilisation from.
+///
+/// Separated from [`CpuProbe`] for the same reason [`GpuProbe`] is a trait: the governor's
+/// decisions are then testable without depending on what else the machine happens to be doing.
+/// A test that injects a utilisation and then lets [`Governor::evaluate`] re-measure the real
+/// process is a test of the machine's load, not of the quality ladder.
+pub trait CpuSource: Send {
+    /// Utilisation since the previous call, as a fraction of all cores; `None` when unknown.
+    fn sample(&mut self) -> Option<f32>;
+}
+
+impl CpuSource for CpuProbe {
+    fn sample(&mut self) -> Option<f32> {
+        CpuProbe::sample(self)
+    }
+}
+
+/// A constant utilisation, for tests and for backends that report it another way.
+pub struct FixedCpu(pub Option<f32>);
+
+impl CpuSource for FixedCpu {
+    fn sample(&mut self) -> Option<f32> {
+        self.0
+    }
+}
+
 /// CPU utilisation of this process over an interval, as a fraction of all cores.
 pub struct CpuProbe {
     last: Option<(Instant, f64)>,
@@ -184,7 +210,7 @@ pub struct Governor {
     deadline: Duration,
     frame_times: Window,
     latencies: Window,
-    cpu: CpuProbe,
+    cpu: Box<dyn CpuSource>,
     gpu: Box<dyn GpuProbe>,
     cpu_util: Option<f32>,
     gpu_util: Option<f32>,
@@ -206,7 +232,7 @@ impl Governor {
         deadline: Duration,
         gpu: Box<dyn GpuProbe>,
     ) -> Governor {
-        let mut cpu = CpuProbe::default();
+        let mut cpu: Box<dyn CpuSource> = Box::new(CpuProbe::default());
         cpu.sample();
         let mut gpu = gpu;
         let vram_total = gpu.vram_total();
@@ -305,10 +331,11 @@ impl Governor {
         }
     }
 
-    /// Test hook: inject utilisation as if measured.
-    #[cfg(test)]
-    fn set_util(&mut self, cpu: Option<f32>) {
-        self.cpu_util = cpu;
+    /// Replace where CPU utilisation is read from. Also clears the last reading, so the next
+    /// [`Governor::evaluate`] reflects the new source rather than the old measurement.
+    pub fn set_cpu_source(&mut self, cpu: Box<dyn CpuSource>) {
+        self.cpu = cpu;
+        self.cpu_util = None;
     }
 }
 
@@ -374,6 +401,9 @@ mod tests {
         );
         g.interval = Duration::ZERO;
         g.recover_after = Duration::ZERO;
+        // Pin CPU use: `evaluate` re-samples its source, so leaving the real probe in place
+        // would make this a test of whatever else the machine is doing.
+        g.set_cpu_source(Box::new(FixedCpu(Some(0.0))));
         let t0 = Instant::now();
         // GPU at 50 % is over the 20 % cap: step down twice.
         assert_eq!(g.evaluate(t0), Some(1));
@@ -382,7 +412,7 @@ mod tests {
         assert_eq!(g.status().ladder_label, LADDER[2]);
         // Headroom: back up one step at a time.
         g.gpu = Box::new(FakeGpu(0.01, GB / 10, 12 * GB));
-        g.set_util(Some(0.01));
+        g.set_cpu_source(Box::new(FixedCpu(Some(0.01))));
         assert_eq!(g.evaluate(t0 + Duration::from_millis(2)), Some(1));
     }
 
@@ -395,6 +425,7 @@ mod tests {
             Box::new(NoGpu),
         );
         g.interval = Duration::ZERO;
+        g.set_cpu_source(Box::new(FixedCpu(Some(0.0))));
         for _ in 0..100 {
             g.record(Duration::from_millis(25), Some(Duration::from_millis(40)));
         }
@@ -424,6 +455,7 @@ mod tests {
         );
         g.interval = Duration::ZERO;
         g.recover_after = Duration::ZERO;
+        g.set_cpu_source(Box::new(FixedCpu(Some(0.0))));
         let t = Instant::now();
         let last = (LADDER.len() - 1) as u32;
         for expected in 1..=last {
@@ -435,7 +467,7 @@ mod tests {
         assert_eq!(g.step(), last);
 
         g.gpu = Box::new(FakeGpu(0.0, 0, 12 * GB));
-        g.set_util(Some(0.0));
+        g.set_cpu_source(Box::new(FixedCpu(Some(0.0))));
         for expected in (0..last).rev() {
             assert_eq!(g.evaluate(t), Some(expected));
         }
@@ -455,11 +487,12 @@ mod tests {
         );
         g.interval = Duration::ZERO;
         g.recover_after = Duration::from_secs(5);
+        g.set_cpu_source(Box::new(FixedCpu(Some(0.0))));
         let t = Instant::now();
         assert_eq!(g.evaluate(t), Some(1));
 
         g.gpu = Box::new(FakeGpu(0.0, 0, 12 * GB));
-        g.set_util(Some(0.0));
+        g.set_cpu_source(Box::new(FixedCpu(Some(0.0))));
         assert_eq!(
             g.evaluate(t),
             None,
@@ -470,7 +503,7 @@ mod tests {
         g.gpu = Box::new(FakeGpu(0.9, GB, 12 * GB));
         assert_eq!(g.evaluate(t + Duration::from_secs(5)), Some(2));
         g.gpu = Box::new(FakeGpu(0.0, 0, 12 * GB));
-        g.set_util(Some(0.0));
+        g.set_cpu_source(Box::new(FixedCpu(Some(0.0))));
         assert_eq!(g.evaluate(t + Duration::from_secs(6)), None);
         assert_eq!(g.evaluate(t + Duration::from_secs(10)), None);
         assert_eq!(g.evaluate(t + Duration::from_secs(11)), Some(1));
@@ -487,6 +520,7 @@ mod tests {
             Box::new(FakeGpu(0.9, GB, 12 * GB)),
         );
         g.interval = Duration::from_secs(1);
+        g.set_cpu_source(Box::new(FixedCpu(Some(0.0))));
         let t = Instant::now();
         assert_eq!(g.evaluate(t), None, "too soon after construction");
         assert_eq!(g.evaluate(t + Duration::from_millis(999)), None);
@@ -506,7 +540,7 @@ mod tests {
             Box::new(FakeGpu(0.0, 3 * GB, 12 * GB)),
         );
         g.interval = Duration::ZERO;
-        g.set_util(Some(0.0));
+        g.set_cpu_source(Box::new(FixedCpu(Some(0.0))));
         assert_eq!(g.evaluate(Instant::now()), Some(1));
         let s = g.status();
         assert!(s.over_budget);
@@ -519,7 +553,7 @@ mod tests {
             Box::new(NoGpu),
         );
         g.interval = Duration::ZERO;
-        g.set_util(Some(0.0));
+        g.set_cpu_source(Box::new(FixedCpu(Some(0.0))));
         assert_eq!(g.evaluate(Instant::now()), None);
         assert!(!g.status().over_budget);
     }
@@ -535,6 +569,7 @@ mod tests {
             Box::new(FakeGpu(0.42, 2 * GB, 16 * GB)),
         );
         g.interval = Duration::ZERO;
+        g.set_cpu_source(Box::new(FixedCpu(Some(0.0))));
         // Before any sample: no invented numbers.
         let s = g.status();
         assert_eq!(s.tier, "student-s");
