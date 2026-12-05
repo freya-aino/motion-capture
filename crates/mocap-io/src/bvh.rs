@@ -17,6 +17,9 @@ use mocap_rig::Rig;
 use mocap_rig::kinematics::{fk, local_from_world};
 use std::fmt::Write as _;
 
+/// Deepest `JOINT` nesting the recursive-descent hierarchy parser accepts.
+pub const MAX_DEPTH: usize = 256;
+
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum BvhError {
     #[error("line {line}: {message}")]
@@ -152,20 +155,23 @@ impl Bvh {
         t.expect("HIERARCHY")?;
         let mut joints = vec![];
         t.expect("ROOT")?;
-        Self::joint(&mut t, &mut joints, None)?;
+        Self::joint(&mut t, &mut joints, None, 0)?;
         t.expect("MOTION")?;
         t.expect("Frames:")?;
         let n = t.number()? as usize;
         t.expect("Frame")?;
         t.expect("Time:")?;
         let frame_time = t.number()?;
-        // Negated on purpose: `<= 0.0` would accept NaN, this rejects it.
+        // Negated on purpose: `<= 0.0` would accept NaN, this rejects it. Infinity has to go
+        // too, or `frame_index * frame_time` makes the first timestamp `0 * inf` = NaN.
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
-        if !(frame_time > 0.0) {
-            return t.err("frame time must be positive");
+        if !(frame_time > 0.0) || !frame_time.is_finite() {
+            return t.err("frame time must be positive and finite");
         }
         let width: usize = joints.iter().map(|j: &BvhJoint| j.channels.len()).sum();
-        let mut frames = Vec::with_capacity(n);
+        // `Frames:` is untrusted, so it only hints at the capacity: a header claiming
+        // billions of frames must fail on the missing data below, not on a huge allocation.
+        let mut frames = Vec::with_capacity(n.min(4096));
         for f in 0..n {
             let mut row = Vec::with_capacity(width);
             for _ in 0..width {
@@ -191,7 +197,15 @@ impl Bvh {
         t: &mut Tokens,
         joints: &mut Vec<BvhJoint>,
         parent: Option<usize>,
+        depth: usize,
     ) -> Result<(), BvhError> {
+        // The hierarchy is parsed by recursion, so a pathological file would otherwise
+        // overflow the stack instead of returning an error. Real rigs nest ~10 deep.
+        if depth > MAX_DEPTH {
+            return t.err(format!(
+                "hierarchy is nested deeper than {MAX_DEPTH} joints"
+            ));
+        }
         let name = t.next()?.to_string();
         t.expect("{")?;
         t.expect("OFFSET")?;
@@ -215,7 +229,7 @@ impl Bvh {
                         joints[me].channels.push(ch);
                     }
                 }
-                "JOINT" => Self::joint(t, joints, Some(me))?,
+                "JOINT" => Self::joint(t, joints, Some(me), depth + 1)?,
                 "End" => {
                     t.expect("Site")?;
                     t.expect("{")?;
@@ -710,8 +724,10 @@ pub fn mean_joint_distance(a: &Frame, b: &Frame) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mocap_core::math::normalize;
     use mocap_core::pose::Pose;
     use mocap_rig::rest_pose;
+    use mocap_rig::testutil::{Lcg, random_pose};
 
     const TINY: &str = "HIERARCHY
 ROOT Hips
@@ -909,5 +925,739 @@ Frame Time: 0.04
             (hand1[0] - elbow[0]).abs() < 0.05,
             "forearm should be perpendicular after bending"
         );
+    }
+
+    // --- Source skeletons built in the test, so the rest pose and the chain lengths can
+    // --- differ from the canonical rig's.
+
+    #[derive(Clone, Debug)]
+    struct Node {
+        name: String,
+        parent: Option<usize>,
+        offset: Vec3,
+        end_site: Option<Vec3>,
+    }
+
+    /// One frame of source motion: the root's absolute position channels, and a local
+    /// rotation per node (written as the ZXY channels the hierarchy declares).
+    #[derive(Clone, Debug)]
+    struct Row {
+        root: Vec3,
+        rotations: Vec<Quat>,
+    }
+
+    /// A source skeleton with canonical bone names whose BVH rest pose (all rotations
+    /// identity) reproduces `rest`.
+    fn nodes_from_pose(rig: &Rig, rest: &Pose) -> Vec<Node> {
+        let w = fk(rig, rest);
+        rig.joints
+            .iter()
+            .enumerate()
+            .map(|(j, joint)| Node {
+                name: joint.name.clone(),
+                parent: joint.parent,
+                offset: match joint.parent {
+                    Some(p) => sub(w.heads[j], w.heads[p]),
+                    None => w.heads[j],
+                },
+                end_site: joint
+                    .children
+                    .is_empty()
+                    .then(|| sub(w.tail(rig, j), w.heads[j])),
+            })
+            .collect()
+    }
+
+    /// Channel order of a BVH file: depth first, children in node order.
+    fn dfs(nodes: &[Node], j: usize, out: &mut Vec<usize>) {
+        out.push(j);
+        for (k, n) in nodes.iter().enumerate() {
+            if n.parent == Some(j) {
+                dfs(nodes, k, out);
+            }
+        }
+    }
+
+    fn write_bvh(nodes: &[Node], motion: &[Row], frame_time: f32) -> String {
+        fn emit(s: &mut String, nodes: &[Node], j: usize, depth: usize) {
+            let ind = "  ".repeat(depth);
+            let n = &nodes[j];
+            let kw = if n.parent.is_none() { "ROOT" } else { "JOINT" };
+            let _ = writeln!(s, "{ind}{kw} {}\n{ind}{{", n.name);
+            let _ = writeln!(
+                s,
+                "{ind}  OFFSET {} {} {}",
+                n.offset[0], n.offset[1], n.offset[2]
+            );
+            let _ = if n.parent.is_none() {
+                writeln!(
+                    s,
+                    "{ind}  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation"
+                )
+            } else {
+                writeln!(s, "{ind}  CHANNELS 3 Zrotation Xrotation Yrotation")
+            };
+            if let Some(e) = n.end_site {
+                let _ = writeln!(
+                    s,
+                    "{ind}  End Site\n{ind}  {{\n{ind}    OFFSET {} {} {}\n{ind}  }}",
+                    e[0], e[1], e[2]
+                );
+            }
+            for (k, c) in nodes.iter().enumerate() {
+                if c.parent == Some(j) {
+                    emit(s, nodes, k, depth + 1);
+                }
+            }
+            let _ = writeln!(s, "{ind}}}");
+        }
+        let mut s = String::from("HIERARCHY\n");
+        emit(&mut s, nodes, 0, 0);
+        let order = {
+            let mut v = vec![];
+            dfs(nodes, 0, &mut v);
+            v
+        };
+        let _ = writeln!(
+            s,
+            "MOTION\nFrames: {}\nFrame Time: {frame_time}",
+            motion.len()
+        );
+        for row in motion {
+            let mut out: Vec<String> = vec![];
+            for &j in &order {
+                if nodes[j].parent.is_none() {
+                    for c in row.root {
+                        out.push(format!("{c}"));
+                    }
+                }
+                // ZXY channels compose as Rz * Rx * Ry = from_euler(YXZ).
+                let e = row.rotations[j].to_euler(EulerOrder::YXZ);
+                for a in [e[2], e[0], e[1]] {
+                    out.push(format!("{}", a.to_degrees()));
+                }
+            }
+            let _ = writeln!(s, "{}", out.join(" "));
+        }
+        s
+    }
+
+    /// Re-express a source in a frame rotated by `r` and scaled by `s`: offsets rotate and
+    /// scale, local rotations are conjugated (the BVH rest rotations stay identity).
+    fn transform_source(nodes: &[Node], motion: &[Row], r: Quat, s: f32) -> (Vec<Node>, Vec<Row>) {
+        let nodes = nodes
+            .iter()
+            .map(|n| Node {
+                offset: scale(r.rotate(n.offset), s),
+                end_site: n.end_site.map(|e| scale(r.rotate(e), s)),
+                ..n.clone()
+            })
+            .collect();
+        let motion = motion
+            .iter()
+            .map(|row| Row {
+                root: scale(r.rotate(row.root), s),
+                rotations: row
+                    .rotations
+                    .iter()
+                    .map(|q| (r * *q * r.inverse()).normalized())
+                    .collect(),
+            })
+            .collect();
+        (nodes, motion)
+    }
+
+    /// Frame 0 is the source at its own rest; later frames rotate every node a little and
+    /// walk the root forward.
+    fn source_motion(nodes: &[Node], frames: usize, seed: u64) -> Vec<Row> {
+        let mut rng = Lcg(seed);
+        (0..frames)
+            .map(|f| Row {
+                root: add(nodes[0].offset, [0.0, 0.0, 0.1 * f as f32]),
+                rotations: nodes
+                    .iter()
+                    .map(|_| {
+                        if f == 0 {
+                            Quat::IDENTITY
+                        } else {
+                            Quat::from_rotation_vector([
+                                rng.range(-0.25, 0.25),
+                                rng.range(-0.25, 0.25),
+                                rng.range(-0.25, 0.25),
+                            ])
+                        }
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Remove a node, hanging its children off its parent with the offsets added, the way a
+    /// source with a shorter chain would have them.
+    fn drop_node(nodes: &[Node], motion: &[Row], name: &str) -> (Vec<Node>, Vec<Row>) {
+        let at = nodes.iter().position(|n| n.name == name).expect("node");
+        let parent = nodes[at].parent.expect("not the root");
+        let mut kept: Vec<Node> = vec![];
+        let mut remap = vec![usize::MAX; nodes.len()];
+        let leaf = !nodes.iter().any(|n| n.parent == Some(at));
+        for (i, n) in nodes.iter().enumerate() {
+            if i == at {
+                continue;
+            }
+            remap[i] = kept.len();
+            let mut n = n.clone();
+            if n.parent == Some(at) {
+                n.parent = Some(parent);
+                n.offset = add(n.offset, nodes[at].offset);
+            }
+            kept.push(n);
+        }
+        if leaf {
+            // The parent becomes the leaf, so it inherits the removed bone as its End Site.
+            kept[remap[parent]].end_site = Some(add(
+                nodes[at].offset,
+                nodes[at].end_site.unwrap_or([0.0; 3]),
+            ));
+        }
+        for n in &mut kept {
+            n.parent = n.parent.map(|p| remap[p]);
+        }
+        let motion = motion
+            .iter()
+            .map(|r| Row {
+                root: r.root,
+                rotations: (0..nodes.len())
+                    .filter(|&i| i != at)
+                    .map(|i| r.rotations[i])
+                    .collect(),
+            })
+            .collect();
+        (kept, motion)
+    }
+
+    /// A source rest pose that differs from the canonical A-pose everywhere except the pelvis
+    /// and the thighs, which stay at rest so that the importer's axis guess (taken from the
+    /// hip axis) is the identity -- see `a_canonical_rest_source_imports_as_the_canonical_rest`.
+    fn foreign_rest(rig: &Rig, seed: u64) -> Pose {
+        let mut rng = Lcg(seed);
+        let mut p = rest_pose(rig);
+        for (j, joint) in rig.joints.iter().enumerate() {
+            if j == 0 || joint.name.starts_with("thigh_") {
+                continue;
+            }
+            p.rotations[j] = Quat::from_rotation_vector([
+                rng.range(-0.3, 0.3),
+                rng.range(-0.3, 0.3),
+                rng.range(-0.3, 0.3),
+            ]);
+        }
+        p
+    }
+
+    fn body_of(frame: &Frame) -> &[JointMeasurement] {
+        &frame.subjects[0].body.as_ref().expect("body").joints
+    }
+
+    fn pos_of(frame: &Frame, c: usize) -> Option<Vec3> {
+        body_of(frame)
+            .iter()
+            .find(|j| j.joint_id as usize == c)?
+            .position
+    }
+
+    /// Unit direction from bone `c`'s head to its direction child's head, or `None` when
+    /// either end is missing from the observation.
+    fn dir_of(rig: &Rig, frame: &Frame, c: usize) -> Option<Vec3> {
+        let k = direction_child(rig, c)?;
+        Some(normalize(sub(pos_of(frame, k)?, pos_of(frame, c)?)))
+    }
+
+    /// Rebuild the canonical pose an imported frame describes; bones the source did not have
+    /// are left at rest, which is exactly what the importer wrote.
+    fn pose_from_frame(rig: &Rig, frame: &Frame) -> Pose {
+        let mut p = rest_pose(rig);
+        let s = &frame.subjects[0];
+        p.root_position = s.root.as_ref().expect("root").value.position;
+        for j in body_of(frame) {
+            p.rotations[j.joint_id as usize] = Quat(j.rotation.expect("rotation"));
+        }
+        p
+    }
+
+    fn imported(rig: &Rig, nodes: &[Node], motion: &[Row], opts: &ImportOptions) -> Import {
+        let bvh = Bvh::parse(&write_bvh(nodes, motion, 1.0 / 50.0)).expect("parses");
+        import(rig, &bvh, opts).expect("imports")
+    }
+
+    /// A fixed-seed clip of canonical poses survives export to BVH and re-import.
+    ///
+    /// Tolerances: the exporter writes each local rotation as ZXY Euler degrees in decimal
+    /// `f32` text and the importer rebuilds world rotations through `Quat::between` and
+    /// `local_from_world`, so error accumulates down a chain of up to five bones. 5e-3 rad is
+    /// comfortably above the ~9e-4 rad noise floor of `Quat::angle_to` (2*acos of an f32 dot
+    /// product) and still far below a visible error; positions follow from those rotations
+    /// times bone lengths under 0.5 m, hence 2 mm.
+    #[test]
+    fn export_then_import_preserves_a_random_clip() {
+        let rig = Rig::canonical();
+        let mut rng = Lcg(0xb00c);
+        let poses: Vec<Pose> = (0..8).map(|_| random_pose(&rig, &mut rng, 0.4)).collect();
+        let text = export(&rig, &poses, 1.0 / 30.0);
+        let bvh = Bvh::parse(&text).unwrap();
+        assert_eq!(bvh.frames.len(), 8);
+        assert!((bvh.frame_time - 1.0 / 30.0).abs() < 1e-7);
+        let imp = import(&rig, &bvh, &ImportOptions::default()).unwrap();
+        assert!(imp.unmapped.is_empty(), "{:?}", imp.unmapped);
+        assert_eq!(imp.unit_scale, 1.0);
+        assert_eq!(imp.mapping.mapped(), rig.len());
+        for (f, (pose, frame)) in poses.iter().zip(&imp.frames).enumerate() {
+            mocap_core::validate::validate_frame(frame, None).unwrap();
+            // `Frame Time` is an f32 field, so a 30 Hz clip's timestamps carry the f32
+            // rounding of 1/30 (~2e-9 per frame), not exact f64 thirtieths.
+            let step = (1.0f32 / 30.0) as f64;
+            assert!((frame.timestamp - f as f64 * step).abs() < 1e-12);
+            assert_eq!(frame.mode(), Some(mocap_core::mode::Mode::Transfer));
+            // The reference observation: what the daemon publishes for this pose.
+            let want = mocap_rig::canonical::observe(&rig, pose, true);
+            let got = &frame.subjects[0].body.as_ref().unwrap();
+            assert_eq!(got.skeleton_id, want.skeleton_id);
+            assert_eq!(got.space, want.space);
+            assert_eq!(got.joints.len(), want.joints.len());
+            for (g, w) in got.joints.iter().zip(&want.joints) {
+                let c = g.joint_id as usize;
+                let name = &rig.joints[c].name;
+                assert_eq!(g.joint_id, w.joint_id);
+                assert_eq!(g.confidence, 1.0, "{name}");
+                assert!(
+                    distance(g.position.unwrap(), w.position.unwrap()) < 2e-3,
+                    "frame {f} position of {name}"
+                );
+                assert!(
+                    Quat(g.rotation.unwrap()).angle_to(Quat(w.rotation.unwrap())) < 5e-3,
+                    "frame {f} rotation of {name}"
+                );
+            }
+        }
+    }
+
+    /// A source whose rest pose *is* the canonical rest needs no axis conversion: frame 0 of
+    /// the import reproduces the canonical rest. The tests below rely on this, because it
+    /// pins the importer's axis guess to the identity for sources built this way.
+    #[test]
+    fn a_canonical_rest_source_imports_as_the_canonical_rest() {
+        let rig = Rig::canonical();
+        let nodes = nodes_from_pose(&rig, &rest_pose(&rig));
+        let imp = imported(
+            &rig,
+            &nodes,
+            &source_motion(&nodes, 1, 1),
+            &ImportOptions::default(),
+        );
+        assert!(imp.unmapped.is_empty(), "{:?}", imp.unmapped);
+        let rw = fk(&rig, &rest_pose(&rig));
+        for c in 0..rig.len() {
+            assert!(
+                distance(pos_of(&imp.frames[0], c).unwrap(), rw.heads[c]) < 1e-3,
+                "{}",
+                rig.joints[c].name
+            );
+        }
+    }
+
+    /// The rest-pose difference `D` is removed, so a source with a different rest pose lands
+    /// on the canonical rig in the source's own rest orientation, and from there every bone
+    /// follows the source's world rotation: `W_canonical(t) = W_source(t) * D * R_rest`.
+    ///
+    /// Tolerance 5e-3 on unit directions (~0.3 degrees): the source rotations go through
+    /// decimal ZXY degrees and `Quat::between`, and a direction is read back from two f32
+    /// joint positions that are up to 2 m from the origin.
+    #[test]
+    fn rest_pose_difference_is_removed_and_world_deltas_follow_the_source() {
+        let rig = Rig::canonical();
+        let src_rest = foreign_rest(&rig, 0x5e1f);
+        let nodes = nodes_from_pose(&rig, &src_rest);
+        let motion = source_motion(&nodes, 4, 0xd1ff);
+        let bvh = Bvh::parse(&write_bvh(&nodes, &motion, 1.0 / 60.0)).unwrap();
+        let imp = import(&rig, &bvh, &ImportOptions::default()).unwrap();
+        assert!(imp.unmapped.is_empty(), "{:?}", imp.unmapped);
+        let sw = fk(&rig, &src_rest);
+        // Frame 0 is the source at rest: `D` has turned every canonical bone onto the
+        // source's rest direction, even though the canonical rest points elsewhere.
+        let mut moved = 0;
+        for c in 0..rig.len() {
+            let Some(k) = direction_child(&rig, c) else {
+                continue;
+            };
+            let want = normalize(sub(sw.heads[k], sw.heads[c]));
+            let rest_dir = normalize(sub(
+                fk(&rig, &rest_pose(&rig)).heads[k],
+                fk(&rig, &rest_pose(&rig)).heads[c],
+            ));
+            if distance(want, rest_dir) > 0.05 {
+                moved += 1;
+            }
+            let got = dir_of(&rig, &imp.frames[0], c).unwrap();
+            assert!(
+                distance(got, want) < 5e-3,
+                "rest direction of {}: {got:?} vs {want:?}",
+                rig.joints[c].name
+            );
+        }
+        assert!(
+            moved > 20,
+            "only {moved} bones actually differ from the rest"
+        );
+        // Later frames: the canonical direction is the source's world rotation applied to
+        // the frame-0 direction, because `D * R_rest` is the only thing between them.
+        for f in 1..motion.len() {
+            let w = bvh.world(Some(f));
+            for c in 0..rig.len() {
+                if direction_child(&rig, c).is_none() {
+                    continue;
+                }
+                let b = imp.mapping.joints[c].unwrap();
+                let want = normalize(w[b].0.rotate(dir_of(&rig, &imp.frames[0], c).unwrap()));
+                let got = dir_of(&rig, &imp.frames[f], c).unwrap();
+                assert!(
+                    distance(got, want) < 5e-3,
+                    "frame {f} direction of {}: {got:?} vs {want:?}",
+                    rig.joints[c].name
+                );
+            }
+        }
+    }
+
+    /// Units are guessed from the skeleton height -- metres, centimetres or inches -- and an
+    /// explicit `unit_scale` overrides the guess. All of them land on the same motion.
+    #[test]
+    fn units_are_guessed_from_the_skeleton_height_and_can_be_overridden() {
+        let rig = Rig::canonical();
+        let base = nodes_from_pose(&rig, &foreign_rest(&rig, 0x1111));
+        let motion = source_motion(&base, 2, 0x2222);
+        let metres = imported(&rig, &base, &motion, &ImportOptions::default());
+        assert_eq!(metres.unit_scale, 1.0);
+        for (factor, want) in [(100.0, 0.01), (1.0 / 0.0254, 0.0254)] {
+            let (n, m) = transform_source(&base, &motion, Quat::IDENTITY, factor);
+            let imp = imported(&rig, &n, &m, &ImportOptions::default());
+            assert_eq!(imp.unit_scale, want, "source scaled by {factor}");
+            for (f, (a, b)) in metres.frames.iter().zip(&imp.frames).enumerate() {
+                let d = mean_joint_distance(a, b).unwrap();
+                assert!(d < 2e-3, "scaled by {factor}, frame {f}: {d} m apart");
+            }
+        }
+        // An explicit scale wins over the guess, right or wrong.
+        let (n, m) = transform_source(&base, &motion, Quat::IDENTITY, 100.0);
+        for s in [0.01, 0.001] {
+            let opts = ImportOptions {
+                unit_scale: Some(s),
+                ..Default::default()
+            };
+            assert_eq!(imported(&rig, &n, &m, &opts).unit_scale, s);
+        }
+    }
+
+    /// Axis conversion: a Z-up source and a source facing -Z both land on the project's
+    /// convention (Y-up, metres, character facing +Z with its left on +X).
+    #[test]
+    fn z_up_and_backwards_facing_sources_are_converted_to_y_up_facing_plus_z() {
+        let rig = Rig::canonical();
+        let base = nodes_from_pose(&rig, &foreign_rest(&rig, 0x3333));
+        let motion = source_motion(&base, 3, 0x4444);
+        let plain = imported(&rig, &base, &motion, &ImportOptions::default());
+        // The reference import really does face +Z with its left on +X.
+        let f0 = &plain.frames[0];
+        assert!(
+            pos_of(f0, rig.idx("thigh_l")).unwrap()[0] > pos_of(f0, rig.idx("thigh_r")).unwrap()[0],
+            "left hip must be on +X"
+        );
+
+        for (what, r, z_up) in [
+            (
+                "z-up",
+                Quat::from_axis_angle([1.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2),
+                true,
+            ),
+            (
+                "back-facing",
+                Quat::from_axis_angle([0.0, 1.0, 0.0], std::f32::consts::PI),
+                false,
+            ),
+        ] {
+            let (n, m) = transform_source(&base, &motion, r, 1.0);
+            let opts = ImportOptions {
+                z_up,
+                ..Default::default()
+            };
+            let imp = imported(&rig, &n, &m, &opts);
+            for (f, (a, b)) in plain.frames.iter().zip(&imp.frames).enumerate() {
+                let d = mean_joint_distance(a, b).unwrap();
+                assert!(d < 3e-3, "{what} frame {f}: {d} m apart");
+            }
+        }
+    }
+
+    /// The module docs claim chains fold naturally. An extra, unmapped twist bone inside the
+    /// forearm must not change the canonical motion at all.
+    #[test]
+    fn an_extra_unmapped_chain_segment_leaves_the_motion_unchanged() {
+        let rig = Rig::canonical();
+        let base = nodes_from_pose(&rig, &foreign_rest(&rig, 0x7a1));
+        let motion = source_motion(&base, 3, 0xbeef);
+        let plain = imported(&rig, &base, &motion, &ImportOptions::default());
+
+        // Split forearm_l -> hand_l in two with a bone the name map does not know.
+        let (fa, hand) = (rig.idx("forearm_l"), rig.idx("hand_l"));
+        let mut nodes = base.clone();
+        let twist = nodes.len();
+        nodes.push(Node {
+            name: "forearm_twist_l".into(),
+            parent: Some(fa),
+            offset: scale(base[hand].offset, 0.5),
+            end_site: None,
+        });
+        nodes[hand].parent = Some(twist);
+        nodes[hand].offset = scale(base[hand].offset, 0.5);
+        let mut longer = motion.clone();
+        for row in &mut longer {
+            row.rotations.push(Quat::IDENTITY);
+        }
+        let bvh = Bvh::parse(&write_bvh(&nodes, &longer, 1.0 / 50.0)).unwrap();
+        assert_eq!(bvh.joints.len(), base.len() + 1);
+        assert!(
+            bvh.joints.iter().any(|j| j.name == "forearm_twist_l"),
+            "the extra bone must be in the file"
+        );
+        let imp = import(&rig, &bvh, &ImportOptions::default()).unwrap();
+        assert_eq!(imp.mapping.mapped(), plain.mapping.mapped());
+        assert!(imp.unmapped.is_empty(), "{:?}", imp.unmapped);
+        for (f, (a, b)) in plain.frames.iter().zip(&imp.frames).enumerate() {
+            let d = mean_joint_distance(a, b).unwrap();
+            assert!(
+                d < 1e-4,
+                "frame {f}: the extra segment moved the result {d} m"
+            );
+        }
+    }
+
+    /// And fewer: a source missing `upper_chest` and both toes still imports. The missing
+    /// bones are reported and left out of the observation, the bones around the gap keep the
+    /// source's directions, and the foot takes its direction from the source's End Site.
+    #[test]
+    fn a_source_with_fewer_chain_segments_reports_the_gap_and_keeps_directions() {
+        let rig = Rig::canonical();
+        let src_rest = foreign_rest(&rig, 0x9ab);
+        let full = nodes_from_pose(&rig, &src_rest);
+        let motion = source_motion(&full, 2, 0xcafe);
+        // Keep the dropped bones' own rotations at identity, so the shorter source has the
+        // same geometry as the long one and only the chain length differs.
+        let mut motion = motion;
+        for name in ["upper_chest", "toe_l", "toe_r"] {
+            let j = rig.idx(name);
+            for row in &mut motion {
+                row.rotations[j] = Quat::IDENTITY;
+            }
+        }
+        let mut nodes = full;
+        for name in ["upper_chest", "toe_l", "toe_r"] {
+            let (n, m) = drop_node(&nodes, &motion, name);
+            nodes = n;
+            motion = m;
+        }
+        assert_eq!(nodes.len(), rig.len() - 3);
+
+        let imp = imported(&rig, &nodes, &motion, &ImportOptions::default());
+        let mut missing = imp.unmapped.clone();
+        missing.sort();
+        assert_eq!(missing, ["toe_l", "toe_r", "upper_chest"]);
+        let frame = &imp.frames[0];
+        mocap_core::validate::validate_frame(frame, None).unwrap();
+        for name in ["upper_chest", "toe_l", "toe_r"] {
+            assert!(
+                pos_of(frame, rig.idx(name)).is_none(),
+                "{name} has no source joint, so it must not be observed"
+            );
+        }
+        assert_eq!(body_of(frame).len(), rig.len() - 3);
+
+        // Every bone that still has a mapped direction child keeps the source's direction.
+        let sw = fk(&rig, &src_rest);
+        let mut checked = 0;
+        for c in 0..rig.len() {
+            let Some(got) = dir_of(&rig, frame, c) else {
+                continue;
+            };
+            let k = direction_child(&rig, c).unwrap();
+            let want = normalize(sub(sw.heads[k], sw.heads[c]));
+            assert!(
+                distance(got, want) < 5e-3,
+                "{}: {got:?} vs {want:?}",
+                rig.joints[c].name
+            );
+            checked += 1;
+        }
+        assert!(checked > 20, "only {checked} directions were checkable");
+
+        // The toes are gone, so the source's foot is a leaf: the canonical foot's tail
+        // follows its End Site instead.
+        let w = fk(&rig, &pose_from_frame(&rig, frame));
+        for side in ["l", "r"] {
+            let foot = rig.idx(&format!("foot_{side}"));
+            let toe = rig.idx(&format!("toe_{side}"));
+            let got = normalize(sub(w.tail(&rig, foot), w.heads[foot]));
+            let want = normalize(sub(sw.tail(&rig, toe), sw.heads[foot]));
+            assert!(
+                distance(got, want) < 5e-3,
+                "foot_{side} end site: {got:?} vs {want:?}"
+            );
+        }
+    }
+
+    /// Malformed BVH comes back as an error naming what went wrong, never as a panic.
+    #[test]
+    fn malformed_bvh_errors_cleanly_with_a_useful_message() {
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "no header keyword",
+                TINY.replace("HIERARCHY", "GARBAGE"),
+                "expected 'HIERARCHY', found 'GARBAGE'",
+            ),
+            (
+                "missing brace",
+                TINY.replacen("{\n  OFFSET 0 90 0", "  OFFSET 0 90 0", 1),
+                "expected '{', found 'OFFSET'",
+            ),
+            (
+                "stray token in a joint",
+                TINY.replace("  JOINT LeftUpLeg", "  WAT\n  JOINT LeftUpLeg"),
+                "unexpected 'WAT'",
+            ),
+            (
+                "unknown channel",
+                TINY.replace(
+                    "Zrotation Xrotation Yrotation",
+                    "Wrotation Xrotation Yrotation",
+                ),
+                "unknown channel 'Wrotation'",
+            ),
+            (
+                "channel count too high",
+                TINY.replacen(
+                    "CHANNELS 3 Zrotation Xrotation Yrotation",
+                    "CHANNELS 4 Zrotation Xrotation Yrotation",
+                    1,
+                ),
+                "unknown channel 'End'",
+            ),
+            (
+                "channel count too low",
+                TINY.replacen(
+                    "CHANNELS 3 Zrotation Xrotation Yrotation",
+                    "CHANNELS 2 Zrotation Xrotation Yrotation",
+                    1,
+                ),
+                "unexpected 'Yrotation'",
+            ),
+            (
+                "non-numeric offset",
+                TINY.replace("OFFSET 10 0 0", "OFFSET 10 zero 0"),
+                "expected a number, found 'zero'",
+            ),
+            (
+                "non-numeric motion data",
+                TINY.replace("5 90 0 0 90 0 0 0 0 0 0 0", "5 90 0 0 ninety 0 0 0 0 0 0 0"),
+                "expected a number, found 'ninety'",
+            ),
+            (
+                "truncated hierarchy",
+                "HIERARCHY\nROOT Hips\n".to_string(),
+                "unexpected end of file",
+            ),
+            (
+                "zero frame time",
+                TINY.replace("Frame Time: 0.0333333", "Frame Time: 0"),
+                "frame time must be positive",
+            ),
+            (
+                "negative frame time",
+                TINY.replace("Frame Time: 0.0333333", "Frame Time: -0.04"),
+                "frame time must be positive",
+            ),
+            (
+                "NaN frame time",
+                TINY.replace("Frame Time: 0.0333333", "Frame Time: NaN"),
+                "frame time must be positive",
+            ),
+            (
+                "infinite frame time",
+                TINY.replace("Frame Time: 0.0333333", "Frame Time: inf"),
+                "frame time must be positive",
+            ),
+        ];
+        for (what, text, want) in cases {
+            let e = Bvh::parse(&text).unwrap_err();
+            let message = e.to_string();
+            assert!(message.contains(want), "{what}: {message:?} omits {want:?}");
+            assert!(
+                matches!(e, BvhError::Parse { line, .. } if line > 0),
+                "{what}: {message:?} carries no line number"
+            );
+        }
+        // A short motion block names the frame it ran out on and the width it wanted.
+        let short = TINY.replace("5 90 0 0 90 0 0 0 0 0 0 0", "5 90 0");
+        assert_eq!(
+            Bvh::parse(&short).unwrap_err(),
+            BvhError::FrameWidth {
+                frame: 1,
+                got: 3,
+                want: 12
+            }
+        );
+        // A `Frames:` count the data cannot back fails on the missing data, not on a huge
+        // allocation for the frame vector.
+        let huge = TINY.replace("Frames: 2", "Frames: 900000000");
+        assert!(matches!(
+            Bvh::parse(&huge),
+            Err(BvhError::FrameWidth { frame: 2, .. })
+        ));
+    }
+
+    /// A pathological hierarchy is rejected instead of overflowing the recursive-descent
+    /// parser's stack, and a skeleton with no hip-like joint cannot be retargeted at all.
+    #[test]
+    fn deep_hierarchies_and_rootless_skeletons_are_rejected() {
+        let chain = |n: usize| {
+            let mut s = String::from(
+                "HIERARCHY\nROOT Hips\n{\nOFFSET 0 0 0\nCHANNELS 3 Zrotation Xrotation Yrotation\n",
+            );
+            for i in 0..n {
+                let _ = writeln!(
+                    s,
+                    "JOINT J{i}\n{{\nOFFSET 0 1 0\nCHANNELS 3 Zrotation Xrotation Yrotation"
+                );
+            }
+            for _ in 0..=n {
+                s.push_str("}\n");
+            }
+            s.push_str("MOTION\nFrames: 0\nFrame Time: 0.03\n");
+            s
+        };
+        let e = Bvh::parse(&chain(MAX_DEPTH + 10)).unwrap_err();
+        assert!(
+            e.to_string().contains("nested deeper than"),
+            "{e} should name the depth limit"
+        );
+        // A chain just inside the limit still parses, so the limit is not in anyone's way.
+        assert_eq!(
+            Bvh::parse(&chain(MAX_DEPTH - 1)).unwrap().joints.len(),
+            MAX_DEPTH
+        );
+
+        let rig = Rig::canonical();
+        let bvh = Bvh::parse(&TINY.replace("Hips", "Thorax")).unwrap();
+        assert_eq!(
+            import(&rig, &bvh, &ImportOptions::default()),
+            Err(BvhError::NoRoot)
+        );
+        assert!(BvhError::NoRoot.to_string().contains("hips/pelvis"));
     }
 }
