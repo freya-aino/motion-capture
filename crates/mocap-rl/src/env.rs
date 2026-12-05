@@ -16,13 +16,12 @@
 //! clip's root trajectory at all. That is a property of the stand-in backend, not of the
 //! task, and no test in this crate pretends otherwise.
 
+use crate::RlError;
 use crate::action::ActionLayout;
 use crate::clips::Clip;
 use crate::episode::{Termination, TerminationReason, reference_state, terminated};
-use crate::noise::Corruption;
 use crate::obs::{ObsContext, ObsLayout};
 use crate::reward::{RewardInput, RewardTerms, RewardWeights, evaluate};
-use crate::RlError;
 use mocap_core::pose::Pose;
 use mocap_data::rng::Rng;
 use mocap_physics::{Action, BodyState, PhysicsBackend};
@@ -73,6 +72,11 @@ pub struct TrackingEnvConfig {
     pub reference_state_init: bool,
     /// Whether the observation carries a phase scalar.
     pub phase: bool,
+    /// Re-ground every clip frame to the body's collision spheres
+    /// ([`crate::clips::ground_to_body`]) when it is installed. On by default: a clip
+    /// grounded to the rig alone floats about 6 cm above where the body can stand, and a
+    /// policy would be charged for the whole gap.
+    pub ground_clip_to_body: bool,
 }
 
 impl Default for TrackingEnvConfig {
@@ -87,6 +91,7 @@ impl Default for TrackingEnvConfig {
             seed: 0,
             reference_state_init: true,
             phase: true,
+            ground_clip_to_body: true,
         }
     }
 }
@@ -98,7 +103,6 @@ pub struct TrackingEnv<B: PhysicsBackend> {
     cfg: TrackingEnvConfig,
     obs_layout: ObsLayout,
     action_layout: ActionLayout,
-    corruption: Option<Corruption>,
     rng: Rng,
     /// Clip frame each environment's body should currently be in.
     frame: Vec<usize>,
@@ -122,7 +126,14 @@ pub struct TrackingEnv<B: PhysicsBackend> {
 
 impl<B: PhysicsBackend> TrackingEnv<B> {
     /// Builds the environment. Fails on an empty clip or a non-positive step.
-    pub fn new(backend: B, clip: Clip, cfg: TrackingEnvConfig) -> Result<TrackingEnv<B>, RlError> {
+    pub fn new(
+        backend: B,
+        mut clip: Clip,
+        cfg: TrackingEnvConfig,
+    ) -> Result<TrackingEnv<B>, RlError> {
+        if cfg.ground_clip_to_body {
+            clip.ground_to_body(backend.body());
+        }
         if clip.is_empty() {
             return Err(RlError::Invalid {
                 what: "clip",
@@ -157,7 +168,6 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
             intent: vec![target.clone(); cfg.window],
             target,
             rng: Rng::from_parts(&[cfg.seed, 0xE5A1]),
-            corruption: None,
             obs_layout,
             action_layout,
             clip,
@@ -181,23 +191,19 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
     }
 
     /// Swap in another clip: how the curriculum advances. Every environment restarts.
-    pub fn set_clip(&mut self, clip: Clip) -> Result<(), RlError> {
+    pub fn set_clip(&mut self, mut clip: Clip) -> Result<(), RlError> {
         if clip.is_empty() {
             return Err(RlError::Invalid {
                 what: "clip",
                 why: "a reference clip needs at least one frame".into(),
             });
         }
+        if self.cfg.ground_clip_to_body {
+            clip.ground_to_body(self.backend.body());
+        }
         self.clip = clip;
         self.reset();
         Ok(())
-    }
-
-    /// Corrupt the targets the observation and the confidences are built from, as the
-    /// extraction system would. `None` means clean targets.
-    pub fn set_corruption(&mut self, corruption: Option<Corruption>) {
-        self.corruption = corruption;
-        self.reset();
     }
 
     pub fn obs_layout(&self) -> ObsLayout {
@@ -241,9 +247,6 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
         self.steps[env] = 0;
         self.previous_action[env].clear();
         self.confidence[env].iter_mut().for_each(|c| *c = 1.0);
-        if let Some(c) = &mut self.corruption {
-            c.reset(env);
-        }
         self.observe(env);
     }
 
@@ -259,21 +262,13 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
         let joints = self.action_layout.joints;
         self.confidence[env].resize(joints, 1.0);
         self.confidence[env].iter_mut().for_each(|c| *c = 1.0);
-        if let Some(c) = &mut self.corruption {
-            c.corrupt(
-                env,
-                self.backend.body(),
-                &mut self.intent,
-                &mut self.confidence[env],
-            );
-        }
     }
 
     /// Encodes `env`'s observation into its row of the buffer.
     fn observe(&mut self, env: usize) {
         self.prepare_targets(env);
         let width = self.obs_layout.len();
-        let phase = if self.clip.len() > 0 {
+        let phase = if !self.clip.is_empty() {
             (self.frame[env] % self.clip.len()) as f32 / self.clip.len() as f32
         } else {
             0.0
@@ -443,6 +438,8 @@ mod tests {
                     amplitude * 0.5 * (t + phase).cos(),
                 ]);
             }
+            // Re-grounded per frame: see `clips::ground`.
+            crate::clips::ground(&body.rig, f);
         }
         clip.contacts = vec![[true; CONTACTS]; frames];
         clip
@@ -461,10 +458,7 @@ mod tests {
         body.joints
             .iter()
             .map(|a| {
-                crate::reward::rotation_error(
-                    state.rotations[a.joint],
-                    want.rotations[a.joint],
-                )
+                crate::reward::rotation_error(state.rotations[a.joint], want.rotations[a.joint])
             })
             .sum::<f32>()
             / n
@@ -475,11 +469,13 @@ mod tests {
     /// action convention, the reward and the backend disagree about anything, this is where
     /// it shows.
     ///
-    /// Measured, not aspirational: over 100 frames the mean rotation error peaks at about
-    /// 7e-3 rad and the worst single joint at about 2.5e-2 rad. The residue is the PD time
-    /// constant (`kd / kp = 0.1 s`) lagging a moving target, plus `limits::compose`'s own
-    /// round trip. The thresholds below are those numbers with a small margin; loosening
-    /// them means something broke.
+    /// Measured, not aspirational. Over 100 frames of the sine clip the mean rotation error
+    /// peaks at **6.13e-3 rad** and the worst single joint at **1.32e-2 rad**, with a worst
+    /// joint-position error of 7.3 mm, a worst end-effector error of 10.3 mm and a worst root
+    /// error of 1.4 mm. The residue is the PD time constant (`kd / kp = 0.1 s` for every
+    /// group) lagging a moving target; the action round trip itself contributes nothing here,
+    /// because these targets are inside the swing ball. The thresholds below are those
+    /// numbers with a small margin, and loosening them means something broke.
     #[test]
     fn an_oracle_policy_tracks_the_clip_for_a_hundred_frames() {
         let body = Body::canonical();
@@ -494,6 +490,7 @@ mod tests {
         };
         let mut env = env_with(clip.clone(), 1, cfg);
         env.reset();
+        let clip = env.clip().clone();
         let layout = env.action_layout();
         let mut action = vec![0.0f32; layout.len()];
         let mut worst_mean = 0.0f32;
@@ -514,9 +511,12 @@ mod tests {
                 ));
             }
         }
-        assert!(worst_mean < 1.0e-2, "mean rotation error reached {worst_mean}");
         assert!(
-            worst_joint < 4.0e-2,
+            worst_mean < 8.0e-3,
+            "mean rotation error reached {worst_mean}"
+        );
+        assert!(
+            worst_joint < 2.0e-2,
             "worst single joint reached {worst_joint}"
         );
         // And the error is real rather than a measurement artefact: the clip does move.
@@ -538,6 +538,7 @@ mod tests {
         let max = cfg.weights.max_total();
         let mut env = env_with(clip.clone(), 1, cfg);
         env.reset();
+        let clip = env.clip().clone();
         let layout = env.action_layout();
         let mut action = vec![0.0f32; layout.len()];
         let mut worst = f32::INFINITY;
@@ -547,9 +548,11 @@ mod tests {
             let out = env.step(&action);
             worst = worst.min(out.rewards[0]);
         }
-        // 80% of the ceiling: the root term cannot be perfect, because the kinematic
-        // backend's root falls a few millimetres per step and is lifted back out.
-        assert!(worst > 0.8 * max, "worst oracle reward {worst} of {max}");
+        // Measured: the oracle's worst step of a hundred scores 0.968 of the ceiling. What
+        // it gives up is the velocity term (the kinematic backend's joint rate is the
+        // commanded one, not the clip's) and a millimetre or two of root height, because the
+        // root falls ballistically between ground resolutions.
+        assert!(worst > 0.95 * max, "worst oracle reward {worst} of {max}");
     }
 
     #[test]
@@ -578,7 +581,7 @@ mod tests {
             terminations += out.dones.iter().filter(|d| **d).count();
         }
         assert!(terminations > 0, "nothing ever terminated");
-        assert!(body.joints.len() > 0);
+        assert!(!body.joints.is_empty());
     }
 
     #[test]
@@ -605,7 +608,13 @@ mod tests {
         assert_eq!(run(cfg.clone()), run(cfg.clone()));
         // And a different seed picks different start frames, so the trace moves.
         let other = TrackingEnvConfig { seed: 99, ..cfg };
-        assert_ne!(run(other), run(TrackingEnvConfig { seed: 1234, ..TrackingEnvConfig::default() }));
+        assert_ne!(
+            run(other),
+            run(TrackingEnvConfig {
+                seed: 1234,
+                ..TrackingEnvConfig::default()
+            })
+        );
     }
 
     #[test]

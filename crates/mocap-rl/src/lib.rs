@@ -25,6 +25,7 @@
 
 pub mod action;
 pub mod clips;
+pub mod env;
 pub mod episode;
 pub mod obs;
 pub mod reward;

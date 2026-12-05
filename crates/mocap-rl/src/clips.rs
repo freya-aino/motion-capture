@@ -131,7 +131,17 @@ pub fn stand(rig: &Rig, frames: usize) -> Clip {
 /// The rest pose, lifted so that the lowest point of the body sits on `y = 0`.
 pub fn grounded_rest(rig: &Rig) -> Pose {
     let mut p = mocap_rig::kinematics::rest_pose(rig);
-    let w = mocap_rig::fk(rig, &p);
+    ground(rig, &mut p);
+    p
+}
+
+/// Raises or lowers `p`'s root so that the lowest joint head or tail sits on `y = 0`.
+///
+/// Every clip here does this per frame. A reference whose root height ignores what the legs
+/// are doing is not a motion a body on a floor could have, and a policy judged against one is
+/// charged for the gap between the clip and the ground rather than for its own tracking.
+pub fn ground(rig: &Rig, p: &mut Pose) {
+    let w = mocap_rig::fk(rig, p);
     let mut floor = f32::INFINITY;
     for j in 0..rig.len() {
         floor = floor.min(w.heads[j][1]).min(w.tail(rig, j)[1]);
@@ -139,7 +149,37 @@ pub fn grounded_rest(rig: &Rig) -> Pose {
     if floor.is_finite() {
         p.root_position[1] -= floor;
     }
-    p
+}
+
+/// Raises or lowers `p`'s root so the lowest point of `body`'s **collision spheres** sits on
+/// `y = 0`.
+///
+/// Not the same thing as [`ground`], and the difference is not small. [`ground`] puts the
+/// lowest joint head or tail on the floor, because a clip generator only has a rig. A
+/// physics body stands on its collision shapes, and those do not reach as low as the lowest
+/// joint: measured on the canonical body, a rig-grounded rest pose has its lowest collision
+/// sphere 6.2 cm *above* the plane, so the body that pose describes is 6.2 cm underground. A
+/// policy tracking such a clip is charged for the gap on every frame, which is why
+/// [`crate::env::TrackingEnvConfig::ground_clip_to_body`] re-grounds a clip by default.
+pub fn ground_to_body(body: &mocap_physics::Body, p: &mut Pose) {
+    let w = mocap_rig::fk(&body.rig, p);
+    let floor = body
+        .contact_spheres(&w)
+        .into_iter()
+        .map(|(_, c, r)| c[1] - r)
+        .fold(f32::INFINITY, f32::min);
+    if floor.is_finite() {
+        p.root_position[1] -= floor;
+    }
+}
+
+impl Clip {
+    /// Re-grounds every frame to `body` with [`ground_to_body`].
+    pub fn ground_to_body(&mut self, body: &mocap_physics::Body) {
+        for f in &mut self.frames {
+            ground_to_body(body, f);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -168,6 +208,33 @@ mod tests {
             floor = floor.min(w.heads[j][1]).min(w.tail(&rig, j)[1]);
         }
         assert!(floor.abs() < 1e-5, "{floor}");
+    }
+
+    #[test]
+    fn grounding_to_the_body_is_six_centimetres_off_grounding_to_the_rig() {
+        let body = mocap_physics::Body::canonical();
+        let rig_grounded = grounded_rest(&body.rig);
+        let lowest = |p: &Pose| {
+            let w = mocap_rig::fk(&body.rig, p);
+            body.contact_spheres(&w)
+                .into_iter()
+                .map(|(_, c, r)| c[1] - r)
+                .fold(f32::INFINITY, f32::min)
+        };
+        // A rig-grounded pose puts the lowest *joint* on the plane, and the collision
+        // spheres end up well above it: the body it describes stands 6.2 cm underground.
+        let before = lowest(&rig_grounded);
+        assert!(before < -0.05, "{before}");
+
+        let mut body_grounded = rig_grounded.clone();
+        ground_to_body(&body, &mut body_grounded);
+        let after = lowest(&body_grounded);
+        assert!(after.abs() < 1e-5, "{after}");
+        let lift = body_grounded.root_position[1] - rig_grounded.root_position[1];
+        assert!(
+            (lift + before).abs() < 1e-5,
+            "the lift is exactly the gap: {lift}"
+        );
     }
 
     #[test]
