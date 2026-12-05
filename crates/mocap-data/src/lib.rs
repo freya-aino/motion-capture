@@ -12,6 +12,7 @@ pub mod coco;
 pub mod conformance;
 pub mod dataset;
 pub mod error;
+pub mod feature_cache;
 pub mod json;
 pub mod mpii;
 pub mod prefetch;
