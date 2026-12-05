@@ -73,7 +73,7 @@ impl Term {
 
     /// `weight * exp(-error / scale)`: the weight at zero error, decaying monotonically.
     pub fn reward(&self, error: f32) -> f32 {
-        if !(self.scale > 0.0) || !error.is_finite() {
+        if self.scale <= 0.0 || !self.scale.is_finite() || !error.is_finite() {
             return 0.0;
         }
         self.weight * (-error.max(0.0) / self.scale).exp()
@@ -199,7 +199,15 @@ pub struct RewardInput<'a> {
 /// `2 * asin` of the error quaternion's vector length, not [`Quat::angle_to`]: the latter is
 /// `2 * acos` of an f32 dot product, whose derivative is unbounded at zero, so it cannot see a
 /// difference below about 9e-4 rad — exactly the range a tracking reward lives in.
+///
+/// The equal case is short-circuited, and not as an optimisation. `q.inverse() * q` is the
+/// identity only when `q` has norm exactly 1, so without it two *identical* rotations score a
+/// few nanoradians apart and "perfect tracking is exactly zero" would be false by rounding.
 pub fn rotation_error(a: Quat, b: Quat) -> f32 {
+    let (a, b) = (a.normalized().canonical(), b.normalized().canonical());
+    if a.0 == b.0 {
+        return 0.0;
+    }
     let d = (a.inverse() * b).normalized().canonical();
     2.0 * length(d.vector()).min(1.0).asin()
 }
@@ -230,11 +238,26 @@ pub fn evaluate(input: &RewardInput, weights: &RewardWeights) -> RewardTerms {
         let j = a.joint;
         let c = conf(k);
         weight_sum += c;
-        let have = input.state.rotations.get(j).copied().unwrap_or(Quat::IDENTITY);
-        let should = input.target.rotations.get(j).copied().unwrap_or(Quat::IDENTITY);
+        let have = input
+            .state
+            .rotations
+            .get(j)
+            .copied()
+            .unwrap_or(Quat::IDENTITY);
+        let should = input
+            .target
+            .rotations
+            .get(j)
+            .copied()
+            .unwrap_or(Quat::IDENTITY);
         rotation += c * rotation_error(have, should);
         position += c * distance(now.heads[j], want.heads[j]);
-        let omega = input.state.joint_velocity.get(j).copied().unwrap_or([0.0; 3]);
+        let omega = input
+            .state
+            .joint_velocity
+            .get(j)
+            .copied()
+            .unwrap_or([0.0; 3]);
         let want_omega = input.target_velocity.get(j).copied().unwrap_or([0.0; 3]);
         velocity += c * length(sub(omega, want_omega));
 
@@ -243,7 +266,11 @@ pub fn evaluate(input: &RewardInput, weights: &RewardWeights) -> RewardTerms {
         // backend has no dynamics, so no energy here is conserved.
         let triple: [f32; PER_JOINT] = std::array::from_fn(|c| {
             let v = input.action.get(k * PER_JOINT + c).copied().unwrap_or(0.0);
-            if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
         });
         let target = denormalise(&body.rig.joints[j].hard, triple);
         let torque = pd_torque(have, omega, target, a.kp, a.kd, a.torque_limit);
@@ -369,7 +396,10 @@ mod tests {
         for _ in 0..5 {
             let target = random_pose(&body.rig, &mut rng, 0.7);
             let (state, action) = perfect(&body, &target);
-            let t = evaluate(&input(&body, &state, &target, &action, &[], &style), &RewardWeights::default());
+            let t = evaluate(
+                &input(&body, &state, &target, &action, &[], &style),
+                &RewardWeights::default(),
+            );
             assert_eq!(t.rotation, 0.0);
             assert_eq!(t.position, 0.0);
             assert_eq!(t.velocity, 0.0);
@@ -393,7 +423,10 @@ mod tests {
         let t = evaluate(&input(&body, &state, &target, &action, &[], &style), &w);
         // `limit` is the only term a pose inside the *hard* limits can still charge for, since
         // `random_pose` at 0.7 of the range can leave the soft limits.
-        assert_eq!(t.limit, 0.0, "a pose at 0.6 of the hard range is inside the soft ones");
+        assert_eq!(
+            t.limit, 0.0,
+            "a pose at 0.6 of the hard range is inside the soft ones"
+        );
         assert!((t.total(&w, 1.0) - w.max_total()).abs() < 1e-6);
         // And nothing beats it.
         let mut worse = t;
@@ -424,12 +457,18 @@ mod tests {
 
         let mut silenced = full.clone();
         silenced[k] = 0.0;
-        let quiet = evaluate(&input(&body, &broken, &target, &action, &silenced, &style), &w);
+        let quiet = evaluate(
+            &input(&body, &broken, &target, &action, &silenced, &style),
+            &w,
+        );
 
         // The reference: the same broken joint, judged with that joint absent from the
         // weighted mean. Only the joint-wise terms are confidence-weighted, so `rotation`
         // and `velocity` must come back to what the untouched state scores.
-        let reference = evaluate(&input(&body, &clean, &target, &action, &silenced, &style), &w);
+        let reference = evaluate(
+            &input(&body, &clean, &target, &action, &silenced, &style),
+            &w,
+        );
         assert_eq!(quiet.rotation, reference.rotation);
         assert_eq!(quiet.velocity, reference.velocity);
     }
@@ -447,7 +486,7 @@ mod tests {
             ..RewardTerms::default()
         };
         assert_eq!(t.total(&w, 0.0), w.regulariser_weight());
-        assert!(body.joints.len() > 0);
+        assert!(!body.joints.is_empty());
     }
 
     #[test]
@@ -463,9 +502,9 @@ mod tests {
             let amount = step as f32 * 0.05;
             let mut state = clean.clone();
             for a in &body.joints {
-                state.rotations[a.joint] =
-                    (Quat::from_rotation_vector([amount, 0.0, 0.0]) * state.rotations[a.joint])
-                        .normalized();
+                state.rotations[a.joint] = (Quat::from_rotation_vector([amount, 0.0, 0.0])
+                    * state.rotations[a.joint])
+                    .normalized();
             }
             state.sync_root(&body);
             let t = evaluate(&input(&body, &state, &target, &action, &[], &style), &w);
@@ -505,9 +544,9 @@ mod tests {
         let (clean, action) = perfect(&body, &target);
         let mut state = clean.clone();
         for a in &body.joints {
-            state.rotations[a.joint] =
-                (Quat::from_rotation_vector([0.05, 0.0, 0.0]) * state.rotations[a.joint])
-                    .normalized();
+            state.rotations[a.joint] = (Quat::from_rotation_vector([0.05, 0.0, 0.0])
+                * state.rotations[a.joint])
+                .normalized();
             state.joint_velocity[a.joint] = [0.4, 0.0, 0.0];
         }
         state.sync_root(&body);

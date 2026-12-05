@@ -25,6 +25,7 @@
 
 pub mod action;
 pub mod obs;
+pub mod reward;
 
 pub use action::ActionLayout;
 pub use obs::{ObsContext, ObsLayout, ObsOffsets};
