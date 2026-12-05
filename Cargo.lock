@@ -4039,6 +4039,9 @@ name = "mocap-style"
 version = "0.1.0"
 dependencies = [
  "mocap-core",
+ "mocap-rig",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]

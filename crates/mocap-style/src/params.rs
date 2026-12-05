@@ -14,6 +14,7 @@ use mocap_core::math::{Quat, Vec3};
 use mocap_core::pose::PoseFrame;
 use mocap_core::protocol::Style;
 use mocap_rig::Rig;
+use serde::{Deserialize, Serialize};
 
 /// Width of the style latent (text embedding and learned-module conditioning).
 ///
@@ -36,7 +37,7 @@ pub fn offset_rotation(q: Quat, offset: Vec3) -> Quat {
 }
 
 /// Pinhole lens, as a client (Blender) reports it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lens {
     pub focal_length_mm: f32,
     pub sensor_width_mm: f32,
@@ -64,7 +65,7 @@ impl Lens {
 /// Only the geometry the staging work needs: where the camera is, what it looks at and how wide
 /// it sees. Carried through the operator context so an operator can measure the pose in view
 /// space; the staging operators themselves are deferred (see SPEC.md).
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Camera {
     pub position: Vec3,
     /// Point the camera is aimed at.
@@ -97,7 +98,8 @@ impl Camera {
 /// [`Style`] is the wire form; this is what the operators read. The latent is held here rather
 /// than on the wire type: the text encoder that fills it is deferred, and widening the protocol
 /// for a field nothing writes yet would freeze a layout we cannot honour.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StyleParams {
     /// Style temperature in `[0, 1]`.
     pub s: f32,
@@ -138,6 +140,12 @@ impl StyleParams {
     pub fn is_identity(&self) -> bool {
         self.s == 0.0
     }
+}
+
+/// Read a style preset from TOML, the form a config file or a client's preset library holds it
+/// in. Every field is optional and defaults to the identity pass.
+pub fn preset_from_toml(text: &str) -> Result<StyleParams, toml::de::Error> {
+    toml::from_str(text)
 }
 
 /// A window of consecutive frames of one track, with the frame the pass is centred on.
@@ -281,6 +289,26 @@ mod tests {
         assert!(!at(f32::MIN_POSITIVE).is_identity());
         assert!(!at(1e-9).is_identity());
         assert!(!at(1.0).is_identity());
+    }
+
+    #[test]
+    fn a_preset_round_trips_through_toml_and_defaults_to_the_identity() {
+        let p = StyleParams {
+            s: 0.6,
+            latent: vec![0.5; LATENT_DIMS],
+            camera: Some(Camera::new(
+                [0.0, 1.6, -3.0],
+                [0.0, 1.0, 0.0],
+                Lens::default(),
+            )),
+            squash_stretch: true,
+        };
+        let text = toml::to_string(&p).expect("serialisable");
+        assert_eq!(preset_from_toml(&text).expect("parses"), p);
+        let empty = preset_from_toml("").expect("every field is optional");
+        assert!(empty.is_identity());
+        assert_eq!(empty, StyleParams::default());
+        assert_eq!(preset_from_toml("s = 0.3").expect("partial preset").s, 0.3);
     }
 
     #[test]
