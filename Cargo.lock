@@ -4043,7 +4043,15 @@ name = "mocap-rl"
 version = "0.1.0"
 dependencies = [
  "mocap-core",
+ "mocap-data",
+ "mocap-nn",
  "mocap-physics",
+ "mocap-rig",
+ "mocap-style",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
 ]
 
 [[package]]

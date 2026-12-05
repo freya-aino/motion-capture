@@ -7,4 +7,15 @@ publish.workspace = true
 
 [dependencies]
 mocap-core.workspace = true
+mocap-data.workspace = true
+mocap-nn.workspace = true
 mocap-physics.workspace = true
+mocap-rig.workspace = true
+mocap-style.workspace = true
+serde.workspace = true
+serde_json = "1"
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+mocap-rig = { workspace = true, features = ["testutil"] }
