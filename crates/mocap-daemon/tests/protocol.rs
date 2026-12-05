@@ -52,16 +52,24 @@ fn write_take(path: &PathBuf, frames: u64) {
     w.finish().unwrap();
 }
 
-fn wait_for<T>(c: &mut Client, timeout: Duration, mut f: impl FnMut(Event) -> Option<T>) -> T {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(e) = c.next_event(Duration::from_millis(50)).unwrap()
-            && let Some(v) = f(e)
-        {
-            return v;
+/// Waits for an event `f` accepts.
+///
+/// `idle` is a budget on *silence*, not on the whole wait: it resets whenever any event arrives.
+/// A wall-clock budget made these tests fail on a loaded machine, where a job that is making
+/// steady progress simply takes longer than it does on an idle one. Only a daemon that has gone
+/// quiet fails the test now.
+fn wait_for<T>(c: &mut Client, idle: Duration, mut f: impl FnMut(Event) -> Option<T>) -> T {
+    let mut deadline = Instant::now() + idle;
+    loop {
+        if let Some(e) = c.next_event(Duration::from_millis(50)).unwrap() {
+            deadline = Instant::now() + idle;
+            if let Some(v) = f(e) {
+                return v;
+            }
+        } else if Instant::now() >= deadline {
+            panic!("no event for {idle:?} while waiting");
         }
     }
-    panic!("timed out waiting for an event");
 }
 
 #[test]
