@@ -104,6 +104,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn excess_is_zero_inside_and_the_largest_overshoot_outside() {
+        let l = Limits::new([0.0, 1.0], [-0.2, 0.2], [-0.5, 0.5]);
+        // Inside, including on the boundary.
+        for a in [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.2, 0.5],
+            [0.0, -0.2, -0.5],
+            [0.5, 0.1, 0.0],
+        ] {
+            let q = compose(a);
+            assert!(l.excess(q) < 1e-4, "{a:?} -> {}", l.excess(q));
+            assert!(l.contains(q), "{a:?}");
+        }
+        // Outside on two axes at once: the excess is the larger of the two, not their sum.
+        let q = compose([1.3, 0.2, -0.9]);
+        assert!((l.excess(q) - 0.4).abs() < 1e-3, "{}", l.excess(q));
+        assert!(!l.contains(q));
+        // Below the minimum counts just as much as above the maximum.
+        let q = compose([-0.25, 0.0, 0.0]);
+        assert!((l.excess(q) - 0.25).abs() < 1e-3, "{}", l.excess(q));
+    }
+
+    #[test]
+    fn scaled_shrinks_limited_axes_and_leaves_unlimited_ones() {
+        // Only Z is unlimited, so the whole Limits is not `is_unlimited`.
+        let l = Limits::new([-0.8, 1.2], [-PI, PI], [-0.5, 0.5]);
+        assert!(!l.is_unlimited());
+        let half = l.scaled(0.5);
+        assert_eq!(half.x, [-0.4, 0.6]);
+        assert_eq!(half.twist, [-0.25, 0.25]);
+        assert_eq!(half.z, l.z, "an unlimited axis is never shrunk");
+        assert_eq!(l.scaled(1.0), l);
+        // Collapsed to a single point: only the exact rest rotation is inside.
+        let zero = l.scaled(0.0);
+        assert_eq!(zero.x, [0.0, 0.0]);
+        assert_eq!(zero.twist, [0.0, 0.0]);
+        assert!(zero.contains(Quat::IDENTITY));
+        assert!(!zero.contains(compose([0.3, 0.0, 0.0])));
+        // A free Z axis still swings freely under the collapsed limits.
+        assert!(zero.contains(compose([0.0, 1.5, 0.0])));
+    }
+
+    #[test]
+    fn a_free_axis_reports_no_excess_while_its_neighbours_are_clamped() {
+        let l = Limits::new([-PI, PI], [-0.2, 0.2], [-PI, PI]);
+        assert!(!l.is_unlimited());
+        // Large swing about the free X and free twist: no excess from those components.
+        let q = compose([2.0, 0.0, 2.5]);
+        assert!(l.excess(q) < 1e-3, "{}", l.excess(q));
+        // The bounded Z component is still enforced, and clamping only touches it.
+        let q = compose([2.0, 0.9, 2.5]);
+        assert!((l.excess(q) - 0.7).abs() < 1e-2, "{}", l.excess(q));
+        let c = decompose(l.clamp(q));
+        assert!((c[1] - 0.2).abs() < 1e-4, "{c:?}");
+        assert!(l.contains(l.clamp(q)));
+    }
+
+    #[test]
     fn decompose_compose_round_trip() {
         for a in [[0.3, -0.2, 0.5], [0.0, 0.0, -1.0], [1.0, 0.4, 0.0]] {
             let q = compose(a);

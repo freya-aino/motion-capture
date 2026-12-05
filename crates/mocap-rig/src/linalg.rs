@@ -162,6 +162,113 @@ mod tests {
     }
 
     #[test]
+    fn cholesky_rejects_matrices_that_are_not_positive_definite() {
+        // All zeros: the very first pivot is not positive.
+        let mut a = vec![0.0; 9];
+        assert!(!cholesky(&mut a, 3));
+        // Positive semi-definite but singular (rank 1): the second pivot vanishes.
+        let mut a = vec![1.0, 1.0, 1.0, 1.0];
+        assert!(!cholesky(&mut a, 2));
+        // A negative diagonal entry.
+        let mut a = vec![1.0, 0.0, 0.0, -1.0];
+        assert!(!cholesky(&mut a, 2));
+        // Non-finite input is rejected rather than propagated as NaN.
+        let mut a = vec![f64::NAN, 0.0, 0.0, 1.0];
+        assert!(!cholesky(&mut a, 2));
+        let mut a = vec![f64::INFINITY, 0.0, 0.0, 1.0];
+        assert!(!cholesky(&mut a, 2));
+        // A 1x1 system is the smallest accepted one.
+        let mut a = vec![4.0];
+        assert!(cholesky(&mut a, 1));
+        assert_eq!(a[0], 2.0);
+    }
+
+    #[test]
+    fn banded_rejects_a_system_that_is_not_positive_definite() {
+        let mut b = Banded::new(3, 1);
+        for i in 0..3 {
+            b.add(i, i, 1.0);
+        }
+        b.add(2, 2, -3.0);
+        assert!(!b.factor());
+        // Zero diagonal, within the band.
+        let mut b = Banded::new(2, 1);
+        b.add(1, 0, 1.0);
+        assert!(!b.factor());
+    }
+
+    #[test]
+    fn banded_entries_outside_the_band_read_as_zero_and_add_is_symmetric() {
+        let mut b = Banded::new(6, 2);
+        b.add(4, 2, 7.0);
+        // Either index order addresses the same (symmetric) entry.
+        assert_eq!(b.get(4, 2), 7.0);
+        assert_eq!(b.get(2, 4), 7.0);
+        b.add(2, 4, 1.0);
+        assert_eq!(b.get(4, 2), 8.0);
+        // Outside the half-bandwidth, both orders read zero.
+        assert_eq!(b.get(5, 0), 0.0);
+        assert_eq!(b.get(0, 5), 0.0);
+        b.clear();
+        assert_eq!(b.get(4, 2), 0.0);
+    }
+
+    /// The shape the windowed solve actually builds: per-frame diagonal blocks coupled to the
+    /// next frame. The banded factorisation must agree with the dense one on it.
+    #[test]
+    fn banded_matches_dense_on_a_block_coupled_window() {
+        let (frames, vars) = (4, 3);
+        let n = frames * vars;
+        let mut a = vec![0.0; n * n];
+        let mut band = Banded::new(n, vars);
+        let put = |a: &mut Vec<f64>, band: &mut Banded, i: usize, j: usize, v: f64| {
+            a[i * n + j] += v;
+            if i != j {
+                a[j * n + i] += v;
+            }
+            band.add(i, j, v);
+        };
+        for t in 0..frames {
+            let off = t * vars;
+            // A dense symmetric block per frame.
+            for r in 0..vars {
+                for c in 0..=r {
+                    let v = 1.0 / (2.0 + (r + c) as f64);
+                    put(&mut a, &mut band, off + r, off + c, v);
+                }
+                put(&mut a, &mut band, off + r, off + r, 10.0);
+            }
+            // Smoothness coupling to the next frame, as solve_window adds it.
+            if t + 1 < frames {
+                for v in 0..vars {
+                    let (i0, i1) = (off + v, off + vars + v);
+                    put(&mut a, &mut band, i0, i0, 0.5);
+                    put(&mut a, &mut band, i1, i1, 0.5);
+                    put(&mut a, &mut band, i1, i0, -0.5);
+                }
+            }
+        }
+        for i in 0..n {
+            for j in 0..n {
+                assert_eq!(band.get(i, j), a[i * n + j], "({i}, {j})");
+            }
+        }
+        let x: Vec<f64> = (0..n).map(|i| (i as f64 * 0.7).cos()).collect();
+        let b = mul(&a, &x, n);
+        let mut dense = a.clone();
+        assert!(cholesky(&mut dense, n));
+        let mut bd = b.clone();
+        cholesky_solve(&dense, n, &mut bd);
+        assert!(band.factor());
+        let mut bb = b.clone();
+        band.solve(&mut bb);
+        for i in 0..n {
+            assert!((bb[i] - x[i]).abs() < 1e-10, "banded {i}");
+            assert!((bb[i] - bd[i]).abs() < 1e-10, "banded vs dense {i}");
+        }
+    }
+
+    #[test]
     fn dense_solves() {
         let n = 7;
         let a = spd(n, n);
