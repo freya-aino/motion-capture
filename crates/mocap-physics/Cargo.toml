@@ -5,5 +5,18 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The Rapier multibody backend (SPEC.md, "Simulation backends"). Not a default feature and
+# currently empty: it needs the `rapier3d` crate, which the workspace cannot fetch yet, so no
+# code is gated on it. See SPEC.md, "What landed".
+rapier = []
+
 [dependencies]
 mocap-core.workspace = true
+mocap-rig.workspace = true
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+mocap-rig = { workspace = true, features = ["testutil"] }
