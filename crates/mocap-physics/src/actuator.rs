@@ -14,6 +14,8 @@ pub const DEADBAND: f32 = 1e-6;
 ///
 /// The error is the rotation vector of `target * current^-1` taken on the shortest arc, so it
 /// is the axis-angle that would carry the joint onto its target in one go.
+/// ([`mocap_core::math::Quat::between`] is the shortest arc between two *directions*, not two
+/// rotations, so it is not what this needs.)
 pub fn pd_torque(
     current: Quat,
     velocity: Vec3,

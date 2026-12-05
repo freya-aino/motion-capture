@@ -8,6 +8,7 @@
 
 use crate::{Action, Body, BodyState, ContactPoint};
 
+/// Every `env` argument must be below [`PhysicsBackend::envs`]; a backend may panic otherwise.
 pub trait PhysicsBackend {
     type Error: std::error::Error;
 

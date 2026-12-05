@@ -60,8 +60,6 @@ pub enum PhysicsError {
     MissingActuator(Group),
     #[error("invalid {what}: {why}")]
     Invalid { what: String, why: String },
-    #[error("environment {env} does not exist (the backend has {envs})")]
-    NoSuchEnv { env: usize, envs: usize },
     #[error("expected {expected} action(s), got {got}")]
     ActionCount { expected: usize, got: usize },
     #[error("expected {expected} targets in action {env}, got {got}")]

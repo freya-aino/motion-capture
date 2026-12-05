@@ -126,8 +126,8 @@ impl KinematicBackend {
         let cfg = self.config;
         let joint_keep = (1.0 - cfg.joint_damping * dt).clamp(0.0, 1.0);
 
-        // Joints: a first-order PD law. A joint already on its target with no velocity is left
-        // untouched, bit for bit, rather than taken through a rotation of zero.
+        // Joints: a first-order PD law. A joint already on its target is left untouched, bit
+        // for bit, rather than taken through a rotation of zero and a limit clamp.
         for (k, a) in self.body.joints.iter().enumerate() {
             let s = &mut self.states[env];
             let current = s.rotations[a.joint];

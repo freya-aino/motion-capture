@@ -30,7 +30,8 @@ pub struct BodyState {
     pub root_velocity: Vec3,
     /// World angular velocity of the root, rad/s.
     pub root_angular: Vec3,
-    /// Angular velocity per rig joint in its parent's frame, rad/s. `[0]` mirrors `root_angular`.
+    /// Angular velocity per rig joint in its parent's frame, rad/s. `[0]` is unused: the root
+    /// is free rather than actuated, and its angular velocity is `root_angular`.
     pub joint_velocity: Vec<Vec3>,
     /// Seconds since the episode was reset.
     pub time: f64,
