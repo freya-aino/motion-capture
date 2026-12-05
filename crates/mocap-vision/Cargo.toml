@@ -12,3 +12,4 @@ serde.workspace = true
 thiserror.workspace = true
 mocap-io.workspace = true
 tracing.workspace = true
+toml.workspace = true
