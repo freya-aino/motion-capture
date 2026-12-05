@@ -31,7 +31,7 @@ use mocap_core::stream::Frame;
 use std::collections::BTreeMap;
 
 /// Builds the stages under test with no carried-over state. Called once per run.
-pub type StageFactory<'a> = dyn Fn() -> Stages + 'a;
+pub type StagesUnderTest<'a> = dyn Fn() -> Stages + 'a;
 
 /// Perturbs frame `index` of a copy of the clip. The change must be observable by the pipeline
 /// (otherwise the test proves nothing) but need not be physically plausible.
@@ -76,7 +76,7 @@ pub struct Violation {
     pub observed: usize,
     /// `perturbed - observed`: how far into the future the pipeline reached.
     pub k: usize,
-    /// Size of the change; infinite when the number of poses itself changed.
+    /// Size of the change; infinite when the output disappeared or its shape changed.
     pub delta: f32,
     /// What differed, for the report.
     pub what: String,
@@ -173,7 +173,7 @@ pub fn pose_delta(a: &PoseFrame, b: &PoseFrame) -> (f32, &'static str) {
 /// it claims to describe: `(track_id, frame_index)`. Keying by the *reported* frame rather than
 /// by the call that produced it is what makes the check correct for stages that add latency: a
 /// stage may emit frame `t`'s pose late, but the content must still be frame `t`'s.
-fn run(make: &StageFactory, clip: &[Frame], style: &Style) -> BTreeMap<(u64, u64), PoseFrame> {
+fn run(make: &StagesUnderTest, clip: &[Frame], style: &Style) -> BTreeMap<(u64, u64), PoseFrame> {
     let mut stages = make();
     let mut out = BTreeMap::new();
     for f in clip {
@@ -188,7 +188,7 @@ fn run(make: &StageFactory, clip: &[Frame], style: &Style) -> BTreeMap<(u64, u64
 
 /// Run the causality check. See the module docs for the method.
 pub fn check(
-    make: &StageFactory,
+    make: &StagesUnderTest,
     clip: &[Frame],
     style: &Style,
     perturb: &Perturb,
