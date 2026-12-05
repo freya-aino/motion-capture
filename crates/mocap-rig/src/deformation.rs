@@ -217,6 +217,166 @@ mod tests {
     use crate::kinematics::rest_pose;
     use mocap_core::math::distance;
 
+    /// The `s = 0` invariant, asserted bitwise and for a pose that carries no channel entries
+    /// at all (not just entries that happen to be zero).
+    #[test]
+    fn a_pose_without_channels_is_left_exactly_unchanged() {
+        let rig = Rig::canonical();
+        let mut p = rest_pose(&rig);
+        assert!(p.channels.is_empty());
+        let before = p.clone();
+        clamp_channels(&rig, &mut p);
+        assert_eq!(p, before);
+        scale_channels(&mut p, 1.0);
+        assert_eq!(p, before);
+        apply_spine_curve(&rig, &mut p);
+        assert_eq!(p, before);
+        let s = bone_scales(&rig, &p);
+        assert!(s.iter().all(|v| *v == [1.0; 3]));
+        // Unit scales are bit-identical to plain FK, and need no pivot compensation.
+        assert_eq!(fk_scaled(&rig, &p, &s), fk(&rig, &p));
+        for pivot in [
+            Pivot::Pelvis,
+            Pivot::Head,
+            Pivot::Contact {
+                joint: rig.idx("foot_l"),
+                local: [0.01, 0.02, 0.03],
+            },
+        ] {
+            assert_eq!(
+                pivot_compensation(&rig, &p, &s, pivot),
+                [0.0; 3],
+                "{pivot:?}"
+            );
+        }
+    }
+
+    /// Every pivot choice keeps its own point fixed once the compensation is applied.
+    #[test]
+    fn pivot_compensation_keeps_each_pivot_choice_fixed() {
+        let rig = Rig::canonical();
+        let mut p = rest_pose(&rig);
+        p.channels.insert("stretch_torso".into(), 0.25);
+        p.channels.insert("stretch_leg_l".into(), -0.2);
+        p.channels.insert("stretch_leg_r".into(), -0.2);
+        clamp_channels(&rig, &mut p);
+        let s = bone_scales(&rig, &p);
+        let plain = fk(&rig, &p);
+        let head = rig.idx("head");
+        let foot = rig.idx("foot_r");
+        let local = [0.0, 0.0, 0.05];
+        for pivot in [
+            Pivot::Pelvis,
+            Pivot::Head,
+            Pivot::Contact { joint: foot, local },
+        ] {
+            let comp = pivot_compensation(&rig, &p, &s, pivot);
+            let mut q = p.clone();
+            q.root_position = add(q.root_position, comp);
+            let scaled = fk_scaled(&rig, &q, &s);
+            let (before, after) = match pivot {
+                Pivot::Pelvis => (plain.heads[0], scaled.heads[0]),
+                Pivot::Head => (plain.heads[head], scaled.heads[head]),
+                Pivot::Contact { joint, local } => {
+                    let sj = s[joint];
+                    (
+                        plain.point(joint, local),
+                        scaled.point(
+                            joint,
+                            [local[0] * sj[0], local[1] * sj[1], local[2] * sj[2]],
+                        ),
+                    )
+                }
+            };
+            assert!(distance(before, after) < 1e-4, "{pivot:?}: {comp:?}");
+        }
+        // The pelvis pivot is the degenerate one: the root is the thing being moved.
+        assert_eq!(pivot_compensation(&rig, &p, &s, Pivot::Pelvis), [0.0; 3]);
+    }
+
+    #[test]
+    fn a_non_positive_dt_leaves_the_pose_and_the_overlap_state_unchanged() {
+        let rig = Rig::canonical();
+        let mut o = OverlapState::default();
+        let mut p = rest_pose(&rig);
+        p.rotations[0] = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.6);
+        let before = p.clone();
+        for dt in [0.0, -1.0 / 60.0] {
+            o.step(&rig, &mut p, dt, 1.0);
+            assert_eq!(p, before, "dt {dt}");
+        }
+        // The state is still cold, so the first real step sees no parent velocity and the
+        // pose comes through untouched.
+        o.step(&rig, &mut p, 1.0 / 60.0, 1.0);
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn overlap_offsets_decay_once_the_parent_stops() {
+        let rig = Rig::canonical();
+        let mut o = OverlapState::default();
+        let head = rig.idx("head");
+        let drive = |o: &mut OverlapState, i: usize| {
+            let mut p = rest_pose(&rig);
+            let yaw = (i as f32 / 15.0).min(1.0) * 0.8;
+            p.rotations[0] = Quat::from_axis_angle([0.0, 1.0, 0.0], yaw);
+            let before = p.rotations[head];
+            o.step(&rig, &mut p, 1.0 / 60.0, 1.0);
+            p.rotations[head].angle_to(before)
+        };
+        // Turn for a quarter second, then hold still and watch the lag come back to zero.
+        let mut lags = vec![];
+        for i in 0..180 {
+            let lag = drive(&mut o, i);
+            if i >= 15 {
+                lags.push(lag);
+            }
+        }
+        let peak = lags[0];
+        assert!(peak > 0.01, "no follow-through to decay ({peak})");
+        // The spring is underdamped, so the lag crosses zero once and rebounds before it
+        // settles; what has to hold is that the *envelope* shrinks window after window.
+        let window = |a: usize, b: usize| lags[a..b].iter().cloned().fold(0.0f32, f32::max);
+        let env: Vec<f32> = [(0, 8), (8, 18), (18, 30), (30, 60), (60, 165)]
+            .iter()
+            .map(|&(a, b)| window(a, b))
+            .collect();
+        for w in env.windows(2) {
+            assert!(w[0] > w[1], "envelope did not shrink: {env:?}");
+        }
+        assert!(env[4] < 0.01 * env[0], "did not decay: {env:?}");
+        assert!(lags.last().copied().unwrap() < 1e-3);
+    }
+
+    /// `amount` scales the applied offset linearly and 0 applies none, while the spring state
+    /// advances the same way regardless.
+    #[test]
+    fn the_overlap_amount_scales_the_offset_linearly() {
+        let rig = Rig::canonical();
+        let head = rig.idx("head");
+        let run = |amount: f32| {
+            let mut o = OverlapState::default();
+            let mut peak = 0.0f32;
+            for i in 0..60 {
+                let mut p = rest_pose(&rig);
+                p.rotations[0] =
+                    Quat::from_axis_angle([0.0, 1.0, 0.0], (i as f32 / 15.0).min(1.0) * 0.8);
+                let before = p.rotations[head];
+                o.step(&rig, &mut p, 1.0 / 60.0, amount);
+                peak = peak.max(p.rotations[head].angle_to(before));
+            }
+            peak
+        };
+        let full = run(1.0);
+        let half = run(0.5);
+        assert!(full > 0.01, "no follow-through ({full})");
+        assert_eq!(run(0.0), 0.0, "amount 0 must apply nothing");
+        assert!(
+            (half / full - 0.5).abs() < 0.05,
+            "not linear in amount: {half} vs {full}"
+        );
+    }
+
     #[test]
     fn zero_channels_are_identity() {
         let rig = Rig::canonical();

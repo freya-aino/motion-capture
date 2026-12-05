@@ -119,3 +119,144 @@ fn identity_retarget_rig_to_same_rig_is_exact() {
         assert!(a.angle_to(*b) < 1e-3);
     }
 }
+
+/// SPEC.md, "Baseline": no twist or helper bones. The meta-rig carries plenty of both (palm,
+/// heel, breast, pelvis side); none of them may be in the driven set.
+#[test]
+fn no_twist_or_helper_bone_is_driven() {
+    let fx = fixture();
+    let rig = Rig::canonical();
+    let helper = |n: &str| {
+        n.starts_with("palm.")
+            || n.starts_with("heel.")
+            || n.starts_with("breast.")
+            || n.starts_with("pelvis.")
+            || n.contains("twist")
+    };
+    // The check is only meaningful if the baseline really does have such bones.
+    let names: Vec<&str> = fx["meta"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["name"].as_str().unwrap())
+        .collect();
+    for want in ["palm.01.L", "heel.02.L", "breast.L", "pelvis.L"] {
+        assert!(names.contains(&want), "{want} missing from the fixture");
+    }
+    for j in &rig.joints {
+        for b in &j.baseline {
+            assert!(!helper(b), "{} is driven by the helper bone {b}", j.name);
+        }
+    }
+    // The heel is a marker on the foot, never a bone of its own.
+    assert!(rig.marker("heel_l").is_some());
+    assert_eq!(rig.marker("heel_l").unwrap().joint, rig.idx("foot_l"));
+    assert!(rig.index("heel_l").is_none(), "the heel must not be a bone");
+
+    // System effectors map onto Rigify *controls*, never onto its deform or mechanism bones.
+    for sb in &rig.system {
+        if let Some(c) = &sb.control {
+            for prefix in ["DEF-", "MCH-", "ORG-", "VIS_"] {
+                assert!(
+                    !c.starts_with(prefix),
+                    "{} maps to the internal bone {c}",
+                    sb.name
+                );
+            }
+        }
+    }
+}
+
+/// SPEC.md, "System bones": the exported skeleton is the 55 deform bones plus `root`, in the
+/// canonical topology order that mocap-core publishes.
+#[test]
+fn exported_names_are_the_canonical_bone_set_plus_root() {
+    let rig = Rig::canonical();
+    let mut want = vec!["root".to_string()];
+    want.extend(mocap_core::topology::canonical_body_names());
+    assert_eq!(rig.exported_names(), want);
+    assert_eq!(want.len(), 56);
+    // Every other system bone stays inside the daemon.
+    let exported: Vec<&str> = rig
+        .system
+        .iter()
+        .filter(|s| s.exported)
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(exported, ["root"]);
+    assert_eq!(rig.system.len(), 27);
+    // No deform bone is accidentally also a system bone.
+    for j in &rig.joints {
+        assert!(rig.system_bone(&j.name).is_none(), "{} is both", j.name);
+    }
+}
+
+/// The canonical-to-baseline map may be one-to-many (the neck spans two meta-rig segments)
+/// but never many-to-one: two canonical bones driving the same baseline bone would make the
+/// retarget ambiguous.
+#[test]
+fn each_baseline_bone_is_claimed_by_exactly_one_canonical_bone() {
+    let rig = Rig::canonical();
+    let mut owner: std::collections::BTreeMap<&str, &str> = Default::default();
+    for j in &rig.joints {
+        for b in &j.baseline {
+            if let Some(prev) = owner.insert(b, &j.name) {
+                panic!("{b} is claimed by both {prev} and {}", j.name);
+            }
+        }
+    }
+    // Chain counts may differ, so some canonical bones cover several baseline segments.
+    let multi = rig.joints.iter().filter(|j| j.baseline.len() > 1).count();
+    assert!(multi > 0, "the spec's chain-folding case is not exercised");
+    // Likewise the generated-rig controls are distinct per system bone.
+    let mut controls: std::collections::BTreeSet<&str> = Default::default();
+    for s in &rig.system {
+        if let Some(c) = &s.control {
+            assert!(controls.insert(c), "{c} is claimed twice");
+        }
+    }
+}
+
+/// The baseline bones a canonical bone folds together must be a contiguous parent-to-child
+/// run in the meta-rig, otherwise "distribute the canonical rotation over the segments" is
+/// not well defined.
+#[test]
+fn folded_baseline_chains_are_contiguous_in_the_meta_rig() {
+    let fx = fixture();
+    let rig = Rig::canonical();
+    for j in rig.joints.iter().filter(|j| j.baseline.len() > 1) {
+        for pair in j.baseline.windows(2) {
+            let child = meta_bone(&fx, &pair[1]).unwrap();
+            assert_eq!(
+                child["parent"].as_str(),
+                Some(pair[0].as_str()),
+                "{}: {} is not the parent of {}",
+                j.name,
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+}
+
+/// Optional bones (SPEC.md: upper chest, toes, eyes, jaw) still have to resolve in the
+/// baseline; "optional" is about the *target* skeleton, not about the baseline map.
+#[test]
+fn optional_bones_still_resolve_in_the_baseline() {
+    let fx = fixture();
+    let rig = Rig::canonical();
+    let optional: Vec<&str> = rig
+        .joints
+        .iter()
+        .filter(|j| j.optional)
+        .map(|j| j.name.as_str())
+        .collect();
+    assert!(!optional.is_empty());
+    for name in optional {
+        let j = rig.joint(name).unwrap();
+        assert!(!j.baseline.is_empty(), "{name}");
+        for b in &j.baseline {
+            assert!(meta_bone(&fx, b).is_some(), "{name} -> {b}");
+        }
+    }
+}

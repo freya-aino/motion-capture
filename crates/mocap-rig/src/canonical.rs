@@ -1103,6 +1103,483 @@ mod tests {
             .collect()
     }
 
+    /// A frame whose body observation carries rotations but no positions, all at `confidence`.
+    fn rotations_only_frame(rig: &Rig, pose: &Pose, confidence: f32) -> Frame {
+        let mut f = frame_of(rig, 0, pose, true);
+        let b = f.subjects[0].body.as_mut().expect("body");
+        for j in &mut b.joints {
+            j.position = None;
+            j.confidence = confidence;
+        }
+        f
+    }
+
+    /// Cheap Transfer options: small windows keep the banded solve inside a test budget.
+    fn small_windows() -> CanonicalOptions {
+        CanonicalOptions {
+            window: 4,
+            overlap: 1,
+            ..Default::default()
+        }
+    }
+
+    /// A clip that lowers the body onto the ground for `planted` frames and lifts it clear
+    /// either side. Only the vertical offset changes, so the detector sees no pivot speed and
+    /// the contact interval is exactly `planted` frames long.
+    fn touchdown(rig: &Rig, planted: usize) -> Vec<Frame> {
+        let lifts: Vec<f32> = [0.25, 0.12]
+            .into_iter()
+            .chain(std::iter::repeat_n(0.0, planted))
+            .chain([0.12, 0.25])
+            .collect();
+        lifts
+            .iter()
+            .enumerate()
+            .map(|(i, lift)| {
+                let mut p = rest_pose(rig);
+                p.root_position[1] += lift;
+                frame_of(rig, i as u64, &p, false)
+            })
+            .collect()
+    }
+
+    /// The crate's central claim: observe a known pose, measure it back, solve, and recover the
+    /// pose. `measure` must see every canonical joint as a confident rotation and a target.
+    #[test]
+    fn observe_measure_and_solve_round_trip_on_random_poses() {
+        let rig = Rig::canonical();
+        let mut solver = LiveSolver::new(rig.clone(), CanonicalOptions::default());
+        let mut rng = Lcg(7);
+        for i in 0..5 {
+            let src = random_pose(&rig, &mut rng, 0.5);
+            let frame = frame_of(&rig, i, &src, true);
+            let m = measure(&rig, &frame, &frame.subjects[0]).expect("world-space observation");
+            assert_eq!(m.frame_index, i);
+            assert_eq!(m.targets.len(), rig.len());
+            for (j, r) in m.rotations.iter().enumerate() {
+                let (q, c) = r.expect("every canonical joint is observed");
+                assert_eq!(c, 1.0);
+                // angle_to has an f32 noise floor of a few 1e-4 rad.
+                assert!(
+                    q.angle_to(src.rotations[j]) < 2e-3,
+                    "{}",
+                    rig.joints[j].name
+                );
+            }
+            let out = solver.solve(1, &m);
+            assert_eq!(out.skeleton_id, topology::CANONICAL_BODY);
+            let (w0, w1) = (fk(&rig, &src), fk(&rig, &out.pose));
+            // With every rotation observed confidently the recovery is exact, not approximate.
+            for (k, j) in rig.joints.iter().enumerate() {
+                assert!(distance(w0.heads[k], w1.heads[k]) < 1e-5, "{}", j.name);
+            }
+        }
+    }
+
+    /// Only world-space 3D observations are accepted: an image-space body is reported as
+    /// [`CanonicalError::NotWorldSpace`] rather than being guessed at or panicking.
+    #[test]
+    fn an_image_space_observation_is_rejected_as_not_world_space() {
+        let rig = Rig::canonical();
+        let mut f = frame_of(&rig, 0, &rest_pose(&rig), true);
+        f.subjects[0].body.as_mut().unwrap().space = Space::Image {
+            camera_id: "c".into(),
+            depth_hint: true,
+        };
+        assert_eq!(
+            measure(&rig, &f, &f.subjects[0]),
+            Err(CanonicalError::NotWorldSpace(1))
+        );
+        // Both paths skip the subject rather than failing the frame.
+        assert!(
+            LiveSolver::new(rig.clone(), CanonicalOptions::default())
+                .frame(&f)
+                .is_empty()
+        );
+        assert!(solve_clip(&rig, &small_windows(), &[f], 1).is_empty());
+    }
+
+    /// An image-space *hand* next to a world-space body contributes nothing, and does not stop
+    /// the body from being solved.
+    #[test]
+    fn an_image_space_hand_is_dropped_but_the_world_space_body_still_solves() {
+        let rig = Rig::canonical();
+        let src = rest_pose(&rig);
+        let mut f = frame_of(&rig, 0, &src, true);
+        let w = fk(&rig, &src);
+        f.subjects[0].hands.right = Some(HandObservation {
+            space: Space::Image {
+                camera_id: "c".into(),
+                depth_hint: false,
+            },
+            joints: (0..21)
+                .map(|i| mocap_core::stream::world_joint(i as u16, Some([9.0, 9.0, 9.0]), None))
+                .collect(),
+        });
+        let m = measure(&rig, &f, &f.subjects[0]).expect("the body is world-space");
+        assert_eq!(
+            m.targets.len(),
+            rig.len(),
+            "the image-space hand added targets"
+        );
+        assert!(
+            m.targets
+                .iter()
+                .all(|t| distance(t.position, [9.0; 3]) > 1.0)
+        );
+        let out = LiveSolver::new(rig.clone(), CanonicalOptions::default()).frame(&f);
+        assert_eq!(out.len(), 1);
+        let hand = rig.idx("hand_r");
+        assert!(distance(fk(&rig, &out[0].pose).heads[hand], w.heads[hand]) < 0.02);
+    }
+
+    /// `min_contact_frames` is a Transfer-only floor on the length of a planned lock: a touch
+    /// shorter than it must not produce a contact.
+    #[test]
+    fn a_touch_shorter_than_min_contact_frames_does_not_lock() {
+        let rig = Rig::canonical();
+        let brief = touchdown(&rig, 2);
+        let short = CanonicalOptions {
+            min_contact_frames: 3,
+            ..small_windows()
+        };
+        let out = solve_clip(&rig, &short, &brief, 1);
+        assert_eq!(out.len(), brief.len());
+        assert!(
+            out.iter().all(|f| f.contacts.is_empty()),
+            "a 2-frame touch locked under min_contact_frames = 3: {:?}",
+            out.iter().map(|f| f.contacts.len()).collect::<Vec<_>>()
+        );
+        // The same clip with the floor lowered to 2 does lock, so the clip really does touch.
+        let permissive = CanonicalOptions {
+            min_contact_frames: 2,
+            ..small_windows()
+        };
+        let out = solve_clip(&rig, &permissive, &brief, 1);
+        let locked: Vec<usize> = out.iter().map(|f| f.contacts.len()).collect();
+        assert_eq!(locked, vec![0, 0, 4, 4, 0, 0], "{locked:?}");
+    }
+
+    /// A longer plant locks all four pivots, each at the mean position over its interval.
+    ///
+    /// Note which threshold decides it: `plan_contacts` enters contact at `release_height`
+    /// (6 cm), not at the `contact_height` (3 cm) the Live detector uses, so Transfer calls a
+    /// foot planted at twice the clearance Live does. The clip here is well clear of both.
+    #[test]
+    fn a_sustained_plant_locks_every_pivot_over_the_whole_interval() {
+        let rig = Rig::canonical();
+        let clip = touchdown(&rig, 5);
+        let out = solve_clip(&rig, &small_windows(), &clip, 1);
+        let locked: Vec<usize> = out.iter().map(|f| f.contacts.len()).collect();
+        assert_eq!(locked, vec![0, 0, 4, 4, 4, 4, 4, 0, 0], "{locked:?}");
+        let names: Vec<&str> = out[3]
+            .contacts
+            .iter()
+            .map(|c| c.effector.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["ik_heel_l", "ik_toe_l", "ik_heel_r", "ik_toe_r"],
+            "{names:?}"
+        );
+        // One lock position per pivot for the whole interval, at its rest height above ground.
+        let b = Bones::new(&rig);
+        for f in &out[2..7] {
+            assert_eq!(
+                f.contacts, out[3].contacts,
+                "a lock moved during the interval"
+            );
+            for c in &f.contacts {
+                assert_eq!(c.confidence, 1.0);
+            }
+        }
+        for (k, p) in [0usize, 1].iter().flat_map(|&k| [(k, 0usize), (k, 1)]) {
+            let name = PIVOT_NAMES[k][p];
+            let c = out[3]
+                .contacts
+                .iter()
+                .find(|c| c.effector == name)
+                .unwrap_or_else(|| panic!("{name} not locked"));
+            assert!(
+                (c.position[1] - b.pivot_rest_height[k][p]).abs() < 1e-6,
+                "{name} locked at {} not at its rest height {}",
+                c.position[1],
+                b.pivot_rest_height[k][p]
+            );
+        }
+    }
+
+    /// How a held lock actually releases. The documented hysteresis is "above
+    /// `release_height` or `release_speed`", but `ContactState` measures the speed of the
+    /// *solved* pivots, and while a foot is locked those pivots are placed by `locked_ankle`
+    /// rather than by the measurement. The result is the opposite of the intent, in both
+    /// directions -- see the notes on each case.
+    #[test]
+    fn a_held_lock_releases_on_the_speed_of_the_solved_pivots_not_the_measurement() {
+        let rig = Rig::canonical();
+        let planted = rest_pose(&rig);
+        // Warm a solver to a standing lock, then move the body by one frame's worth.
+        let lifted = |opts: &CanonicalOptions, d: Vec3| {
+            let mut s = LiveSolver::new(rig.clone(), opts.clone());
+            for i in 0..6 {
+                s.frame(&frame_of(&rig, i, &planted, false));
+            }
+            let mut p = planted.clone();
+            p.root_position = add(p.root_position, d);
+            s.frame(&frame_of(&rig, 6, &p, false))[0].contacts.len()
+        };
+        let opts = CanonicalOptions::default();
+
+        // (a) A 5 mm *vertical* lift breaks all four locks, though 5 mm is far below
+        // release_height (6 cm) and the measured pivots have no horizontal speed at all:
+        // re-solving the pinned leg swings the heel ~3.6 cm in z for one frame, which reads
+        // as ~1.1 m/s and trips release_speed (0.6).
+        assert_eq!(lifted(&opts, [0.0, 0.001, 0.0]), 4, "1 mm must not release");
+        assert_eq!(lifted(&opts, [0.0, 0.005, 0.0]), 0, "5 mm releases");
+
+        // (b) It is the speed gate, not the height gate: with release_speed out of the way a
+        // 5 cm lift (still under release_height) keeps the lock, and only clearing
+        // release_height releases it.
+        let no_speed_gate = CanonicalOptions {
+            release_speed: 1e3,
+            ..opts.clone()
+        };
+        assert_eq!(lifted(&no_speed_gate, [0.0, 0.05, 0.0]), 4);
+        assert_eq!(lifted(&no_speed_gate, [0.0, 0.12, 0.0]), 0);
+
+        // (c) The motion the speed gate exists to catch does not trip it: a 3 cm *horizontal*
+        // step in one frame (~0.9 m/s of root motion, i.e. a real foot slide) leaves every
+        // lock in place, because `locked_ankle` holds the pivots on the lock.
+        assert_eq!(
+            lifted(&opts, [0.03, 0.0, 0.0]),
+            4,
+            "a horizontal slide should be the case that releases"
+        );
+    }
+
+    /// `solve_clip_with` cancels when `progress` returns false, and an always-true closure
+    /// reproduces `solve_clip` exactly.
+    #[test]
+    fn a_cancelled_clip_solve_returns_none_and_an_accepted_one_matches_solve_clip() {
+        let rig = Rig::canonical();
+        let opts = small_windows();
+        let clip = touchdown(&rig, 3);
+        let mut seen = vec![];
+        let accepted = solve_clip_with(&rig, &opts, &clip, 1, &mut |done, total| {
+            seen.push((done, total));
+            true
+        })
+        .expect("not cancelled");
+        assert_eq!(accepted, solve_clip(&rig, &opts, &clip, 1));
+        // progress is called once per window plus the final (total, total) report.
+        assert!(seen.len() >= 2, "{seen:?}");
+        let (_, total) = seen[0];
+        assert_eq!(seen.last(), Some(&(total, total)));
+
+        let mut calls = 0;
+        let cancelled = solve_clip_with(&rig, &opts, &clip, 1, &mut |_, _| {
+            calls += 1;
+            false
+        });
+        assert_eq!(cancelled, None);
+        assert_eq!(calls, 1, "cancellation must stop at the first window");
+
+        // Cancelling partway through also yields None, not a partial clip.
+        let mut calls = 0;
+        let late = solve_clip_with(&rig, &opts, &clip, 1, &mut |_, _| {
+            calls += 1;
+            calls < 2
+        });
+        assert_eq!(late, None);
+    }
+
+    /// An empty clip (or an unknown track) is not an error: the result is an empty track.
+    #[test]
+    fn a_clip_without_the_track_solves_to_nothing() {
+        let rig = Rig::canonical();
+        let opts = small_windows();
+        assert_eq!(solve_clip(&rig, &opts, &[], 1), vec![]);
+        let clip = touchdown(&rig, 2);
+        assert_eq!(solve_clip(&rig, &opts, &clip, 99), vec![]);
+        assert_eq!(
+            solve_clip_with(&rig, &opts, &[], 1, &mut |_, _| false),
+            Some(vec![]),
+            "an empty clip returns before the first progress call"
+        );
+    }
+
+    /// `reset` forgets a track completely: solving after it is identical to solving on a fresh
+    /// solver, and per-track state never leaks between tracks.
+    #[test]
+    fn reset_clears_per_track_state_and_tracks_are_independent() {
+        let rig = Rig::canonical();
+        let opts = CanonicalOptions::default();
+        let poses = walk(&rig, 6);
+        let frames: Vec<Frame> = poses
+            .iter()
+            .enumerate()
+            .map(|(i, p)| frame_of(&rig, i as u64, p, false))
+            .collect();
+
+        let fresh: Vec<Vec<PoseFrame>> = {
+            let mut s = LiveSolver::new(rig.clone(), opts.clone());
+            frames.iter().map(|f| s.frame(f)).collect()
+        };
+        // Warm the same solver on the whole clip, reset, and replay: identical output.
+        let mut s = LiveSolver::new(rig.clone(), opts.clone());
+        for f in &frames {
+            s.frame(f);
+        }
+        s.reset(1);
+        let replayed: Vec<Vec<PoseFrame>> = frames.iter().map(|f| s.frame(f)).collect();
+        assert_eq!(replayed, fresh);
+        // Resetting an unknown track is a no-op.
+        s.reset(12345);
+
+        // Two tracks in one frame: each keeps its own pose and contact state.
+        let mut two = LiveSolver::new(rig.clone(), opts);
+        // Track 2 walks the same stride backwards, so its state is never track 1's.
+        let other = walk(&rig, 6);
+        let joined: Vec<Frame> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let mut f = f.clone();
+                let mut s2 = Subject::new(2);
+                s2.body = Some(observe(&rig, &other[other.len() - 1 - i], false));
+                f.subjects.push(s2);
+                f
+            })
+            .collect();
+        let out: Vec<Vec<PoseFrame>> = joined.iter().map(|f| two.frame(f)).collect();
+        for (a, b) in out.iter().zip(&fresh) {
+            assert_eq!(a.len(), 2);
+            assert_eq!(a[0], b[0], "track 1 was disturbed by track 2");
+        }
+    }
+
+    /// Measured rotations below `rotation_confidence` are not applied directly; above it they
+    /// are blended in by their confidence.
+    #[test]
+    fn rotations_below_the_confidence_threshold_are_not_applied() {
+        let rig = Rig::canonical();
+        let opts = CanonicalOptions::default();
+        let mut rng = Lcg(3);
+        let src = random_pose(&rig, &mut rng, 0.3);
+        let elbow = rig.idx("forearm_l");
+        let theta = src.rotations[elbow].angle_to(Quat::IDENTITY);
+        assert!(theta > 0.1, "pick a pose with a bent elbow");
+
+        let low = opts.rotation_confidence - 0.1;
+        let out = LiveSolver::new(rig.clone(), opts.clone())
+            .frame(&rotations_only_frame(&rig, &src, low));
+        let rest = rest_pose(&rig);
+        for (j, joint) in rig.joints.iter().enumerate() {
+            assert!(
+                out[0].pose.rotations[j].angle_to(rest.rotations[j]) < 1e-6,
+                "{}",
+                joint.name
+            );
+        }
+
+        let high = 0.9;
+        let out = LiveSolver::new(rig.clone(), opts).frame(&rotations_only_frame(&rig, &src, high));
+        let got = out[0].pose.rotations[elbow];
+        // Blended by confidence: `high` of the way from rest to the measurement.
+        assert!(
+            got.angle_to(src.rotations[elbow]) < 1.5 * (1.0 - high) * theta,
+            "{} vs {theta}",
+            got.angle_to(src.rotations[elbow])
+        );
+        assert!(got.angle_to(Quat::IDENTITY) > 0.5 * theta);
+    }
+
+    /// Effector confidence scales how tightly a measured position is followed: a
+    /// low-confidence wrist is tracked loosely, a confident one tightly.
+    #[test]
+    fn low_confidence_effectors_are_tracked_loosely_and_confident_ones_tightly() {
+        let rig = Rig::canonical();
+        let hand = rig.idx("hand_l");
+        let rest = rest_pose(&rig);
+        let w = fk(&rig, &rest);
+        // 10 cm forward: inside the arm's reach, where the confidence blend is monotonic.
+        let moved = [w.heads[hand][0], w.heads[hand][1], w.heads[hand][2] + 0.10];
+        let solve_at = |c: f32| {
+            let mut f = frame_of(&rig, 0, &rest, false);
+            let b = f.subjects[0].body.as_mut().unwrap();
+            let j = &mut b.joints[hand];
+            j.position = Some(moved);
+            j.confidence = c;
+            let out = LiveSolver::new(rig.clone(), CanonicalOptions::default()).frame(&f);
+            distance(fk(&rig, &out[0].pose).heads[hand], moved)
+        };
+        let (loose, half, tight) = (solve_at(0.1), solve_at(0.5), solve_at(1.0));
+        assert!(tight < 0.01, "a confident wrist must be met: {tight}");
+        // Monotone in confidence: looser confidence, looser track.
+        assert!(
+            loose > half && half > tight,
+            "not monotone in confidence: {loose} / {half} / {tight}"
+        );
+        // Loose still means "moved towards the measurement", not "ignored".
+        assert!(loose < distance(w.heads[hand], moved));
+    }
+
+    /// `fit_proportions` recovers a non-default profile from a clip: the uniform scale to
+    /// within 2 % and each fitted group factor to within 5 %.
+    #[test]
+    fn fit_proportions_recovers_a_non_default_profile() {
+        let rig = Rig::canonical();
+        let mut truth = crate::rig::Proportions {
+            scale: 1.15,
+            ..Default::default()
+        };
+        truth.groups.insert(crate::rig::Group::Arm, 0.9);
+        truth.groups.insert(crate::rig::Group::Leg, 1.05);
+        let subject = rig.with_proportions(&truth);
+        // A moving clip, not just a rest pose: the fit is a median over all observed segments.
+        let frames: Vec<Frame> = walk(&subject, 8)
+            .iter()
+            .enumerate()
+            .map(|(i, p)| frame_of(&subject, i as u64, p, false))
+            .collect();
+        let fit = fit_proportions(&rig, &frames, 1);
+        assert!(
+            (fit.scale - truth.scale).abs() < 0.02 * truth.scale,
+            "{fit:?}"
+        );
+        for (g, want) in &truth.groups {
+            let got = fit.groups.get(g).copied().unwrap_or(1.0);
+            assert!(
+                (got - want).abs() < 0.05 * want,
+                "{g:?}: {got} vs {want} in {fit:?}"
+            );
+        }
+        // A rig at the default profile fits back to ~1 everywhere.
+        let frames: Vec<Frame> = (0..3)
+            .map(|i| frame_of(&rig, i, &rest_pose(&rig), false))
+            .collect();
+        let fit = fit_proportions(&rig, &frames, 1);
+        assert!((fit.scale - 1.0).abs() < 0.02, "{fit:?}");
+        assert!(
+            fit.groups.values().all(|v| (v - 1.0).abs() < 0.05),
+            "{fit:?}"
+        );
+    }
+
+    /// `fit_proportions` has nothing to measure without position targets, and says so by
+    /// returning the default profile rather than a degenerate one.
+    #[test]
+    fn fit_proportions_falls_back_to_the_default_profile_without_targets() {
+        let rig = Rig::canonical();
+        let fit = fit_proportions(&rig, &[], 1);
+        assert_eq!(fit, crate::rig::Proportions::default());
+        let f = rotations_only_frame(&rig, &rest_pose(&rig), 1.0);
+        assert_eq!(
+            fit_proportions(&rig, &[f], 1),
+            crate::rig::Proportions::default()
+        );
+    }
+
     #[test]
     fn measured_rotations_and_positions_reproduce_the_pose() {
         let rig = Rig::canonical();
