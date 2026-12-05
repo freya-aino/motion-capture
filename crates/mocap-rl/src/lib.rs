@@ -31,6 +31,7 @@ pub mod noise;
 pub mod obs;
 pub mod reward;
 pub mod rollout;
+pub mod train;
 
 pub use action::ActionLayout;
 pub use obs::{ObsContext, ObsLayout, ObsOffsets};
