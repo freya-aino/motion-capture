@@ -1,13 +1,12 @@
 use burn::prelude::*;
-use mocap_burn::convert::{from_burn, to_burn};
-use mocap_burn::iou::iou_loss;
+use mocap_burn::convert::to_burn;
 use mocap_burn::model::{BackboneSpec, BoxParam, Detector};
 use mocap_burn::trainer::{BurnTrainer, TrainerConfig, detection_loss};
 use mocap_data::rng::Rng;
 use mocap_data::{Batch, DataError, Dataset, Example, MemoryStore, ObjectStore, TensorF32};
 use mocap_train::backend::TrainBackend;
 use mocap_train::fit::{FitConfig, fit};
-use mocap_train::loss::{IouKind, IouLoss};
+use mocap_train::loss::IouKind;
 use mocap_vision::config::HeadConfig;
 
 /// Small head: 5x5 deepest map, so 160x160 inputs.
@@ -76,43 +75,8 @@ fn detector_outputs_four_refinements_with_expected_shape() {
     }
 }
 
-#[test]
-fn tensor_iou_losses_match_the_reference_oracle() {
-    let mut r = Rng::new(3);
-    let mut random_box = || {
-        let (x, y) = (r.range_f32(0.0, 0.5), r.range_f32(0.0, 0.5));
-        [x, y, x + r.range_f32(0.1, 0.5), y + r.range_f32(0.1, 0.5)]
-    };
-    let pred: Vec<[f32; 4]> = (0..16).map(|_| random_box()).collect();
-    let target: Vec<[f32; 4]> = (0..16).map(|_| random_box()).collect();
-    let flat =
-        |v: &[[f32; 4]]| Tensor::<2>::from_data(TensorData::new(v.concat(), [v.len(), 4]), &cpu());
-
-    for kind in [
-        IouKind::IoU,
-        IouKind::WIoU,
-        IouKind::DIoU,
-        IouKind::EIoU,
-        IouKind::GIoU,
-        IouKind::CIoU,
-    ] {
-        let want = IouLoss::new(kind, None).forward(&pred, &target, false);
-        let (loss, iou) = iou_loss(kind, flat(&pred), flat(&target));
-        let (loss, iou) = (from_burn(loss), from_burn(iou));
-        for (i, (wl, wi)) in want.iter().enumerate() {
-            assert!(
-                (loss.data()[i] - wl).abs() < 1e-4,
-                "{kind:?} loss[{i}]: {} vs {wl}",
-                loss.data()[i]
-            );
-            assert!(
-                (iou.data()[i] - wi).abs() < 1e-4,
-                "{kind:?} 1-iou[{i}]: {} vs {wi}",
-                iou.data()[i]
-            );
-        }
-    }
-}
+// Equality of `iou` with the `mocap_train::loss` oracle, across the whole family and its
+// awkward cases, lives in `tests/iou.rs`.
 
 #[test]
 fn loss_ignores_padding_and_skips_all_padding_batches() {
