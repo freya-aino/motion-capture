@@ -3,7 +3,8 @@
 //!
 //! One SAM step is: gradients `g` at `w`; perturb `w <- w + e(g)` with `|e| = rho`; gradients
 //! `g'` at the perturbed point; restore `w`; optimiser step with `g'`. The helpers here do the
-//! perturb and restore parts; [`crate::trainer::BurnTrainer`] runs the two passes.
+//! perturb and restore parts; [`crate::optim::step`] runs the two passes, as does
+//! `mocap_burn::trainer::BurnTrainer` for the detector.
 //!
 //! `adaptive` follows the legacy flag: `e = p^2 * g * rho / ||p * g||` instead of
 //! `e = g * rho / ||g||` (ASAM). BatchNorm running statistics are updated by both forward
