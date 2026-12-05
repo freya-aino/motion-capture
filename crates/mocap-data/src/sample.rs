@@ -93,6 +93,18 @@ impl BBox {
     }
 }
 
+/// Decode an encoded image (JPEG or PNG) to 8-bit RGB. Every reader goes through this, so
+/// that a corrupt or truncated image file is reported as [`DataError::Decode`] naming the key.
+pub fn decode_rgb(key: &str, bytes: &[u8]) -> Result<ImageBuf, DataError> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| DataError::Decode {
+            key: key.into(),
+            msg: e.to_string(),
+        })?
+        .to_rgb8();
+    ImageBuf::new(img.width(), img.height(), img.into_raw())
+}
+
 /// Whether a landmark was annotated, and if so whether it is visible. The three states are
 /// COCO's `v` field; datasets with only a two-state flag use [`Absent`](Visibility::Absent)
 /// and [`Visible`](Visibility::Visible).
