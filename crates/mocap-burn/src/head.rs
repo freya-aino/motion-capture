@@ -1,6 +1,7 @@
-//! Port of `PyramidTransformerHead` (RePFormer-style multi-scale residual refinement).
+//! Ports of the prediction heads: `PyramidTransformerHead` (RePFormer-style multi-scale
+//! residual refinement) and the YOLOv8-style `Detection` head.
 
-use crate::layers::{C2f, LlLmAttention, PyramidTransformer, Sppf};
+use crate::layers::{C2f, ConvBlock, LlLmAttention, PyramidTransformer, Sppf};
 use burn::nn::PaddingConfig2d;
 use burn::nn::conv::{Conv2d, Conv2dConfig};
 use burn::nn::pool::{AdaptiveAvgPool2d, AdaptiveAvgPool2dConfig};
@@ -105,5 +106,83 @@ impl PyramidTransformerHead {
         let pred1 = self.attention2.forward(pred2.clone(), enc2) + pred2.clone();
         let pred0 = self.attention1.forward(pred1.clone(), enc1) + pred1.clone();
         [pred3, pred2, pred1, pred0]
+    }
+}
+
+/// Port of the legacy `Detection` head (YOLOv8-style, `components/convolution.py`).
+///
+/// Two parallel branches of identical shape predict boxes and class logits from one feature map.
+///
+/// **Legacy quirk, ported faithfully:** the second `ConvBlock` of each branch is built with
+/// `kernel_size = 1` *and* `padding = 1`, so it grows the feature map by two pixels in each
+/// spatial direction. Both outputs are therefore `(H + 2, W + 2)`, not `(H, W)`; see
+/// [`Detection::output_hw`]. Whether to fix it is a modelling decision, like the swapped
+/// positional-table arguments.
+#[derive(Module, Debug)]
+pub struct Detection {
+    bbox: DetectionBranch,
+    class: DetectionBranch,
+    #[module(skip)]
+    out_length: usize,
+    #[module(skip)]
+    num_classes: usize,
+}
+
+#[derive(Module, Debug)]
+struct DetectionBranch {
+    conv1: ConvBlock,
+    conv2: ConvBlock,
+    out: Conv2d,
+}
+
+impl DetectionBranch {
+    fn new(in_ch: usize, out_ch: usize, device: &Device) -> Self {
+        DetectionBranch {
+            conv1: ConvBlock::new(in_ch, in_ch, 3, 1, 1, device),
+            // Kernel 1 with padding 1: this is what grows the map by two pixels.
+            conv2: ConvBlock::new(in_ch, in_ch, 1, 1, 1, device),
+            out: Conv2dConfig::new([in_ch, out_ch], [1, 1])
+                .with_padding(PaddingConfig2d::Valid)
+                .init(device),
+        }
+    }
+
+    /// `[B, C, H, W]` -> `[B, H + 2, W + 2, out_ch]` (channels last, as the legacy `permute`).
+    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        let x = self.conv2.forward(self.conv1.forward(x));
+        self.out.forward(x).permute([0, 2, 3, 1])
+    }
+}
+
+impl Detection {
+    pub fn new(in_channels: usize, out_length: usize, num_classes: usize, device: &Device) -> Self {
+        assert!(out_length >= 1, "out_length must be at least 1");
+        assert!(num_classes >= 1, "num_classes must be at least 1");
+        Detection {
+            bbox: DetectionBranch::new(in_channels, 4 * out_length, device),
+            class: DetectionBranch::new(in_channels, num_classes * out_length, device),
+            out_length,
+            num_classes,
+        }
+    }
+
+    pub fn out_length(&self) -> usize {
+        self.out_length
+    }
+
+    pub fn num_classes(&self) -> usize {
+        self.num_classes
+    }
+
+    /// The spatial size of both outputs for an input of `(h, w)`: two larger, because of the
+    /// padded 1x1 convolution the legacy code uses.
+    pub fn output_hw(h: usize, w: usize) -> (usize, usize) {
+        (h + 2, w + 2)
+    }
+
+    /// `[B, C, H, W]` -> `(boxes [B, H+2, W+2, 4 * out_length], logits [B, H+2, W+2,
+    /// num_classes * out_length])`, both channels last as in the legacy `permute(0, 2, 3, 1)`.
+    pub fn forward(&self, x: Tensor<4>) -> (Tensor<4>, Tensor<4>) {
+        (self.bbox.forward(x.clone()), self.class.forward(x))
     }
 }
