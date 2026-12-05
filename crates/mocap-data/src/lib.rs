@@ -7,17 +7,20 @@
 
 pub mod augment;
 pub mod batch;
+pub mod celeba;
 pub mod coco;
 pub mod conformance;
 pub mod dataset;
 pub mod error;
 pub mod json;
+pub mod mpii;
 pub mod rng;
 pub mod sample;
 pub mod store;
 pub mod tensor;
 pub mod transform;
 pub mod weights;
+pub mod wflw;
 pub mod wider_face;
 
 pub use batch::{Batch, DataLoader};
