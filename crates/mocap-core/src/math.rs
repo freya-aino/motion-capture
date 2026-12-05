@@ -4,6 +4,7 @@
 //! Everything here is allocation-free so it can run on the Live hot path.
 
 use serde::{Deserialize, Serialize};
+use std::ops::Neg;
 
 pub type Vec3 = [f32; 3];
 
@@ -100,10 +101,6 @@ impl Quat {
 
     pub fn dot(self, o: Quat) -> f32 {
         self.0.iter().zip(o.0).map(|(a, b)| a * b).sum()
-    }
-
-    pub fn neg(self) -> Quat {
-        Quat(self.0.map(|c| -c))
     }
 
     /// Same rotation with `w >= 0`.
@@ -301,6 +298,15 @@ impl Quat {
             out[k] = 0.0;
         }
         out
+    }
+}
+
+impl std::ops::Neg for Quat {
+    type Output = Quat;
+
+    /// Flips all four components: the same rotation, opposite sign.
+    fn neg(self) -> Quat {
+        Quat(self.0.map(|c| -c))
     }
 }
 

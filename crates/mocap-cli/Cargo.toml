@@ -12,6 +12,7 @@ mocap-io.workspace = true
 mocap-vision.workspace = true
 mocap-burn.workspace = true
 burn = { version = "0.22", default-features = false, features = ["std"] }
+clap.workspace = true
 serde.workspace = true
 toml.workspace = true
 mocap-train.workspace = true

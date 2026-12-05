@@ -1,6 +1,10 @@
 //! Small dense and banded Cholesky solvers for the whole-body IK (no external dependency).
 //! Matrices are row-major `f64` slices; sizes are bounded by the rig (about 168 unknowns per frame).
 
+// Index loops below address several parallel arrays (or do index arithmetic) with the
+// same counter, so iterating one of them would obscure rather than clarify.
+#![allow(clippy::needless_range_loop)]
+
 /// In-place Cholesky factorisation of the `n x n` symmetric positive definite matrix `a`
 /// (lower triangle `L` with `a = L L^T` is written into the lower triangle). Returns `false`
 /// if the matrix is not positive definite.

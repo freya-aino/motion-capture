@@ -10,6 +10,10 @@
 //! (hierarchical null-space projection). Single-frame solves use a dense Cholesky; windowed
 //! (Transfer) solves couple neighbouring frames and use a banded Cholesky.
 
+// Index loops below address several parallel arrays (or do index arithmetic) with the
+// same counter, so iterating one of them would obscure rather than clarify.
+#![allow(clippy::needless_range_loop)]
+
 use crate::kinematics::{WorldPose, fk_into};
 use crate::linalg::{Banded, cholesky, cholesky_solve};
 use crate::rig::Rig;

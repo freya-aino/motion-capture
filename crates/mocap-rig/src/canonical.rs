@@ -15,6 +15,10 @@
 //! Accepts 3D (world-space) observations only; image-space subjects are skipped (the capability
 //! the mapper declares, see mocap-core SPEC "Provenance and 2D vs 3D").
 
+// Index loops below address several parallel arrays (or do index arithmetic) with the
+// same counter, so iterating one of them would obscure rather than clarify.
+#![allow(clippy::needless_range_loop)]
+
 use crate::ik;
 use crate::kinematics::{WorldPose, fk, fk_into, marker_position, rest_pose};
 use crate::rig::Rig;
@@ -128,13 +132,10 @@ fn hand_point(rig: &Rig, side: &str, name: &str) -> Option<(usize, Point)> {
 }
 
 fn map_name(rig: &Rig, n: &str) -> Option<(usize, Point)> {
-    let (side, rest) = if let Some(r) = n.strip_prefix("left_") {
-        ("l", r)
-    } else if let Some(r) = n.strip_prefix("right_") {
-        ("r", r)
-    } else {
-        return None;
-    };
+    let (side, rest) = n
+        .strip_prefix("left_")
+        .map(|r| ("l", r))
+        .or_else(|| n.strip_prefix("right_").map(|r| ("r", r)))?;
     if let Some(h) = rest.strip_prefix("hand_") {
         return hand_point(rig, side, h);
     }

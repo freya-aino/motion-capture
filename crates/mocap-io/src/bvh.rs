@@ -159,6 +159,8 @@ impl Bvh {
         t.expect("Frame")?;
         t.expect("Time:")?;
         let frame_time = t.number()?;
+        // Negated on purpose: `<= 0.0` would accept NaN, this rejects it.
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(frame_time > 0.0) {
             return t.err("frame time must be positive");
         }

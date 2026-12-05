@@ -46,6 +46,7 @@ pub fn frame_rotation(u: Vec3, n: Vec3, u2: Vec3, n2: Vec3) -> Quat {
 /// end of `lower` reaches `target`, with the middle joint bending towards `pole` (or keeping its
 /// current side). The lower joint only rotates about its hinge (local X, the flexion axis), so
 /// its swing and twist from the input are kept; reach is clamped to what the hinge allows.
+#[allow(clippy::too_many_arguments)]
 pub fn two_bone(
     rig: &Rig,
     pose: &mut Pose,
