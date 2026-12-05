@@ -17,6 +17,7 @@ pub mod mlp;
 pub mod norm;
 pub mod optim;
 pub mod policy;
+pub mod ppo;
 pub mod sam;
 
 /// Re-exported so dependants never declare their own `burn` version.
