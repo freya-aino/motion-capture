@@ -18,6 +18,7 @@ use mocap_data::{Dataset, LocalStore, ObjectStore, Subset};
 use mocap_train::backend::TrainBackend;
 use mocap_train::checkpoint::Checkpoint;
 use mocap_train::eval::{DetectionMetrics, evaluate_batch};
+use mocap_train::export::{Export, ExportMeta, Precision, Tier};
 use mocap_train::fit::{FitConfig, fit};
 use mocap_train::loss::IouKind;
 use mocap_vision::config::ModelConfig;
@@ -342,4 +343,141 @@ pub fn eval(spec_path: &std::path::Path, which: &str) -> Result<(), Box<dyn std:
         val.len()
     );
     Ok(())
+}
+
+/// `mocap export <run.toml> --out <path>`: writes the inference artefact for a trained run.
+///
+/// The artefact format, its metadata and the validity checks live in [`mocap_train::export`];
+/// this is the wiring from a run spec to a file on disk.
+///
+/// **What this export is not.** The payload is the checkpoint's state as the training backend
+/// reads it back, because that is the whole of what [`TrainBackend`] offers today. Nothing has
+/// folded the multi-branch training blocks into plain convolutions and nothing has quantised
+/// anything, so the metadata says so: `fused = false`, `precision = f32`. A Live artefact must be
+/// folded (`mocap-burn`'s SPEC owns the folding, and `Export::validate` refuses an unfolded Live
+/// export), so `--mode live` is refused here rather than mislabelled: it needs
+/// `BurnTrainer::export_weights() -> FoldedWeights` in `mocap-burn` first.
+pub fn export(
+    spec_path: &std::path::Path,
+    which: &str,
+    tier: Tier,
+    lookahead: usize,
+    out: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Refused before the dataset is opened: an unfoldable tier is a property of the request.
+    export_is_possible(tier, lookahead)?;
+    let Prepared {
+        spec,
+        base,
+        mut backend,
+        ..
+    } = prepare(spec_path)?;
+    let key = format!("{}/{which}.ckpt", spec.run_name);
+    let store = LocalStore::new(&base.checkpoints_dir);
+    let ck = Checkpoint::decode(
+        &store
+            .get(&key)
+            .map_err(|e| format!("checkpoint {key}: {e}"))?,
+    )?;
+    // Round-tripping the state through the backend is the one check available here that the
+    // checkpoint actually fits the model this run spec describes.
+    backend.load_state(&ck.state)?;
+    let weights = backend.save_state()?;
+    let size = spec.model.input_size;
+    let meta = ExportMeta {
+        model: spec.run_name.clone(),
+        backbone: spec.model.backbone.clone(),
+        tier,
+        precision: Precision::F32,
+        epoch: 0,
+        input: [1, 3, size, size],
+        max_boxes: spec.max_faces,
+        box_param: spec.box_param.clone(),
+        fused: false,
+        lookahead,
+    }
+    .at_checkpoint(&ck);
+    let path = destination(out, &meta);
+    let bytes = Export::new(meta, weights)?.encode()?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, &bytes)?;
+    println!(
+        "exported {key} (epoch {}) to {} ({} bytes, unfused f32)",
+        ck.epoch,
+        path.display(),
+        bytes.len()
+    );
+    Ok(())
+}
+
+/// Whether this crate can produce the requested artefact at all.
+///
+/// Separated out so the refusal is testable without a dataset, a config or a checkpoint.
+fn export_is_possible(tier: Tier, lookahead: usize) -> Result<(), String> {
+    match tier {
+        Tier::Live => Err(
+            "a Live export must have its multi-branch blocks folded into plain convolutions, \
+             and nothing here can fold them: that needs `BurnTrainer::export_weights()` in \
+             mocap-burn (its SPEC owns re-parameterisation). Export `--mode transfer` instead."
+                .into(),
+        ),
+        // `ExportMeta::lookahead` describes a causal, frame-wise Live model. Transfer sees the
+        // whole clip, so a lookahead there is a sign the mode is wrong, not a tunable.
+        Tier::Transfer if lookahead != 0 => Err(format!(
+            "--lookahead {lookahead} is meaningless for a Transfer export, which sees the whole \
+             clip; lookahead belongs to `--mode live`"
+        )),
+        Tier::Transfer => Ok(()),
+    }
+}
+
+/// `--out` may name a file or a directory; a directory gets the conventional file name.
+fn destination(out: &std::path::Path, meta: &ExportMeta) -> PathBuf {
+    if out.is_dir() {
+        out.join(meta.file_name())
+    } else {
+        out.to_path_buf()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_live_export_is_refused_until_mocap_burn_can_fold() {
+        let e = export_is_possible(Tier::Live, 0).expect_err("live needs folding");
+        assert!(e.contains("export_weights"), "{e}");
+        assert!(e.contains("fold"), "{e}");
+    }
+
+    #[test]
+    fn a_transfer_export_rejects_a_lookahead() {
+        export_is_possible(Tier::Transfer, 0).expect("no lookahead is the transfer case");
+        let e = export_is_possible(Tier::Transfer, 2).expect_err("transfer has no lookahead");
+        assert!(e.contains("whole clip"), "{e}");
+    }
+
+    #[test]
+    fn a_directory_destination_takes_the_conventional_file_name() {
+        let meta = ExportMeta {
+            model: "face-detector".into(),
+            backbone: "yolo".into(),
+            tier: Tier::Transfer,
+            precision: Precision::F32,
+            epoch: 7,
+            input: [1, 3, 224, 224],
+            max_boxes: 5,
+            box_param: "center_size".into(),
+            fused: false,
+            lookahead: 0,
+        };
+        assert_eq!(meta.file_name(), "face-detector.transfer-f32.mexp");
+        let dir = std::env::temp_dir();
+        assert_eq!(destination(&dir, &meta), dir.join(meta.file_name()));
+        let file = dir.join("explicit.mexp");
+        assert_eq!(destination(&file, &meta), file);
+    }
 }

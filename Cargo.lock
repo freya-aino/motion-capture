@@ -3935,6 +3935,7 @@ dependencies = [
  "mocap-nn",
  "mocap-physics",
  "mocap-retarget",
+ "mocap-rig",
  "mocap-rl",
  "mocap-style",
  "mocap-train",

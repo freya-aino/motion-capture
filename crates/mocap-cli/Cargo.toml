@@ -21,6 +21,7 @@ mocap-rl.workspace = true
 mocap-style.workspace = true
 mocap-retarget.workspace = true
 mocap-daemon.workspace = true
+mocap-rig.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
