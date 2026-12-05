@@ -13,8 +13,8 @@
 use mocap_core::math::{EulerOrder, Quat, Vec3, add, distance, length, scale, sub};
 use mocap_core::stream::{Frame, JointMeasurement, Measurement, Space, Subject, Transform};
 use mocap_core::topology;
-use mocap_rig::kinematics::{fk, local_from_world};
 use mocap_rig::Rig;
+use mocap_rig::kinematics::{fk, local_from_world};
 use std::fmt::Write as _;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -22,7 +22,11 @@ pub enum BvhError {
     #[error("line {line}: {message}")]
     Parse { line: usize, message: String },
     #[error("frame {frame} has {got} values, expected {want}")]
-    FrameWidth { frame: usize, got: usize, want: usize },
+    FrameWidth {
+        frame: usize,
+        got: usize,
+        want: usize,
+    },
     #[error("no joint maps to the canonical pelvis (looked for hips/pelvis)")]
     NoRoot,
 }
@@ -59,7 +63,10 @@ impl Channel {
     }
 
     fn is_rotation(self) -> bool {
-        matches!(self, Channel::Xrotation | Channel::Yrotation | Channel::Zrotation)
+        matches!(
+            self,
+            Channel::Xrotation | Channel::Yrotation | Channel::Zrotation
+        )
     }
 }
 
@@ -96,7 +103,10 @@ impl<'a> Tokens<'a> {
     }
 
     fn line(&self) -> usize {
-        self.items.get(self.pos).or(self.items.last()).map_or(0, |t| t.0)
+        self.items
+            .get(self.pos)
+            .or(self.items.last())
+            .map_or(0, |t| t.0)
     }
 
     fn err<T>(&self, message: impl Into<String>) -> Result<T, BvhError> {
@@ -175,7 +185,11 @@ impl Bvh {
         })
     }
 
-    fn joint(t: &mut Tokens, joints: &mut Vec<BvhJoint>, parent: Option<usize>) -> Result<(), BvhError> {
+    fn joint(
+        t: &mut Tokens,
+        joints: &mut Vec<BvhJoint>,
+        parent: Option<usize>,
+    ) -> Result<(), BvhError> {
         let name = t.next()?.to_string();
         t.expect("{")?;
         t.expect("OFFSET")?;
@@ -194,7 +208,8 @@ impl Bvh {
                     let n = t.number()? as usize;
                     for _ in 0..n {
                         let c = t.next()?;
-                        let ch = Channel::parse(c).map_or_else(|| t.err(format!("unknown channel '{c}'")), Ok)?;
+                        let ch = Channel::parse(c)
+                            .map_or_else(|| t.err(format!("unknown channel '{c}'")), Ok)?;
                         joints[me].channels.push(ch);
                     }
                 }
@@ -252,7 +267,11 @@ impl Bvh {
     pub fn world(&self, f: Option<usize>) -> Vec<(Quat, Vec3)> {
         let local = match f {
             Some(f) => self.local(f),
-            None => self.joints.iter().map(|j| (Quat::IDENTITY, j.offset)).collect(),
+            None => self
+                .joints
+                .iter()
+                .map(|j| (Quat::IDENTITY, j.offset))
+                .collect(),
         };
         let mut w: Vec<(Quat, Vec3)> = Vec::with_capacity(local.len());
         for (i, j) in self.joints.iter().enumerate() {
@@ -281,7 +300,11 @@ fn normalise(name: &str) -> String {
 /// Name aliases per canonical bone, most specific first.
 fn aliases(canonical: &str) -> Vec<String> {
     let side = |s: &str| -> (&str, &str, &str) {
-        if s == "l" { ("left", "l", "L") } else { ("right", "r", "R") }
+        if s == "l" {
+            ("left", "l", "L")
+        } else {
+            ("right", "r", "R")
+        }
     };
     let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     match canonical {
@@ -438,8 +461,12 @@ pub fn import(rig: &Rig, bvh: &Bvh, opts: &ImportOptions) -> Result<Import, BvhE
     let hips = mapping.joints[0].ok_or(BvhError::NoRoot)?;
     let rest = bvh.world(None);
     let height = {
-        let ys = rest.iter().map(|(_, p)| if opts.z_up { p[2] } else { p[1] });
-        let (lo, hi) = ys.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), y| (a.min(y), b.max(y)));
+        let ys = rest
+            .iter()
+            .map(|(_, p)| if opts.z_up { p[2] } else { p[1] });
+        let (lo, hi) = ys.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), y| {
+            (a.min(y), b.max(y))
+        });
         hi - lo
     };
     let unit = opts.unit_scale.unwrap_or_else(|| guess_unit(height));
@@ -468,9 +495,12 @@ pub fn import(rig: &Rig, bvh: &Bvh, opts: &ImportOptions) -> Result<Import, BvhE
         let target = direction_child(rig, c)
             .and_then(|k| mapping.joints[k].map(|bk| (rw.heads[k], rest_pos[bk])))
             .or_else(|| {
-                bvh.joints[b]
-                    .end_site
-                    .map(|e| (rw.tail(rig, c), add(rest_pos[b], scale(conv.rotate(e), unit))))
+                bvh.joints[b].end_site.map(|e| {
+                    (
+                        rw.tail(rig, c),
+                        add(rest_pos[b], scale(conv.rotate(e), unit)),
+                    )
+                })
             });
         align[c] = match target {
             Some((canon_end, src_end)) => {
@@ -489,15 +519,21 @@ pub fn import(rig: &Rig, bvh: &Bvh, opts: &ImportOptions) -> Result<Import, BvhE
 
     // Root: the source hip position scaled by the ratio of hip heights above the lowest point
     // (joints and end sites), so a different-sized performer stays on the ground.
-    let lowest = |pts: &mut dyn Iterator<Item = Vec3>| pts.map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let lowest =
+        |pts: &mut dyn Iterator<Item = Vec3>| pts.map(|p| p[1]).fold(f32::INFINITY, f32::min);
     let src_ends = bvh.joints.iter().enumerate().filter_map(|(i, j)| {
-        j.end_site.map(|e| add(rest_pos[i], scale(conv.rotate(e), unit)))
+        j.end_site
+            .map(|e| add(rest_pos[i], scale(conv.rotate(e), unit)))
     });
     let src_low = lowest(&mut rest_pos.iter().copied().chain(src_ends));
     let canon_low = lowest(&mut (0..rig.len()).flat_map(|j| [rw.heads[j], rw.tail(rig, j)]));
     let src_hip_h = rest_pos[hips][1] - src_low;
     let canon_hip_h = rw.heads[0][1] - canon_low;
-    let ratio = if src_hip_h > 1e-3 { canon_hip_h / src_hip_h } else { 1.0 };
+    let ratio = if src_hip_h > 1e-3 {
+        canon_hip_h / src_hip_h
+    } else {
+        1.0
+    };
 
     let unmapped: Vec<String> = rig
         .joints
@@ -512,7 +548,9 @@ pub fn import(rig: &Rig, bvh: &Bvh, opts: &ImportOptions) -> Result<Import, BvhE
         let w = bvh.world(Some(f));
         for c in 0..rig.len() {
             world[c] = match mapping.joints[c] {
-                Some(b) => (conv * w[b].0 * conv.inverse()) * align[c] * rig.joints[c].rest_rotation,
+                Some(b) => {
+                    (conv * w[b].0 * conv.inverse()) * align[c] * rig.joints[c].rest_rotation
+                }
                 // Unmapped bones keep their rest orientation relative to the parent.
                 None => {
                     let parent = rig.joints[c].parent.map_or(Quat::IDENTITY, |p| world[p]);
@@ -524,7 +562,11 @@ pub fn import(rig: &Rig, bvh: &Bvh, opts: &ImportOptions) -> Result<Import, BvhE
         let root = scale(hip, ratio);
         let pose = local_from_world(rig, &world, root);
         let posed = fk(rig, &pose);
-        let mut frame = Frame::new(opts.session_id.clone(), f as u64, f as f64 * bvh.frame_time as f64);
+        let mut frame = Frame::new(
+            opts.session_id.clone(),
+            f as u64,
+            f as f64 * bvh.frame_time as f64,
+        );
         frame.set_mode(mocap_core::mode::Mode::Transfer, "bvh");
         let mut s = Subject::new(opts.track_id);
         s.body = Some(mocap_core::stream::BodyObservation {
@@ -573,17 +615,28 @@ pub fn export(rig: &Rig, poses: &[mocap_core::pose::Pose], frame_time: f32) -> S
             Some(p) => sub(rest.heads[j], rest.heads[p]),
             None => rest.heads[j],
         };
-        let kw = if joint.parent.is_none() { "ROOT" } else { "JOINT" };
+        let kw = if joint.parent.is_none() {
+            "ROOT"
+        } else {
+            "JOINT"
+        };
         let _ = writeln!(s, "{ind}{kw} {}\n{ind}{{", joint.name);
         let _ = writeln!(s, "{ind}  OFFSET {} {} {}", off[0], off[1], off[2]);
         if joint.parent.is_none() {
-            let _ = writeln!(s, "{ind}  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation");
+            let _ = writeln!(
+                s,
+                "{ind}  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation"
+            );
         } else {
             let _ = writeln!(s, "{ind}  CHANNELS 3 Zrotation Xrotation Yrotation");
         }
         if joint.children.is_empty() {
             let tail = sub(rest.tail(rig, j), rest.heads[j]);
-            let _ = writeln!(s, "{ind}  End Site\n{ind}  {{\n{ind}    OFFSET {} {} {}\n{ind}  }}", tail[0], tail[1], tail[2]);
+            let _ = writeln!(
+                s,
+                "{ind}  End Site\n{ind}  {{\n{ind}    OFFSET {} {} {}\n{ind}  }}",
+                tail[0], tail[1], tail[2]
+            );
         }
         for &c in &joint.children {
             write_joint(s, rig, rest, c, depth + 1);
@@ -602,7 +655,12 @@ pub fn export(rig: &Rig, poses: &[mocap_core::pose::Pose], frame_time: f32) -> S
         walk(rig, 0, &mut v);
         v
     };
-    let _ = writeln!(s, "MOTION\nFrames: {}\nFrame Time: {}", poses.len(), frame_time);
+    let _ = writeln!(
+        s,
+        "MOTION\nFrames: {}\nFrame Time: {}",
+        poses.len(),
+        frame_time
+    );
     for p in poses {
         let w = fk(rig, p);
         let mut row: Vec<String> = Vec::with_capacity(3 + 3 * rig.len());
@@ -610,7 +668,9 @@ pub fn export(rig: &Rig, poses: &[mocap_core::pose::Pose], frame_time: f32) -> S
             // BVH local rotation: delta of this joint relative to the rest, in the parent's
             // rest-aligned frame (BVH rest rotations are identity).
             let d = w.delta(rig, j);
-            let pd = rig.joints[j].parent.map_or(Quat::IDENTITY, |par| w.delta(rig, par));
+            let pd = rig.joints[j]
+                .parent
+                .map_or(Quat::IDENTITY, |par| w.delta(rig, par));
             let local = pd.inverse() * d;
             // ZXY channels compose as Rz * Rx * Ry = from_euler(YXZ).
             let e = local.to_euler(EulerOrder::YXZ);
@@ -697,9 +757,15 @@ Frame Time: 0.0333333
     #[test]
     fn reports_parse_errors_with_lines() {
         let bad = TINY.replace("OFFSET 10 0 0", "OFFSET 10 zero 0");
-        assert!(matches!(Bvh::parse(&bad), Err(BvhError::Parse { line: 8, .. })));
+        assert!(matches!(
+            Bvh::parse(&bad),
+            Err(BvhError::Parse { line: 8, .. })
+        ));
         let short = TINY.replace("5 90 0 0 90 0 0 0 0 0 0 0", "5 90 0");
-        assert!(matches!(Bvh::parse(&short), Err(BvhError::FrameWidth { .. })));
+        assert!(matches!(
+            Bvh::parse(&short),
+            Err(BvhError::FrameWidth { .. })
+        ));
     }
 
     #[test]
@@ -726,7 +792,8 @@ Frame Time: 0.0333333
                 let mut p = rest_pose(rig);
                 let a = i as f32 * 0.2;
                 p.rotations[rig.idx("forearm_l")] = Quat::from_axis_angle([1.0, 0.0, 0.0], a + 0.3);
-                p.rotations[rig.idx("upper_arm_r")] = Quat::from_euler(EulerOrder::XYZ, [0.4, -a, 0.2]);
+                p.rotations[rig.idx("upper_arm_r")] =
+                    Quat::from_euler(EulerOrder::XYZ, [0.4, -a, 0.2]);
                 p.rotations[rig.idx("thigh_l")] = Quat::from_axis_angle([1.0, 0.0, 0.0], -a);
                 p.rotations[rig.idx("index_2_r")] = Quat::from_axis_angle([1.0, 0.0, 0.0], a);
                 p.rotations[0] = Quat::from_axis_angle([0.0, 1.0, 0.0], a);
@@ -751,8 +818,16 @@ Frame Time: 0.0333333
             let w = fk(&rig, p);
             for j in &f.subjects[0].body.as_ref().unwrap().joints {
                 let c = j.joint_id as usize;
-                assert!(distance(j.position.unwrap(), w.heads[c]) < 2e-3, "{}", rig.joints[c].name);
-                assert!(Quat(j.rotation.unwrap()).angle_to(p.rotations[c]) < 5e-3, "{}", rig.joints[c].name);
+                assert!(
+                    distance(j.position.unwrap(), w.heads[c]) < 2e-3,
+                    "{}",
+                    rig.joints[c].name
+                );
+                assert!(
+                    Quat(j.rotation.unwrap()).angle_to(p.rotations[c]) < 5e-3,
+                    "{}",
+                    rig.joints[c].name
+                );
             }
         }
     }
@@ -805,10 +880,22 @@ Frame Time: 0.04
         assert!(imp.mapping.mapped() >= 19);
         // Frame 0 is the source T-pose: arms horizontal on the canonical rig, left arm on +X.
         let f0 = &imp.frames[0].subjects[0].body.as_ref().unwrap().joints;
-        let pos = |js: &[JointMeasurement], n: &str| js.iter().find(|j| j.joint_id as usize == rig.idx(n)).unwrap().position.unwrap();
+        let pos = |js: &[JointMeasurement], n: &str| {
+            js.iter()
+                .find(|j| j.joint_id as usize == rig.idx(n))
+                .unwrap()
+                .position
+                .unwrap()
+        };
         let (sh, hand) = (pos(f0, "upper_arm_l"), pos(f0, "hand_l"));
-        assert!(hand[0] > sh[0] + 0.4, "left arm must point to +X: {sh:?} {hand:?}");
-        assert!((hand[1] - sh[1]).abs() < 0.05, "T-pose arm must be horizontal");
+        assert!(
+            hand[0] > sh[0] + 0.4,
+            "left arm must point to +X: {sh:?} {hand:?}"
+        );
+        assert!(
+            (hand[1] - sh[1]).abs() < 0.05,
+            "T-pose arm must be horizontal"
+        );
         // Feet stay on the ground at rest; toes point forward (+Z).
         let (ankle, toe) = (pos(f0, "foot_l"), pos(f0, "toe_l"));
         assert!(toe[2] > ankle[2]);
@@ -816,6 +903,9 @@ Frame Time: 0.04
         let f1 = &imp.frames[1].subjects[0].body.as_ref().unwrap().joints;
         let elbow = pos(f1, "forearm_l");
         let hand1 = pos(f1, "hand_l");
-        assert!((hand1[0] - elbow[0]).abs() < 0.05, "forearm should be perpendicular after bending");
+        assert!(
+            (hand1[0] - elbow[0]).abs() < 0.05,
+            "forearm should be perpendicular after bending"
+        );
     }
 }

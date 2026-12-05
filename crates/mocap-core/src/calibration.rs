@@ -48,7 +48,10 @@ impl CameraCalibration {
         let pose = Rigid::from(&self.world_from_camera);
         let dir_cam = [(pixel[0] - k.cx) / k.fx, (pixel[1] - k.cy) / k.fy, 1.0];
         let tip = pose.apply(dir_cam);
-        Some((pose.translation, crate::math::normalize(sub(tip, pose.translation))))
+        Some((
+            pose.translation,
+            crate::math::normalize(sub(tip, pose.translation)),
+        ))
     }
 }
 

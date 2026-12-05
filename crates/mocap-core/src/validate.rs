@@ -409,14 +409,22 @@ mod tests {
     #[test]
     fn rejects_duplicate_joints_and_tracks() {
         let mut f = frame_with(good_joint());
-        f.subjects[0].body.as_mut().unwrap().joints.push(good_joint());
+        f.subjects[0]
+            .body
+            .as_mut()
+            .unwrap()
+            .joints
+            .push(good_joint());
         assert!(matches!(
             validate_frame(&f, None),
             Err(ValidationError::DuplicateJoint { .. })
         ));
         let mut f = frame_with(good_joint());
         f.subjects.push(f.subjects[0].clone());
-        assert_eq!(validate_frame(&f, None), Err(ValidationError::DuplicateTrack(1)));
+        assert_eq!(
+            validate_frame(&f, None),
+            Err(ValidationError::DuplicateTrack(1))
+        );
     }
 
     #[test]

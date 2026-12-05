@@ -10,11 +10,11 @@ use mocap_burn::trainer::{BurnTrainer, TrainerConfig};
 use mocap_core::config::Config;
 use mocap_data::WeightMap;
 use mocap_data::augment::Augment;
+use mocap_data::batch::DataLoader;
 use mocap_data::dataset::split_indices;
 use mocap_data::transform::{Preprocess, Preprocessed};
 use mocap_data::wider_face::WiderFace;
 use mocap_data::{Dataset, LocalStore, ObjectStore, Subset};
-use mocap_data::batch::DataLoader;
 use mocap_train::backend::TrainBackend;
 use mocap_train::checkpoint::Checkpoint;
 use mocap_train::eval::{DetectionMetrics, evaluate_batch};
@@ -308,7 +308,11 @@ pub fn eval(spec_path: &std::path::Path, which: &str) -> Result<(), Box<dyn std:
     } = prepare(spec_path)?;
     let key = format!("{}/{which}.ckpt", spec.run_name);
     let store = LocalStore::new(&base.checkpoints_dir);
-    let ck = Checkpoint::decode(&store.get(&key).map_err(|e| format!("checkpoint {key}: {e}"))?)?;
+    let ck = Checkpoint::decode(
+        &store
+            .get(&key)
+            .map_err(|e| format!("checkpoint {key}: {e}"))?,
+    )?;
     backend.load_state(&ck.state)?;
     let val = Subset::new(&full, parts[1].clone());
     let mut loader = DataLoader::new(&val, spec.batch_size);

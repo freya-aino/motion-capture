@@ -266,7 +266,8 @@ impl Frame {
             Mode::Transfer => "transfer",
             Mode::Live => "live",
         };
-        self.metadata.insert(keys::MODE.into(), Value::Text(m.into()));
+        self.metadata
+            .insert(keys::MODE.into(), Value::Text(m.into()));
         self.metadata
             .insert(keys::TIER.into(), Value::Text(tier.into()));
     }
@@ -286,7 +287,11 @@ impl Frame {
 }
 
 /// Convenience: a world-space 3D joint with full confidence.
-pub fn world_joint(joint_id: u16, position: Option<Vec3>, rotation: Option<Quat>) -> JointMeasurement {
+pub fn world_joint(
+    joint_id: u16,
+    position: Option<Vec3>,
+    rotation: Option<Quat>,
+) -> JointMeasurement {
     JointMeasurement {
         joint_id,
         position,

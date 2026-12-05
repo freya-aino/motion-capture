@@ -57,7 +57,11 @@ impl Limits {
     /// The same limits shrunk towards zero by `ratio` (soft limits).
     pub fn scaled(&self, ratio: f32) -> Limits {
         let s = |r: [f32; 2]| {
-            if unlimited(r) { r } else { [r[0] * ratio, r[1] * ratio] }
+            if unlimited(r) {
+                r
+            } else {
+                [r[0] * ratio, r[1] * ratio]
+            }
         };
         Limits::new(s(self.x), s(self.z), s(self.twist))
     }
@@ -115,7 +119,9 @@ mod tests {
         let l = Limits::new([0.0, 1.0], [-0.2, 0.2], [-0.5, 0.5]);
         let q = compose([1.5, 0.1, -0.9]);
         let c = decompose(l.clamp(q));
-        assert!((c[0] - 1.0).abs() < 1e-4 && (c[1] - 0.1).abs() < 1e-4 && (c[2] + 0.5).abs() < 1e-4);
+        assert!(
+            (c[0] - 1.0).abs() < 1e-4 && (c[1] - 0.1).abs() < 1e-4 && (c[2] + 0.5).abs() < 1e-4
+        );
         assert!(l.contains(l.clamp(q)));
         assert!((l.excess(q) - 0.5).abs() < 1e-3);
     }

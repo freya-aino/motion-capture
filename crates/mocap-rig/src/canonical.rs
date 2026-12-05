@@ -105,10 +105,7 @@ fn mapping(rig: &Rig, skeleton: &str) -> Vec<Option<(usize, Point)>> {
     if skeleton == topology::CANONICAL_BODY {
         return (0..rig.len()).map(|j| Some((j, Point::Head))).collect();
     }
-    t.names
-        .iter()
-        .map(|n| map_name(rig, n))
-        .collect()
+    t.names.iter().map(|n| map_name(rig, n)).collect()
 }
 
 fn hand_point(rig: &Rig, side: &str, name: &str) -> Option<(usize, Point)> {
@@ -163,7 +160,11 @@ fn world_space(space: &Space) -> bool {
     matches!(space, Space::World)
 }
 
-fn push_targets(out: &mut Vec<Target>, map: &[Option<(usize, Point)>], joints: &[JointMeasurement]) {
+fn push_targets(
+    out: &mut Vec<Target>,
+    map: &[Option<(usize, Point)>],
+    joints: &[JointMeasurement],
+) {
     for j in joints {
         if let (Some(Some((joint, point))), Some(p)) = (map.get(j.joint_id as usize), j.position)
             && j.confidence > 0.0
@@ -219,7 +220,11 @@ pub fn measure(rig: &Rig, frame: &Frame, subject: &Subject) -> Result<Measured, 
     }
     if let Some(r) = &subject.root {
         any = true;
-        m.root = Some((r.value.position, Quat(r.value.rotation).normalized(), r.confidence));
+        m.root = Some((
+            r.value.position,
+            Quat(r.value.rotation).normalized(),
+            r.confidence,
+        ));
     }
     if let Some(f) = &subject.face {
         if let Some(h) = &f.head_pose {
@@ -238,8 +243,11 @@ pub fn measure(rig: &Rig, frame: &Frame, subject: &Subject) -> Result<Measured, 
         return Err(CanonicalError::NotWorldSpace(subject.track_id));
     }
     // Strongest measurement per (joint, point) wins.
-    m.targets
-        .sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
+    m.targets.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut seen: Vec<(usize, Point)> = vec![];
     m.targets.retain(|t| {
         if seen.contains(&(t.joint, t.point)) {
@@ -254,7 +262,9 @@ pub fn measure(rig: &Rig, frame: &Frame, subject: &Subject) -> Result<Measured, 
 
 impl Measured {
     fn target(&self, joint: usize, point: Point) -> Option<&Target> {
-        self.targets.iter().find(|t| t.joint == joint && t.point == point)
+        self.targets
+            .iter()
+            .find(|t| t.joint == joint && t.point == point)
     }
 
     fn head_of(&self, joint: usize) -> Option<&Target> {
@@ -286,9 +296,8 @@ impl Bones {
         let s = ["l", "r"];
         let i = |n: &str| rig.idx(n);
         let per = |p: &str| [i(&format!("{p}_l")), i(&format!("{p}_r"))];
-        let digits = s.map(|side| {
-            topology::DIGITS.map(|d| [1, 2, 3].map(|k| i(&format!("{d}_{k}_{side}"))))
-        });
+        let digits = s
+            .map(|side| topology::DIGITS.map(|d| [1, 2, 3].map(|k| i(&format!("{d}_{k}_{side}")))));
         let heel_marker = s.map(|side| {
             rig.markers
                 .iter()
@@ -322,7 +331,10 @@ impl Bones {
 
     /// World positions of the (heel, toe tip) pivots of foot `k`.
     fn pivots(&self, rig: &Rig, w: &WorldPose, k: usize) -> [Vec3; 2] {
-        [marker_position(rig, w, self.heel_marker[k]), w.tail(rig, self.toe[k])]
+        [
+            marker_position(rig, w, self.heel_marker[k]),
+            w.tail(rig, self.toe[k]),
+        ]
     }
 
     /// Pivot positions in the foot bone frame (relative to the ankle).
@@ -370,16 +382,15 @@ fn root_from_hips(rig: &Rig, b: &Bones, m: &Measured, pelvis_world: Quat) -> Opt
     // Pelvis head relative to the hip midpoint, in the pelvis frame at rest.
     let rest = fk(rig, &rest_pose(rig));
     let rest_mid = scale(add(rest.heads[b.thigh[0]], rest.heads[b.thigh[1]]), 0.5);
-    let off = rig.joints[0].rest_rotation.inverse().rotate(sub(rest.heads[0], rest_mid));
+    let off = rig.joints[0]
+        .rest_rotation
+        .inverse()
+        .rotate(sub(rest.heads[0], rest_mid));
     Some(add(mid, pelvis_world.rotate(off)))
 }
 
 /// Palm or foot orientation from three measured points: rest frame onto measured frame.
-fn orientation_from_points(
-    rest: [Vec3; 3],
-    now: [Vec3; 3],
-    rest_rotation: Quat,
-) -> Option<Quat> {
+fn orientation_from_points(rest: [Vec3; 3], now: [Vec3; 3], rest_rotation: Quat) -> Option<Quat> {
     let frame = |p: [Vec3; 3]| -> Option<(Vec3, Vec3)> {
         let u = sub(p[1], p[0]);
         let n = cross(u, sub(p[2], p[0]));
@@ -414,7 +425,9 @@ fn analytic_pass(
     // Pelvis orientation and root position.
     let pelvis_rot = match (m.root, m.rotations[0]) {
         (Some((_, q, c)), _) if c >= opts.rotation_confidence => Some((q, c)),
-        (_, Some((q, c))) if c >= opts.rotation_confidence => Some((rig.joints[0].rest_rotation * q, c)),
+        (_, Some((q, c))) if c >= opts.rotation_confidence => {
+            Some((rig.joints[0].rest_rotation * q, c))
+        }
         _ => pelvis_from_positions(rig, b, m),
     };
     if let Some((q, c)) = pelvis_rot {
@@ -435,7 +448,15 @@ fn analytic_pass(
 
     // Spine and neck towards the head joint; then the head orientation.
     if let Some(t) = m.head_of(b.head) {
-        ik::spine_chain(rig, pose, w, &b.spine_chain, &SPINE_STIFFNESS, t.position, t.confidence);
+        ik::spine_chain(
+            rig,
+            pose,
+            w,
+            &b.spine_chain,
+            &SPINE_STIFFNESS,
+            t.position,
+            t.confidence,
+        );
     }
     if m.rotations[b.head].is_none_or(|(_, c)| c < opts.rotation_confidence)
         && let Some((q, c)) = m.head
@@ -447,14 +468,24 @@ fn analytic_pass(
         // Arm: wrist target, elbow as the pole.
         if let Some(t) = m.head_of(b.hand[k]) {
             let pole = m.head_of(b.forearm[k]).map(|e| e.position);
-            ik::two_bone(rig, pose, w, b.upper_arm[k], b.forearm[k], t.position, pole, t.confidence);
+            ik::two_bone(
+                rig,
+                pose,
+                w,
+                b.upper_arm[k],
+                b.forearm[k],
+                t.position,
+                pole,
+                t.confidence,
+            );
         }
-        let digit_points = |d: usize| {
-            m.head_of(b.digits[k][d][0]).map(|t| t.position)
-        };
+        let digit_points = |d: usize| m.head_of(b.digits[k][d][0]).map(|t| t.position);
         if m.rotations[b.hand[k]].is_none_or(|(_, c)| c < opts.rotation_confidence)
-            && let (Some(wrist), Some(index), Some(pinky)) =
-                (m.head_of(b.hand[k]).map(|t| t.position), digit_points(1), digit_points(4))
+            && let (Some(wrist), Some(index), Some(pinky)) = (
+                m.head_of(b.hand[k]).map(|t| t.position),
+                digit_points(1),
+                digit_points(4),
+            )
         {
             let rest = fk(rig, &rest_pose(rig));
             let r = [
@@ -462,7 +493,11 @@ fn analytic_pass(
                 rest.heads[b.digits[k][1][0]],
                 rest.heads[b.digits[k][4][0]],
             ];
-            if let Some(q) = orientation_from_points(r, [wrist, index, pinky], rig.joints[b.hand[k]].rest_rotation) {
+            if let Some(q) = orientation_from_points(
+                r,
+                [wrist, index, pinky],
+                rig.joints[b.hand[k]].rest_rotation,
+            ) {
                 ik::set_world_rotation(rig, pose, w, b.hand[k], q, 1.0);
             }
         }
@@ -474,7 +509,8 @@ fn analytic_pass(
 
         // Leg: ankle target (locked pivots win), knee as the pole, then the foot.
         // A confident measured foot rotation was already applied by FK above.
-        let foot_rot = if m.rotations[b.foot[k]].is_some_and(|(_, c)| c >= opts.rotation_confidence) {
+        let foot_rot = if m.rotations[b.foot[k]].is_some_and(|(_, c)| c >= opts.rotation_confidence)
+        {
             None
         } else {
             let heel = m.target(b.foot[k], Point::Local(rig.markers[b.heel_marker[k]].local));
@@ -488,8 +524,12 @@ fn analytic_pass(
                         rest.tail(rig, b.toe[k]),
                         rest.heads[b.foot[k]],
                     ];
-                    orientation_from_points(r, [h.position, t.position, a.position], rig.joints[b.foot[k]].rest_rotation)
-                        .map(|q| (q, h.confidence.min(t.confidence)))
+                    orientation_from_points(
+                        r,
+                        [h.position, t.position, a.position],
+                        rig.joints[b.foot[k]].rest_rotation,
+                    )
+                    .map(|q| (q, h.confidence.min(t.confidence)))
                 }
                 _ => None,
             }
@@ -513,7 +553,9 @@ fn analytic_pass(
         // Keep the foot's orientation (measured, else as it was) so locked pivots stay put.
         match foot_rot {
             Some((q, c)) => ik::set_world_rotation(rig, pose, w, b.foot[k], q, c),
-            None if !locked.is_empty() => ik::set_world_rotation(rig, pose, w, b.foot[k], current_foot, 1.0),
+            None if !locked.is_empty() => {
+                ik::set_world_rotation(rig, pose, w, b.foot[k], current_foot, 1.0)
+            }
             None => {}
         }
     }
@@ -578,9 +620,15 @@ impl ContactState {
                 };
                 let lock = &mut self.locked[k][p];
                 match lock {
-                    Some(_) if h > opts.release_height || speed > opts.release_speed => *lock = None,
+                    Some(_) if h > opts.release_height || speed > opts.release_speed => {
+                        *lock = None
+                    }
                     None if h < opts.contact_height && speed < opts.contact_speed => {
-                        *lock = Some([pivots[k][p][0], opts.ground_y + b.pivot_rest_height[k][p], pivots[k][p][2]]);
+                        *lock = Some([
+                            pivots[k][p][0],
+                            opts.ground_y + b.pivot_rest_height[k][p],
+                            pivots[k][p][2],
+                        ]);
                     }
                     _ => {}
                 }
@@ -606,7 +654,13 @@ impl ContactState {
     }
 }
 
-fn pose_frame(rig: &Rig, track_id: u64, m: &Measured, pose: Pose, contacts: Vec<Contact>) -> PoseFrame {
+fn pose_frame(
+    rig: &Rig,
+    track_id: u64,
+    m: &Measured,
+    pose: Pose,
+    contacts: Vec<Contact>,
+) -> PoseFrame {
     PoseFrame {
         track_id,
         frame_index: m.frame_index,
@@ -667,9 +721,19 @@ impl LiveSolver {
             contacts: ContactState::default(),
         });
         let mut pose = track.pose.clone();
-        analytic_pass(rig, &self.bones, &self.options, m, &mut pose, &mut self.world, &track.contacts.locked);
+        analytic_pass(
+            rig,
+            &self.bones,
+            &self.options,
+            m,
+            &mut pose,
+            &mut self.world,
+            &track.contacts.locked,
+        );
         let pivots = [0, 1].map(|k| self.bones.pivots(rig, &self.world, k));
-        track.contacts.update(&self.bones, &self.options, m.timestamp, pivots);
+        track
+            .contacts
+            .update(&self.bones, &self.options, m.timestamp, pivots);
         track.pose.clone_from(&pose);
         pose_frame(rig, track_id, m, pose, track.contacts.contacts())
     }
@@ -693,7 +757,11 @@ fn smooth_series(values: &[Option<(Vec3, f32)>], sigma: f32) -> Vec<Option<(Vec3
         if (0..n).contains(&j) {
             return values[j as usize];
         }
-        let (edge, mirror) = if j < 0 { (0, -j) } else { (n - 1, 2 * (n - 1) - j) };
+        let (edge, mirror) = if j < 0 {
+            (0, -j)
+        } else {
+            (n - 1, 2 * (n - 1) - j)
+        };
         let (e, ce) = values[edge as usize]?;
         let (m, cm) = values[mirror.clamp(0, n - 1) as usize]?;
         Some((sub(scale(e, 2.0), m), ce.min(cm)))
@@ -733,7 +801,9 @@ fn smooth_targets(clip: &mut [Measured], sigma: f32) {
         let smoothed = smooth_series(&series, sigma);
         for (m, s) in clip.iter_mut().zip(smoothed) {
             if let (Some(t), Some((p, _))) = (
-                m.targets.iter_mut().find(|t| t.joint == joint && t.point == point),
+                m.targets
+                    .iter_mut()
+                    .find(|t| t.joint == joint && t.point == point),
                 s,
             ) {
                 t.position = p;
@@ -816,7 +886,12 @@ fn tasks_for(rig: &Rig, b: &Bones, m: &Measured, locks: &[[Option<Vec3>; 2]; 2])
 }
 
 /// Transfer-mode canonical solve of one track over a whole clip (non-causal).
-pub fn solve_clip(rig: &Rig, opts: &CanonicalOptions, frames: &[Frame], track_id: u64) -> Vec<PoseFrame> {
+pub fn solve_clip(
+    rig: &Rig,
+    opts: &CanonicalOptions,
+    frames: &[Frame],
+    track_id: u64,
+) -> Vec<PoseFrame> {
     solve_clip_with(rig, opts, frames, track_id, &mut |_, _| true).unwrap_or_default()
 }
 
@@ -859,13 +934,21 @@ pub fn solve_clip_with(
     let mut solver = WholeBody::new(rig);
     let sopts = SolveOptions::transfer();
     let confs: Vec<Vec<f32>> = clip.iter().map(|m| joint_confidence(rig, m)).collect();
-    let tasks: Vec<Vec<Task>> = clip.iter().zip(&locks).map(|(m, l)| tasks_for(rig, &b, m, l)).collect();
+    let tasks: Vec<Vec<Task>> = clip
+        .iter()
+        .zip(&locks)
+        .map(|(m, l)| tasks_for(rig, &b, m, l))
+        .collect();
     let mut result = init.clone();
     let win = opts.window.max(2);
     let step = win.saturating_sub(opts.overlap).max(1);
     let mut start = 0;
     let anchor_conf = vec![1.0; rig.len()];
-    let total = clip.len().saturating_sub(opts.overlap).div_ceil(step).max(1);
+    let total = clip
+        .len()
+        .saturating_sub(opts.overlap)
+        .div_ceil(step)
+        .max(1);
     let mut done = 0;
     loop {
         if !progress(done, total) {
@@ -964,7 +1047,11 @@ pub fn fit_proportions(rig: &Rig, frames: &[Frame], track_id: u64) -> crate::rig
 
 /// Joint positions for a pose, as a canonical55 world-space body observation (for tests,
 /// synthetic sources and BVH import).
-pub fn observe(rig: &Rig, pose: &Pose, with_rotations: bool) -> mocap_core::stream::BodyObservation {
+pub fn observe(
+    rig: &Rig,
+    pose: &Pose,
+    with_rotations: bool,
+) -> mocap_core::stream::BodyObservation {
     let w = fk(rig, pose);
     mocap_core::stream::BodyObservation {
         skeleton_id: topology::CANONICAL_BODY.into(),
@@ -1006,7 +1093,8 @@ mod tests {
                     let th = rig.idx(&format!("thigh_{k}"));
                     let sh = rig.idx(&format!("shin_{k}"));
                     p.rotations[th] = Quat::from_axis_angle([1.0, 0.0, 0.0], -0.4 * s * ph.sin());
-                    p.rotations[sh] = Quat::from_axis_angle([1.0, 0.0, 0.0], 0.3 * (1.0 + (ph + s).sin()));
+                    p.rotations[sh] =
+                        Quat::from_axis_angle([1.0, 0.0, 0.0], 0.3 * (1.0 + (ph + s).sin()));
                 }
                 p.root_position[2] += i as f32 * 0.02;
                 p
@@ -1027,7 +1115,11 @@ mod tests {
             let w1 = fk(&rig, &out[0].pose);
             for j in ["hand_l", "foot_r", "head", "index_3_l"] {
                 let k = rig.idx(j);
-                assert!(distance(w0.heads[k], w1.heads[k]) < 0.02, "{j} off by {}", distance(w0.heads[k], w1.heads[k]));
+                assert!(
+                    distance(w0.heads[k], w1.heads[k]) < 0.02,
+                    "{j} off by {}",
+                    distance(w0.heads[k], w1.heads[k])
+                );
             }
         }
     }
@@ -1046,11 +1138,18 @@ mod tests {
         let (w0, w1) = (fk(&rig, &src), fk(&rig, &out[0].pose));
         for j in ["hand_l", "forearm_l", "foot_r", "shin_r"] {
             let k = rig.idx(j);
-            assert!(distance(w0.heads[k], w1.heads[k]) < 0.02, "{j} off by {}", distance(w0.heads[k], w1.heads[k]));
+            assert!(
+                distance(w0.heads[k], w1.heads[k]) < 0.02,
+                "{j} off by {}",
+                distance(w0.heads[k], w1.heads[k])
+            );
         }
         // Bone lengths are the rig's regardless of the input.
         let ua = rig.idx("upper_arm_l");
-        assert!((distance(w1.heads[ua], w1.heads[rig.idx("forearm_l")]) - rig.joints[ua].length).abs() < 1e-3);
+        assert!(
+            (distance(w1.heads[ua], w1.heads[rig.idx("forearm_l")]) - rig.joints[ua].length).abs()
+                < 1e-3
+        );
     }
 
     #[test]
@@ -1058,7 +1157,14 @@ mod tests {
         let rig = Rig::canonical();
         let mut src = rest_pose(&rig);
         src.rotations[rig.idx("forearm_r")] = Quat::from_axis_angle([1.0, 0.0, 0.0], 0.9);
-        for (k, &j) in [rig.idx("index_1_r"), rig.idx("index_2_r"), rig.idx("index_3_r")].iter().enumerate() {
+        for (k, &j) in [
+            rig.idx("index_1_r"),
+            rig.idx("index_2_r"),
+            rig.idx("index_3_r"),
+        ]
+        .iter()
+        .enumerate()
+        {
             src.rotations[j] = Quat::from_axis_angle([1.0, 0.0, 0.0], [0.5, 0.8, 0.5][k]);
         }
         let w = fk(&rig, &src);
@@ -1085,7 +1191,11 @@ mod tests {
             .enumerate()
             .filter_map(|(i, n)| {
                 hand_point(&rig, "r", n).map(|(j, p)| {
-                    let pos = if p == Point::Tail { w.tail(&rig, j) } else { w.heads[j] };
+                    let pos = if p == Point::Tail {
+                        w.tail(&rig, j)
+                    } else {
+                        w.heads[j]
+                    };
                     mocap_core::stream::world_joint(i as u16, Some(pos), None)
                 })
             })
@@ -1097,14 +1207,21 @@ mod tests {
             space: Space::World,
             joints,
         });
-        s.hands.right = Some(HandObservation { space: Space::World, joints: hand });
+        s.hands.right = Some(HandObservation {
+            space: Space::World,
+            joints: hand,
+        });
         f.subjects.push(s);
         mocap_core::validate::validate_frame(&f, None).unwrap();
         let out = LiveSolver::new(rig.clone(), CanonicalOptions::default()).frame(&f);
         let w1 = fk(&rig, &out[0].pose);
         for j in ["hand_r", "index_3_r", "foot_l"] {
             let k = rig.idx(j);
-            assert!(distance(w.tail(&rig, k), w1.tail(&rig, k)) < 0.03, "{j} off by {}", distance(w.tail(&rig, k), w1.tail(&rig, k)));
+            assert!(
+                distance(w.tail(&rig, k), w1.tail(&rig, k)) < 0.03,
+                "{j} off by {}",
+                distance(w.tail(&rig, k), w1.tail(&rig, k))
+            );
         }
     }
 
@@ -1112,8 +1229,15 @@ mod tests {
     fn image_space_subjects_are_skipped() {
         let rig = Rig::canonical();
         let mut f = frame_of(&rig, 0, &rest_pose(&rig), false);
-        f.subjects[0].body.as_mut().unwrap().space = Space::Image { camera_id: "c".into(), depth_hint: true };
-        assert!(LiveSolver::new(rig, CanonicalOptions::default()).frame(&f).is_empty());
+        f.subjects[0].body.as_mut().unwrap().space = Space::Image {
+            camera_id: "c".into(),
+            depth_hint: true,
+        };
+        assert!(
+            LiveSolver::new(rig, CanonicalOptions::default())
+                .frame(&f)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1131,8 +1255,17 @@ mod tests {
         noisy.root_position[0] += 0.01;
         let out = solver.frame(&frame_of(&rig, 5, &noisy, false));
         let w = fk(&rig, &out[0].pose);
-        let heel = marker_position(&rig, &w, rig.markers.iter().position(|m| m.name == "heel_l").unwrap());
-        let locked = out[0].contacts.iter().find(|c| c.effector == "ik_heel_l").unwrap().position;
+        let heel = marker_position(
+            &rig,
+            &w,
+            rig.markers.iter().position(|m| m.name == "heel_l").unwrap(),
+        );
+        let locked = out[0]
+            .contacts
+            .iter()
+            .find(|c| c.effector == "ik_heel_l")
+            .unwrap()
+            .position;
         assert!(distance([heel[0], 0.0, heel[2]], [locked[0], 0.0, locked[2]]) < 3e-3);
     }
 
@@ -1141,7 +1274,11 @@ mod tests {
     fn live_is_causal() {
         let rig = Rig::canonical();
         let poses = walk(&rig, 12);
-        let frames: Vec<Frame> = poses.iter().enumerate().map(|(i, p)| frame_of(&rig, i as u64, p, false)).collect();
+        let frames: Vec<Frame> = poses
+            .iter()
+            .enumerate()
+            .map(|(i, p)| frame_of(&rig, i as u64, p, false))
+            .collect();
         let run = |frames: &[Frame]| {
             let mut s = LiveSolver::new(rig.clone(), CanonicalOptions::default());
             frames.iter().map(|f| s.frame(f)).collect::<Vec<_>>()
@@ -1169,20 +1306,28 @@ mod tests {
             .map(|i| {
                 let ph = i as f32 * 0.3;
                 let mut p = rest.clone();
-                p.rotations[rig.idx("upper_arm_l")] = Quat::from_axis_angle([1.0, 0.0, 0.0], 0.8 + 0.5 * ph.sin());
-                p.rotations[rig.idx("forearm_r")] = Quat::from_axis_angle([1.0, 0.0, 0.0], 0.6 + 0.4 * ph.cos());
+                p.rotations[rig.idx("upper_arm_l")] =
+                    Quat::from_axis_angle([1.0, 0.0, 0.0], 0.8 + 0.5 * ph.sin());
+                p.rotations[rig.idx("forearm_r")] =
+                    Quat::from_axis_angle([1.0, 0.0, 0.0], 0.6 + 0.4 * ph.cos());
                 p.root_position[1] -= 0.08 * (1.0 - ph.cos());
                 // Keep the feet exactly where they stand at rest.
                 let tasks: Vec<Task> = ["foot_l", "foot_r"]
                     .iter()
                     .flat_map(|n| {
                         let f = rig.idx(n);
-                        [Task::contact(f, Point::Head, wr.heads[f]), Task::orientation(f, wr.rotations[f], 1.0)]
+                        [
+                            Task::contact(f, Point::Head, wr.heads[f]),
+                            Task::orientation(f, wr.rotations[f], 1.0),
+                        ]
                     })
                     .collect();
                 let src = p.clone();
                 let conf = vec![1.0; rig.len()];
-                let prior = Prior { pose: &src, confidence: &conf };
+                let prior = Prior {
+                    pose: &src,
+                    confidence: &conf,
+                };
                 let mut o = SolveOptions::transfer();
                 o.iterations = 20;
                 solver.solve(rig, &mut p, &tasks, Some(&prior), &o);
@@ -1195,7 +1340,11 @@ mod tests {
     fn transfer_solves_a_clip_with_contacts_and_follows_effectors() {
         let rig = Rig::canonical();
         let poses = squat(&rig, 24);
-        let frames: Vec<Frame> = poses.iter().enumerate().map(|(i, p)| frame_of(&rig, i as u64, p, false)).collect();
+        let frames: Vec<Frame> = poses
+            .iter()
+            .enumerate()
+            .map(|(i, p)| frame_of(&rig, i as u64, p, false))
+            .collect();
         let out = solve_clip(&rig, &CanonicalOptions::default(), &frames, 1);
         assert_eq!(out.len(), 24);
         let b = Bones::new(&rig);
@@ -1212,8 +1361,17 @@ mod tests {
                 contacts += 1;
                 let k = if c.effector.ends_with("_l") { 0 } else { 1 };
                 let piv = b.pivots(&rig, &w1, k);
-                let p = if c.effector.starts_with("ik_heel") { piv[0] } else { piv[1] };
-                assert!(distance(p, c.position) < 5e-3, "{} off by {}", c.effector, distance(p, c.position));
+                let p = if c.effector.starts_with("ik_heel") {
+                    piv[0]
+                } else {
+                    piv[1]
+                };
+                assert!(
+                    distance(p, c.position) < 5e-3,
+                    "{} off by {}",
+                    c.effector,
+                    distance(p, c.position)
+                );
             }
             for (i, j) in rig.joints.iter().enumerate() {
                 assert!(j.hard.contains(o.pose.rotations[i]));
@@ -1226,12 +1384,20 @@ mod tests {
     #[test]
     fn proportions_are_recovered_from_a_calibration_segment() {
         let rig = Rig::canonical();
-        let mut truth = crate::rig::Proportions { scale: 0.9, ..Default::default() };
+        let mut truth = crate::rig::Proportions {
+            scale: 0.9,
+            ..Default::default()
+        };
         truth.groups.insert(crate::rig::Group::Leg, 1.1);
         let subject = rig.with_proportions(&truth);
-        let frames: Vec<Frame> = (0..3).map(|i| frame_of(&subject, i, &rest_pose(&subject), false)).collect();
+        let frames: Vec<Frame> = (0..3)
+            .map(|i| frame_of(&subject, i, &rest_pose(&subject), false))
+            .collect();
         let fit = fit_proportions(&rig, &frames, 1);
         assert!((fit.scale - 0.9).abs() < 0.02, "{fit:?}");
-        assert!((fit.groups[&crate::rig::Group::Leg] - 1.1).abs() < 0.03, "{fit:?}");
+        assert!(
+            (fit.groups[&crate::rig::Group::Leg] - 1.1).abs() < 0.03,
+            "{fit:?}"
+        );
     }
 }

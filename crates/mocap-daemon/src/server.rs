@@ -29,7 +29,15 @@ pub const SERVER_NAME: &str = concat!("mocap-daemon ", env!("CARGO_PKG_VERSION")
 
 /// What the daemon advertises in the handshake.
 pub const CAPABILITIES: [&str; 9] = [
-    "frames", "poses", "engine", "governor", "takes", "bvh", "gltf", "bake", "accepts_3d_only",
+    "frames",
+    "poses",
+    "engine",
+    "governor",
+    "takes",
+    "bvh",
+    "gltf",
+    "bake",
+    "accepts_3d_only",
 ];
 
 pub struct DaemonConfig {
@@ -156,10 +164,13 @@ impl Daemon {
         if let Some(addr) = inner.config.tcp {
             let l = TcpListener::bind(addr).map_err(|e| ServeError::Bind(addr.to_string(), e))?;
             tcp_addr = l.local_addr().ok();
-            l.set_nonblocking(true).map_err(|e| ServeError::Bind(addr.to_string(), e))?;
+            l.set_nonblocking(true)
+                .map_err(|e| ServeError::Bind(addr.to_string(), e))?;
             let inner = inner.clone();
             threads.push(std::thread::spawn(move || {
-                accept_loop(&inner, || l.accept().map(|(s, _)| Box::new(s) as Box<dyn Conn>))
+                accept_loop(&inner, || {
+                    l.accept().map(|(s, _)| Box::new(s) as Box<dyn Conn>)
+                })
             }));
         }
         #[cfg(unix)]
@@ -169,12 +180,15 @@ impl Daemon {
             if path.exists() && std::os::unix::net::UnixStream::connect(&path).is_err() {
                 let _ = std::fs::remove_file(&path);
             }
-            let l = UnixListener::bind(&path).map_err(|e| ServeError::Bind(path.display().to_string(), e))?;
+            let l = UnixListener::bind(&path)
+                .map_err(|e| ServeError::Bind(path.display().to_string(), e))?;
             l.set_nonblocking(true)
                 .map_err(|e| ServeError::Bind(path.display().to_string(), e))?;
             let inner = inner.clone();
             threads.push(std::thread::spawn(move || {
-                accept_loop(&inner, || l.accept().map(|(s, _)| Box::new(s) as Box<dyn Conn>))
+                accept_loop(&inner, || {
+                    l.accept().map(|(s, _)| Box::new(s) as Box<dyn Conn>)
+                })
             }));
             Some(path)
         } else {
@@ -274,7 +288,9 @@ fn serve_connection(inner: &Arc<Inner>, conn: Box<dyn Conn>) -> Result<(), wire:
 
     let result = (|| -> Result<(), wire::WireError> {
         match wire::read_message::<_, ClientMessage>(&mut reader)? {
-            Some(ClientMessage::Hello { protocol, client }) if compatible(PROTOCOL_VERSION, protocol) => {
+            Some(ClientMessage::Hello { protocol, client })
+                if compatible(PROTOCOL_VERSION, protocol) =>
+            {
                 tracing::info!(connection = id, client, ?protocol, "client connected");
                 outbox.push(
                     ServerMessage::Welcome {
@@ -326,7 +342,10 @@ fn serve_connection(inner: &Arc<Inner>, conn: Box<dyn Conn>) -> Result<(), wire:
                         s.push_frame(frame);
                     }
                 }
-                ClientMessage::PushCalibration { session, calibration } => {
+                ClientMessage::PushCalibration {
+                    session,
+                    calibration,
+                } => {
                     if let Some(s) = inner.sessions.lock().expect("lock").get(&session).cloned() {
                         s.push_calibration(calibration);
                     }
@@ -353,28 +372,53 @@ fn session(inner: &Inner, id: SessionId) -> Result<Arc<Session>, String> {
         .ok_or_else(|| format!("no session {id}"))
 }
 
-fn handle(inner: &Arc<Inner>, conn: u64, outbox: &Arc<Outbox>, cmd: Command) -> Result<Reply, String> {
+fn handle(
+    inner: &Arc<Inner>,
+    conn: u64,
+    outbox: &Arc<Outbox>,
+    cmd: Command,
+) -> Result<Reply, String> {
     let cfg = &inner.config;
     match cmd {
         Command::Status => Ok(Reply::Status(DaemonStatus {
             server: SERVER_NAME.into(),
             protocol: PROTOCOL_VERSION,
             sessions: inner.sessions.lock().expect("lock").len(),
-            jobs: inner.jobs.lock().expect("lock").values().filter(|j| !j.is_finished()).count(),
+            jobs: inner
+                .jobs
+                .lock()
+                .expect("lock")
+                .values()
+                .filter(|j| !j.is_finished())
+                .count(),
             uptime_s: inner.started.elapsed().as_secs_f64(),
         })),
         Command::ListSessions => Ok(Reply::Sessions(
-            inner.sessions.lock().expect("lock").values().map(|s| s.info()).collect(),
+            inner
+                .sessions
+                .lock()
+                .expect("lock")
+                .values()
+                .map(|s| s.info())
+                .collect(),
         )),
         Command::CreateSession(opts) => {
             let mut gpu = (cfg.gpu)();
             let tier = match opts.mode {
                 mocap_core::mode::Mode::Live => {
-                    reserve_tier(&cfg.tiers, opts.tier.as_deref(), &cfg.budget, gpu.vram_total())
-                        .map_err(|e| e.to_string())?
-                        .name
+                    reserve_tier(
+                        &cfg.tiers,
+                        opts.tier.as_deref(),
+                        &cfg.budget,
+                        gpu.vram_total(),
+                    )
+                    .map_err(|e| e.to_string())?
+                    .name
                 }
-                mocap_core::mode::Mode::Transfer => opts.tier.clone().unwrap_or_else(|| cfg.tiers[0].name.clone()),
+                mocap_core::mode::Mode::Transfer => opts
+                    .tier
+                    .clone()
+                    .unwrap_or_else(|| cfg.tiers[0].name.clone()),
             };
             let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
             let stages = (cfg.stages)(&opts, &cfg.rig);
@@ -415,7 +459,10 @@ fn handle(inner: &Arc<Inner>, conn: u64, outbox: &Arc<Outbox>, cmd: Command) -> 
             let (path, frames) = session(inner, id)?.stop_recording()?;
             Ok(Reply::Recorded { path, frames })
         }
-        Command::Subscribe { session: id, streams } => {
+        Command::Subscribe {
+            session: id,
+            streams,
+        } => {
             session(inner, id)?.subscribe(conn, streams, outbox.clone());
             Ok(Reply::Ok)
         }
@@ -434,15 +481,33 @@ fn handle(inner: &Arc<Inner>, conn: u64, outbox: &Arc<Outbox>, cmd: Command) -> 
             let r = mocap_io::take::TakeReader::open(&path).map_err(|e| format!("{path}: {e}"))?;
             Ok(Reply::Take(r.summary()))
         }
-        Command::Retarget { take, output, track_id } => Ok(start_job(
+        Command::Retarget {
+            take,
+            output,
+            track_id,
+        } => Ok(start_job(
             inner,
             outbox,
-            JobKind::Retarget { take, output, track_id },
+            JobKind::Retarget {
+                take,
+                output,
+                track_id,
+            },
         )),
-        Command::Bake { take, start, end, step } => Ok(start_job(
+        Command::Bake {
+            take,
+            start,
+            end,
+            step,
+        } => Ok(start_job(
             inner,
             outbox,
-            JobKind::Bake { take, start, end, step },
+            JobKind::Bake {
+                take,
+                start,
+                end,
+                step,
+            },
         )),
         Command::CancelJob { job } => {
             let j = inner

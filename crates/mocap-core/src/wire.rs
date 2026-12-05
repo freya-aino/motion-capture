@@ -121,7 +121,10 @@ mod tests {
         write_message(&mut buf, &"two").unwrap();
         let mut r = buf.as_slice();
         assert_eq!(read_message::<_, u32>(&mut r).unwrap(), Some(1));
-        assert_eq!(read_message::<_, String>(&mut r).unwrap().as_deref(), Some("two"));
+        assert_eq!(
+            read_message::<_, String>(&mut r).unwrap().as_deref(),
+            Some("two")
+        );
         assert!(read_message::<_, u32>(&mut r).unwrap().is_none());
     }
 

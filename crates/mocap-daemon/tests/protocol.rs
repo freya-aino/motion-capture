@@ -8,7 +8,7 @@ use mocap_core::protocol::{
 };
 use mocap_core::stream::{Frame, Subject};
 use mocap_core::wire;
-use mocap_daemon::pipeline::{Mapper, PassThrough, Identity, Stages};
+use mocap_daemon::pipeline::{Identity, Mapper, PassThrough, Stages};
 use mocap_daemon::{Client, Daemon, DaemonConfig};
 use mocap_io::take::{TakeHeader, TakeReader, TakeWriter};
 use mocap_rig::Rig;
@@ -72,7 +72,14 @@ fn handshake_and_major_version_refusal() {
     assert!(c.capabilities.iter().any(|s| s == "accepts_3d_only"));
     // A client with another major version is refused with a clear message.
     let mut s = std::net::TcpStream::connect(d.tcp_addr.unwrap()).unwrap();
-    wire::write_message(&mut s, &ClientMessage::Hello { protocol: (99, 0), client: "old".into() }).unwrap();
+    wire::write_message(
+        &mut s,
+        &ClientMessage::Hello {
+            protocol: (99, 0),
+            client: "old".into(),
+        },
+    )
+    .unwrap();
     match wire::read_message::<_, ServerMessage>(&mut s).unwrap() {
         Some(ServerMessage::Refused { reason }) => assert!(reason.contains("incompatible")),
         other => panic!("{other:?}"),
@@ -84,7 +91,10 @@ fn handshake_and_major_version_refusal() {
 fn refuses_remote_addresses() {
     let mut c = DaemonConfig::new(Rig::canonical());
     c.tcp = Some("0.0.0.0:0".parse().unwrap());
-    assert!(matches!(Daemon::start(c), Err(mocap_daemon::server::ServeError::NotLoopback(_))));
+    assert!(matches!(
+        Daemon::start(c),
+        Err(mocap_daemon::server::ServeError::NotLoopback(_))
+    ));
 }
 
 #[test]
@@ -103,12 +113,16 @@ fn pushed_frames_become_poses_and_engine_output() {
     else {
         panic!()
     };
-    c.request(Command::Subscribe { session, streams: vec![StreamKind::Frames, StreamKind::Poses, StreamKind::Engine] })
-        .unwrap();
+    c.request(Command::Subscribe {
+        session,
+        streams: vec![StreamKind::Frames, StreamKind::Poses, StreamKind::Engine],
+    })
+    .unwrap();
     c.request(Command::StartCapture { session }).unwrap();
     // Paced like a camera (Live drops the oldest frames when pushed faster than processed).
     for i in 0..10 {
-        c.push_frame(session, frame(&rig, i, 0.05 * i as f32)).unwrap();
+        c.push_frame(session, frame(&rig, i, 0.05 * i as f32))
+            .unwrap();
         std::thread::sleep(Duration::from_millis(15));
     }
     let (mut poses, mut engine, mut frames) = (vec![], 0, 0);
@@ -137,12 +151,30 @@ fn pushed_frames_become_poses_and_engine_output() {
         }
     }
     assert!(engine >= 17, "{engine}");
-    let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else { panic!() };
+    let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+        panic!()
+    };
     assert_eq!(list[0].frames_in, 10);
     // Style is validated.
-    assert!(c.request(Command::SetStyle { session, style: Style { s: 2.0, ..Style::default() } }).is_err());
-    c.request(Command::SetStyle { session, style: Style { s: 0.5, squash_stretch: true, ..Style::default() } })
-        .unwrap();
+    assert!(
+        c.request(Command::SetStyle {
+            session,
+            style: Style {
+                s: 2.0,
+                ..Style::default()
+            }
+        })
+        .is_err()
+    );
+    c.request(Command::SetStyle {
+        session,
+        style: Style {
+            s: 0.5,
+            squash_stretch: true,
+            ..Style::default()
+        },
+    })
+    .unwrap();
     c.request(Command::CloseSession { session }).unwrap();
     assert!(c.request(Command::StartCapture { session }).is_err());
     d.shutdown();
@@ -155,7 +187,12 @@ fn take_replay_is_recorded_identically() {
     write_take(&src, 40);
     let d = start(|_| {});
     let mut c = connect(&d);
-    let Reply::Take(summary) = c.request(Command::LoadTake { path: src.display().to_string() }).unwrap() else {
+    let Reply::Take(summary) = c
+        .request(Command::LoadTake {
+            path: src.display().to_string(),
+        })
+        .unwrap()
+    else {
         panic!()
     };
     assert_eq!(summary.frames, 40);
@@ -163,21 +200,39 @@ fn take_replay_is_recorded_identically() {
         .request(Command::CreateSession(SessionOptions {
             mode: Mode::Transfer,
             tier: None,
-            source: SourceSpec::Take { path: src.display().to_string(), realtime: false, looped: false },
+            source: SourceSpec::Take {
+                path: src.display().to_string(),
+                realtime: false,
+                looped: false,
+            },
             engine_rate_hz: None,
         }))
         .unwrap()
     else {
         panic!()
     };
-    c.request(Command::Subscribe { session, streams: vec![] }).unwrap();
-    c.request(Command::StartRecording { session, path: rec.display().to_string() }).unwrap();
+    c.request(Command::Subscribe {
+        session,
+        streams: vec![],
+    })
+    .unwrap();
+    c.request(Command::StartRecording {
+        session,
+        path: rec.display().to_string(),
+    })
+    .unwrap();
     c.request(Command::StartCapture { session }).unwrap();
     wait_for(&mut c, Duration::from_secs(10), |e| match e {
-        Event::SessionState { state: SessionState::Finished, .. } => Some(()),
+        Event::SessionState {
+            state: SessionState::Finished,
+            ..
+        } => Some(()),
         _ => None,
     });
-    let Reply::Recorded { frames, .. } = c.request(Command::StopRecording { session }).unwrap() else { panic!() };
+    let Reply::Recorded { frames, .. } = c.request(Command::StopRecording { session }).unwrap()
+    else {
+        panic!()
+    };
     assert_eq!(frames, 40);
     // Transfer never drops; the replayed body data is identical.
     let mut a = TakeReader::open(&src).unwrap();
@@ -198,7 +253,11 @@ fn retarget_and_bake_jobs_report_progress_and_results() {
     let d = start(|_| {});
     let mut c = connect(&d);
     let Reply::JobStarted { job } = c
-        .request(Command::Retarget { take: src.display().to_string(), output: out.display().to_string(), track_id: None })
+        .request(Command::Retarget {
+            take: src.display().to_string(),
+            output: out.display().to_string(),
+            track_id: None,
+        })
         .unwrap()
     else {
         panic!()
@@ -213,12 +272,23 @@ fn retarget_and_bake_jobs_report_progress_and_results() {
         _ => None,
     });
     assert!(progress > 0);
-    assert_eq!(outcome, JobOutcome::Completed { frames: 30, output: Some(out.display().to_string()) });
+    assert_eq!(
+        outcome,
+        JobOutcome::Completed {
+            frames: 30,
+            output: Some(out.display().to_string())
+        }
+    );
     let glb = std::fs::read(&out).unwrap();
     assert!(mocap_io::gltf::read_glb(&glb).is_some());
 
     let Reply::JobStarted { job } = c
-        .request(Command::Bake { take: src.display().to_string(), start: Some(4), end: Some(20), step: 4 })
+        .request(Command::Bake {
+            take: src.display().to_string(),
+            start: Some(4),
+            end: Some(20),
+            step: 4,
+        })
         .unwrap()
     else {
         panic!()
@@ -233,11 +303,21 @@ fn retarget_and_bake_jobs_report_progress_and_results() {
         _ => None,
     });
     assert_eq!(baked, [4, 8, 12, 16]);
-    assert_eq!(outcome, JobOutcome::Completed { frames: 4, output: None });
+    assert_eq!(
+        outcome,
+        JobOutcome::Completed {
+            frames: 4,
+            output: None
+        }
+    );
 
     // A failing job reports the error.
     let Reply::JobStarted { job } = c
-        .request(Command::Retarget { take: "/nonexistent.take".into(), output: out.display().to_string(), track_id: None })
+        .request(Command::Retarget {
+            take: "/nonexistent.take".into(),
+            output: out.display().to_string(),
+            track_id: None,
+        })
         .unwrap()
     else {
         panic!()
@@ -257,13 +337,20 @@ fn jobs_can_be_cancelled() {
     let d = start(|_| {});
     let mut c = connect(&d);
     let Reply::JobStarted { job } = c
-        .request(Command::Bake { take: src.display().to_string(), start: None, end: None, step: 1 })
+        .request(Command::Bake {
+            take: src.display().to_string(),
+            start: None,
+            end: None,
+            step: 1,
+        })
         .unwrap()
     else {
         panic!()
     };
     // Cancel as soon as the solve reports progress.
-    wait_for(&mut c, Duration::from_secs(30), |e| matches!(e, Event::Progress { .. }).then_some(()));
+    wait_for(&mut c, Duration::from_secs(30), |e| {
+        matches!(e, Event::Progress { .. }).then_some(())
+    });
     c.request(Command::CancelJob { job }).unwrap();
     let outcome = wait_for(&mut c, Duration::from_secs(60), |e| match e {
         Event::JobFinished { job: j, outcome } if j == job => Some(outcome),
@@ -309,7 +396,9 @@ fn backpressure(mode: Mode) -> (u64, u64) {
     // Wait until the pipeline is idle.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else { panic!() };
+        let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+            panic!()
+        };
         let s = &list[0];
         if s.frames_out + s.dropped >= 30 || Instant::now() > deadline {
             d.shutdown();
@@ -334,25 +423,45 @@ fn live_sessions_report_the_governor() {
     let d = start(|_| {});
     let mut c = connect(&d);
     let Reply::SessionCreated { session } = c
-        .request(Command::CreateSession(SessionOptions { mode: Mode::Live, tier: None, source: SourceSpec::Push, engine_rate_hz: None }))
+        .request(Command::CreateSession(SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: None,
+        }))
         .unwrap()
     else {
         panic!()
     };
-    c.request(Command::Subscribe { session, streams: vec![StreamKind::Governor] }).unwrap();
+    c.request(Command::Subscribe {
+        session,
+        streams: vec![StreamKind::Governor],
+    })
+    .unwrap();
     // Unknown tiers are refused up front.
-    assert!(c
-        .request(Command::CreateSession(SessionOptions { mode: Mode::Live, tier: Some("huge".into()), source: SourceSpec::Push, engine_rate_hz: None }))
-        .is_err());
+    assert!(
+        c.request(Command::CreateSession(SessionOptions {
+            mode: Mode::Live,
+            tier: Some("huge".into()),
+            source: SourceSpec::Push,
+            engine_rate_hz: None
+        }))
+        .is_err()
+    );
     let start = Instant::now();
     let mut i = 0;
     let status = loop {
         c.push_frame(session, frame(&rig, i, 0.0)).unwrap();
         i += 1;
-        if let Some(Event::Governor { status, .. }) = c.next_event(Duration::from_millis(30)).unwrap() {
+        if let Some(Event::Governor { status, .. }) =
+            c.next_event(Duration::from_millis(30)).unwrap()
+        {
             break status;
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "no governor report");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no governor report"
+        );
     };
     assert_eq!(status.tier, "canonical");
     assert!(status.frame_time_p50_ms > 0.0);
@@ -367,7 +476,9 @@ fn unix_socket_transport_and_shutdown_request() {
     cfg.socket = Some(path.clone());
     let d = Daemon::start(cfg).unwrap();
     let mut c = Client::connect(path.to_str().unwrap(), "unix-test").unwrap();
-    let Reply::Status(s) = c.request(Command::Status).unwrap() else { panic!() };
+    let Reply::Status(s) = c.request(Command::Status).unwrap() else {
+        panic!()
+    };
     assert_eq!(s.sessions, 0);
     c.request(Command::Shutdown).unwrap();
     let t = Instant::now();

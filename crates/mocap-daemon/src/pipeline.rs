@@ -9,9 +9,9 @@
 use mocap_core::pose::PoseFrame;
 use mocap_core::protocol::{SessionOptions, Style};
 use mocap_core::stream::Frame;
+use mocap_rig::Rig;
 use mocap_rig::canonical::{CanonicalOptions, LiveSolver};
 use mocap_rig::deformation::{OverlapState, clamp_channels, scale_channels};
-use mocap_rig::Rig;
 use std::collections::BTreeMap;
 
 /// Turns source frames into Perception Stream frames.
@@ -128,17 +128,26 @@ impl EngineResampler {
             // First pose of the track: emit it and start the clock there.
             let t = pose.timestamp;
             out.push(pose.clone());
-            self.tracks.insert(pose.track_id, (pose, t + self.period, 1));
+            self.tracks
+                .insert(pose.track_id, (pose, t + self.period, 1));
             return;
         };
         while *next_t <= pose.timestamp {
             let span = pose.timestamp - prev.timestamp;
-            let a = if span > 0.0 { ((*next_t - prev.timestamp) / span) as f32 } else { 1.0 };
+            let a = if span > 0.0 {
+                ((*next_t - prev.timestamp) / span) as f32
+            } else {
+                1.0
+            };
             let mut sample = pose.clone();
             sample.timestamp = *next_t;
             sample.frame_index = *count;
             sample.pose = prev.pose.interpolate(&pose.pose, a.clamp(0.0, 1.0));
-            sample.contacts = if a < 0.5 { prev.contacts.clone() } else { pose.contacts.clone() };
+            sample.contacts = if a < 0.5 {
+                prev.contacts.clone()
+            } else {
+                pose.contacts.clone()
+            };
             out.push(sample);
             *next_t += self.period;
             *count += 1;
@@ -183,7 +192,7 @@ mod tests {
         }
         // Halfway between the first two inputs.
         let mid = out[1].pose.rotations[1].angle_to(Quat::IDENTITY);
-        assert!((mid - 0.1 * (1.0 / 60.0) / 0.034) .abs() < 1e-3);
+        assert!((mid - 0.1 * (1.0 / 60.0) / 0.034).abs() < 1e-3);
         assert!(out.iter().map(|p| p.frame_index).eq(0..7));
     }
 }

@@ -152,7 +152,9 @@ mod tests {
     }
 
     fn mul(a: &[f64], x: &[f64], n: usize) -> Vec<f64> {
-        (0..n).map(|i| (0..n).map(|j| a[i * n + j] * x[j]).sum()).collect()
+        (0..n)
+            .map(|i| (0..n).map(|j| a[i * n + j] * x[j]).sum())
+            .collect()
     }
 
     #[test]

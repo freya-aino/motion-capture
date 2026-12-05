@@ -200,7 +200,12 @@ pub struct Governor {
 }
 
 impl Governor {
-    pub fn new(budget: LiveBudget, tier: impl Into<String>, deadline: Duration, gpu: Box<dyn GpuProbe>) -> Governor {
+    pub fn new(
+        budget: LiveBudget,
+        tier: impl Into<String>,
+        deadline: Duration,
+        gpu: Box<dyn GpuProbe>,
+    ) -> Governor {
         let mut cpu = CpuProbe::default();
         cpu.sample();
         let mut gpu = gpu;
@@ -329,12 +334,21 @@ mod tests {
     #[test]
     fn tier_reservation_refuses_what_does_not_fit() {
         let tiers = [
-            Tier { name: "large".into(), vram_bytes: 4 * GB },
-            Tier { name: "small".into(), vram_bytes: GB },
+            Tier {
+                name: "large".into(),
+                vram_bytes: 4 * GB,
+            },
+            Tier {
+                name: "small".into(),
+                vram_bytes: GB,
+            },
         ];
         let b = LiveBudget::default();
         // 12 GB card: cap 2.4 GB.
-        assert_eq!(reserve_tier(&tiers, None, &b, Some(12 * GB)).unwrap().name, "small");
+        assert_eq!(
+            reserve_tier(&tiers, None, &b, Some(12 * GB)).unwrap().name,
+            "small"
+        );
         assert!(matches!(
             reserve_tier(&tiers, Some("large"), &b, Some(12 * GB)),
             Err(ReserveError::DoesNotFit { .. })
@@ -344,7 +358,10 @@ mod tests {
             Err(ReserveError::DoesNotFit { .. })
         ));
         assert_eq!(reserve_tier(&tiers, None, &b, None).unwrap().name, "large");
-        assert!(matches!(reserve_tier(&tiers, Some("x"), &b, None), Err(ReserveError::UnknownTier(_))));
+        assert!(matches!(
+            reserve_tier(&tiers, Some("x"), &b, None),
+            Err(ReserveError::UnknownTier(_))
+        ));
     }
 
     #[test]
@@ -371,7 +388,12 @@ mod tests {
 
     #[test]
     fn missing_the_frame_deadline_counts_as_over_budget() {
-        let mut g = Governor::new(LiveBudget::default(), "t", Duration::from_millis(10), Box::new(NoGpu));
+        let mut g = Governor::new(
+            LiveBudget::default(),
+            "t",
+            Duration::from_millis(10),
+            Box::new(NoGpu),
+        );
         g.interval = Duration::ZERO;
         for _ in 0..100 {
             g.record(Duration::from_millis(25), Some(Duration::from_millis(40)));

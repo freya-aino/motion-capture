@@ -53,9 +53,17 @@ pub const SIDES: [&str; 2] = ["l", "r"];
 
 /// Canonical bone names in parent-before-child order (mocap-rig defines the hierarchy).
 pub fn canonical_body_names() -> Vec<String> {
-    let mut b: Vec<String> = ["pelvis", "spine", "chest", "upper_chest", "neck", "head", "jaw"]
-        .map(String::from)
-        .into();
+    let mut b: Vec<String> = [
+        "pelvis",
+        "spine",
+        "chest",
+        "upper_chest",
+        "neck",
+        "head",
+        "jaw",
+    ]
+    .map(String::from)
+    .into();
     for s in SIDES {
         b.push(format!("eye_{s}"));
     }

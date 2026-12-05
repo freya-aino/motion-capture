@@ -266,7 +266,9 @@ impl WholeBody {
                 }
             }
             Goal::Orientation(target) => {
-                let e = (target * w.rotations[k].inverse()).canonical().to_rotation_vector();
+                let e = (target * w.rotations[k].inverse())
+                    .canonical()
+                    .to_rotation_vector();
                 r.err = e.map(f64::from);
                 r.rows = 3;
                 let joints: &[usize] = &self.ancestors[k];
@@ -318,13 +320,19 @@ impl WholeBody {
         if let Some(p) = prior {
             let rw = opts.root_prior_weight as f64;
             for c in 0..3 {
-                add(c, rw, rw * (p.pose.root_position[c] - pose.root_position[c]) as f64);
+                add(
+                    c,
+                    rw,
+                    rw * (p.pose.root_position[c] - pose.root_position[c]) as f64,
+                );
             }
             for j in 0..rig.len() {
                 let conf = p.confidence.get(j).copied().unwrap_or(1.0);
                 let wgt = (opts.prior_weight * conf) as f64;
                 let target = p.pose.rotations.get(j).copied().unwrap_or(Quat::IDENTITY);
-                let d = (pose.rotations[j].inverse() * target).canonical().to_rotation_vector();
+                let d = (pose.rotations[j].inverse() * target)
+                    .canonical()
+                    .to_rotation_vector();
                 for m in 0..3 {
                     add(3 + 3 * j + m, wgt, wgt * d[m] as f64);
                 }
@@ -334,7 +342,9 @@ impl WholeBody {
             let q = pose.rotations[j];
             if joint.soft.excess(q) > 0.0 {
                 let wgt = opts.soft_limit_weight as f64;
-                let d = (q.inverse() * joint.soft.clamp(q)).canonical().to_rotation_vector();
+                let d = (q.inverse() * joint.soft.clamp(q))
+                    .canonical()
+                    .to_rotation_vector();
                 for m in 0..3 {
                     add(3 + 3 * j + m, wgt, wgt * d[m] as f64);
                 }
@@ -480,12 +490,16 @@ impl WholeBody {
         // M = N H N + lambda I (N symmetric).
         for r in 0..n {
             for c in 0..n {
-                self.tmp[r * n + c] = (0..n).map(|k| self.h[r * n + k] * self.nproj[k * n + c]).sum();
+                self.tmp[r * n + c] = (0..n)
+                    .map(|k| self.h[r * n + k] * self.nproj[k * n + c])
+                    .sum();
             }
         }
         for r in 0..n {
             for c in 0..=r {
-                let v: f64 = (0..n).map(|k| self.nproj[r * n + k] * self.tmp[k * n + c]).sum();
+                let v: f64 = (0..n)
+                    .map(|k| self.nproj[r * n + k] * self.tmp[k * n + c])
+                    .sum();
                 self.l[r * n + c] = v;
                 self.l[c * n + r] = v;
             }
@@ -662,8 +676,17 @@ mod tests {
     fn effector_tasks(rig: &Rig, w: &WorldPose) -> Vec<Task> {
         let mut t = vec![];
         for n in [
-            "hand_l", "hand_r", "foot_l", "foot_r", "head", "forearm_l", "forearm_r", "shin_l",
-            "shin_r", "spine", "chest",
+            "hand_l",
+            "hand_r",
+            "foot_l",
+            "foot_r",
+            "head",
+            "forearm_l",
+            "forearm_r",
+            "shin_l",
+            "shin_r",
+            "spine",
+            "chest",
         ] {
             let j = rig.idx(n);
             t.push(Task::position(j, Point::Head, w.heads[j], 1.0));
@@ -719,7 +742,12 @@ mod tests {
         let tasks = vec![
             Task::contact(foot, Point::Head, lock),
             // Pull the pelvis 30 cm sideways and the same foot 20 cm forward.
-            Task::position(0, Point::Head, [w.heads[0][0] + 0.3, w.heads[0][1], w.heads[0][2]], 1.0),
+            Task::position(
+                0,
+                Point::Head,
+                [w.heads[0][0] + 0.3, w.heads[0][1], w.heads[0][2]],
+                1.0,
+            ),
             Task::position(foot, Point::Head, [lock[0], lock[1], lock[2] + 0.2], 1.0),
         ];
         let rep = solver.solve(&rig, &mut pose, &tasks, None, &SolveOptions::transfer());
@@ -736,7 +764,12 @@ mod tests {
         let mut pose = rest_pose(&rig);
         let w = fk(&rig, &pose);
         // Unreachable target behind the back.
-        let tasks = vec![Task::position(hand, Point::Head, [w.heads[0][0] + 0.2, 1.0, -1.5], 1.0)];
+        let tasks = vec![Task::position(
+            hand,
+            Point::Head,
+            [w.heads[0][0] + 0.2, 1.0, -1.5],
+            1.0,
+        )];
         solver.solve(&rig, &mut pose, &tasks, None, &SolveOptions::transfer());
         let wp = fk(&rig, &pose);
         for (i, j) in rig.joints.iter().enumerate() {
@@ -757,8 +790,17 @@ mod tests {
         let w = fk(&rig, &src);
         let mut pose = src.clone();
         let conf = vec![1.0; rig.len()];
-        let prior = Prior { pose: &src, confidence: &conf };
-        solver.solve(&rig, &mut pose, &effector_tasks(&rig, &w), Some(&prior), &SolveOptions::live());
+        let prior = Prior {
+            pose: &src,
+            confidence: &conf,
+        };
+        solver.solve(
+            &rig,
+            &mut pose,
+            &effector_tasks(&rig, &w),
+            Some(&prior),
+            &SolveOptions::live(),
+        );
         // angle_to has an f32 noise floor of a few 1e-4 rad.
         for (a, b) in src.rotations.iter().zip(&pose.rotations) {
             assert!(a.angle_to(*b) < 2e-3);
@@ -779,15 +821,32 @@ mod tests {
             .map(|t| {
                 let x = t as f32 * 0.02 + rng.range(-0.02, 0.02);
                 vec![
-                    Task::position(hand, Point::Head, [w.heads[hand][0], w.heads[hand][1] + x, w.heads[hand][2] + 0.1], 1.0),
+                    Task::position(
+                        hand,
+                        Point::Head,
+                        [
+                            w.heads[hand][0],
+                            w.heads[hand][1] + x,
+                            w.heads[hand][2] + 0.1,
+                        ],
+                        1.0,
+                    ),
                     Task::contact(foot, Point::Head, w.heads[foot]),
                 ]
             })
             .collect();
         let mut poses = vec![rest.clone(); frames];
         let conf = vec![1.0; rig.len()];
-        let priors: Vec<Option<Prior>> = (0..frames).map(|_| Some(Prior { pose: &rest, confidence: &conf })).collect();
-        let reps = solver.solve_window(&rig, &mut poses, &tasks, &priors, &SolveOptions::transfer());
+        let priors: Vec<Option<Prior>> = (0..frames)
+            .map(|_| {
+                Some(Prior {
+                    pose: &rest,
+                    confidence: &conf,
+                })
+            })
+            .collect();
+        let reps =
+            solver.solve_window(&rig, &mut poses, &tasks, &priors, &SolveOptions::transfer());
         for r in &reps {
             assert!(r.strict_max < 2e-3, "{}", r.strict_max);
         }

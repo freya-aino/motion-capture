@@ -8,9 +8,7 @@
 
 use crate::kinematics::{WorldPose, fk_into, local_rotation};
 use crate::rig::Rig;
-use mocap_core::math::{
-    Quat, Vec3, add, cross, distance, dot, length, normalize, scale, sub,
-};
+use mocap_core::math::{Quat, Vec3, add, cross, distance, dot, length, normalize, scale, sub};
 use mocap_core::pose::Pose;
 
 const Y: Vec3 = [0.0, 1.0, 0.0];
@@ -25,7 +23,9 @@ pub fn set_world_rotation(
     world: Quat,
     weight: f32,
 ) {
-    let parent_world = rig.joints[i].parent.map_or(Quat::IDENTITY, |p| w.rotations[p]);
+    let parent_world = rig.joints[i]
+        .parent
+        .map_or(Quat::IDENTITY, |p| w.rotations[p]);
     let target = local_rotation(rig, i, parent_world, world);
     let q = pose.rotations[i].slerp(target, weight.clamp(0.0, 1.0));
     pose.rotations[i] = rig.joints[i].hard.clamp(q);
@@ -72,7 +72,10 @@ pub fn two_bone(
     let v = wb.inverse().rotate(sub(b, a));
     let r = (v[1] * v[1] + v[2] * v[2]).sqrt();
     let base = dot(v, v) + l2 * l2;
-    let (d_min, d_max) = ((base - 2.0 * l2 * r).max(0.0).sqrt(), (base + 2.0 * l2 * r).sqrt());
+    let (d_min, d_max) = (
+        (base - 2.0 * l2 * r).max(0.0).sqrt(),
+        (base + 2.0 * l2 * r).sqrt(),
+    );
     let d = reach.clamp(d_min + 1e-5, d_max - 1e-5);
     let k = ((d * d - base) / (2.0 * l2 * r.max(1e-9))).clamp(-1.0, 1.0);
     let psi = v[2].atan2(v[1]);
@@ -259,7 +262,11 @@ pub fn finger(
     target: Vec3,
     weight: f32,
 ) {
-    let coupling = if thumb { THUMB_COUPLING } else { FINGER_COUPLING };
+    let coupling = if thumb {
+        THUMB_COUPLING
+    } else {
+        FINGER_COUPLING
+    };
     let base = w.heads[digit[0]];
     let want = distance(base, target);
     // Base-to-tip distance shrinks monotonically with curl on [0, MAX_CURL]: bisect.
@@ -292,7 +299,14 @@ pub fn finger(
 }
 
 /// Aim a bone's axis (local +Y, e.g. an eye) at a world point.
-pub fn look_at(rig: &Rig, pose: &mut Pose, w: &mut WorldPose, bone: usize, target: Vec3, weight: f32) {
+pub fn look_at(
+    rig: &Rig,
+    pose: &mut Pose,
+    w: &mut WorldPose,
+    bone: usize,
+    target: Vec3,
+    weight: f32,
+) {
     let dir = sub(target, w.heads[bone]);
     if length(dir) < 1e-6 {
         return;
@@ -305,7 +319,7 @@ pub fn look_at(rig: &Rig, pose: &mut Pose, w: &mut WorldPose, bone: usize, targe
 mod tests {
     use super::*;
     use crate::kinematics::{fk, rest_pose};
-    use crate::testutil::{random_pose, Lcg};
+    use crate::testutil::{Lcg, random_pose};
 
     #[test]
     fn two_bone_reaches_reachable_targets_and_keeps_lengths() {
@@ -317,13 +331,20 @@ mod tests {
             let src = random_pose(&rig, &mut rng, 0.7);
             let ws = fk(&rig, &src);
             let target = ws.tail(&rig, fa);
-            let pole = add(ws.heads[fa], scale(crate::kinematics::bend_direction(&rig, &ws, fa), 0.5));
+            let pole = add(
+                ws.heads[fa],
+                scale(crate::kinematics::bend_direction(&rig, &ws, fa), 0.5),
+            );
             let mut pose = src.clone();
             pose.rotations[ua] = Quat::IDENTITY;
             pose.rotations[fa] = Quat::IDENTITY;
             let mut w = fk(&rig, &pose);
             two_bone(&rig, &mut pose, &mut w, ua, fa, target, Some(pole), 1.0);
-            assert!(distance(w.tail(&rig, fa), target) < 5e-3, "missed by {}", distance(w.tail(&rig, fa), target));
+            assert!(
+                distance(w.tail(&rig, fa), target) < 5e-3,
+                "missed by {}",
+                distance(w.tail(&rig, fa), target)
+            );
             assert!((distance(w.heads[ua], w.heads[fa]) - rig.joints[ua].length).abs() < 1e-3);
         }
     }
@@ -363,20 +384,38 @@ mod tests {
         assert!(distance(add(ankle, q.rotate(pivot)), locked) < 1e-6);
         let a = ground_clamp([0.0, 0.05, 0.0], Quat::IDENTITY, &[[0.0, -0.08, 0.0]], 0.0);
         assert!((a[1] - 0.08).abs() < 1e-6);
-        assert_eq!(ground_clamp([0.0, 0.5, 0.0], Quat::IDENTITY, &[[0.0, -0.08, 0.0]], 0.0)[1], 0.5);
+        assert_eq!(
+            ground_clamp([0.0, 0.5, 0.0], Quat::IDENTITY, &[[0.0, -0.08, 0.0]], 0.0)[1],
+            0.5
+        );
     }
 
     #[test]
     fn spine_chain_moves_head_towards_target() {
         let rig = Rig::canonical();
-        let chain: Vec<usize> = ["spine", "chest", "upper_chest", "neck"].iter().map(|n| rig.idx(n)).collect();
+        let chain: Vec<usize> = ["spine", "chest", "upper_chest", "neck"]
+            .iter()
+            .map(|n| rig.idx(n))
+            .collect();
         let mut pose = rest_pose(&rig);
         let mut w = fk(&rig, &pose);
         let head = rig.idx("head");
         let start = w.heads[head];
         let target = add(start, [0.0, -0.05, 0.15]);
-        spine_chain(&rig, &mut pose, &mut w, &chain, &[0.3, 0.4, 0.5, 0.2], target, 1.0);
-        assert!(distance(w.heads[head], target) < 0.03, "{}", distance(w.heads[head], target));
+        spine_chain(
+            &rig,
+            &mut pose,
+            &mut w,
+            &chain,
+            &[0.3, 0.4, 0.5, 0.2],
+            target,
+            1.0,
+        );
+        assert!(
+            distance(w.heads[head], target) < 0.03,
+            "{}",
+            distance(w.heads[head], target)
+        );
         // Spread over the chain: no single joint takes all the bend.
         for &j in &chain {
             assert!(pose.rotations[j].angle_to(Quat::IDENTITY) < 0.4);
@@ -386,12 +425,17 @@ mod tests {
     #[test]
     fn finger_reaches_curled_tip() {
         let rig = Rig::canonical();
-        let digit = [rig.idx("index_1_l"), rig.idx("index_2_l"), rig.idx("index_3_l")];
+        let digit = [
+            rig.idx("index_1_l"),
+            rig.idx("index_2_l"),
+            rig.idx("index_3_l"),
+        ];
         let mut src = rest_pose(&rig);
         for (k, &j) in digit.iter().enumerate() {
             src.rotations[j] = Quat::from_axis_angle(X, FINGER_COUPLING[k] * 0.9);
         }
-        src.rotations[digit[0]] = Quat::from_axis_angle([0.0, 0.0, 1.0], 0.15) * src.rotations[digit[0]];
+        src.rotations[digit[0]] =
+            Quat::from_axis_angle([0.0, 0.0, 1.0], 0.15) * src.rotations[digit[0]];
         let target = fk(&rig, &src).tail(&rig, digit[2]);
         let mut pose = rest_pose(&rig);
         let mut w = fk(&rig, &pose);

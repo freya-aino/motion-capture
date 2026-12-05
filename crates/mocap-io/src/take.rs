@@ -39,12 +39,12 @@ pub enum TakeError {
     #[error("take container version {0} is not supported")]
     ContainerVersion(u16),
     #[error("take schema {theirs:?} is incompatible with {ours:?}")]
-    Schema { ours: (u16, u16), theirs: (u16, u16) },
-    #[error("frame {index}: {source}")]
-    Invalid {
-        index: u64,
-        source: ValidationError,
+    Schema {
+        ours: (u16, u16),
+        theirs: (u16, u16),
     },
+    #[error("frame {index}: {source}")]
+    Invalid { index: u64, source: ValidationError },
     #[error("unexpected record: {0}")]
     Record(String),
     #[error("frame {0} is out of range")]
@@ -145,7 +145,8 @@ impl TakeWriter {
         let file = File::create(&path).map_err(io_err(&path))?;
         let mut out = BufWriter::new(file);
         out.write_all(MAGIC).map_err(io_err(&path))?;
-        out.write_all(&CONTAINER_VERSION.to_le_bytes()).map_err(io_err(&path))?;
+        out.write_all(&CONTAINER_VERSION.to_le_bytes())
+            .map_err(io_err(&path))?;
         let mut offset = 10;
         offset += wire::write_message(&mut out, &Record::Header(header.clone()))? as u64;
         Ok(TakeWriter {
@@ -173,10 +174,12 @@ impl TakeWriter {
     }
 
     pub fn push(&mut self, frame: Frame) -> Result<(), TakeError> {
-        self.validator.check(&frame).map_err(|source| TakeError::Invalid {
-            index: self.index.frames,
-            source,
-        })?;
+        self.validator
+            .check(&frame)
+            .map_err(|source| TakeError::Invalid {
+                index: self.index.frames,
+                source,
+            })?;
         if self.index.frames == 0 {
             self.index.first_timestamp = frame.timestamp;
         }
@@ -219,7 +222,9 @@ impl TakeWriter {
         self.out
             .write_all(&index_offset.to_le_bytes())
             .map_err(io_err(&self.path))?;
-        self.out.write_all(INDEX_MAGIC).map_err(io_err(&self.path))?;
+        self.out
+            .write_all(INDEX_MAGIC)
+            .map_err(io_err(&self.path))?;
         self.out.flush().map_err(io_err(&self.path))?;
         Ok(self.index)
     }
@@ -260,7 +265,8 @@ impl TakeReader {
         let f = File::open(&path).map_err(io_err(&path))?;
         let mut file = BufReader::new(f);
         let mut magic = [0u8; 10];
-        file.read_exact(&mut magic).map_err(|_| TakeError::BadMagic)?;
+        file.read_exact(&mut magic)
+            .map_err(|_| TakeError::BadMagic)?;
         if &magic[..8] != MAGIC {
             return Err(TakeError::BadMagic);
         }
@@ -403,7 +409,11 @@ impl TakeReader {
             return Ok(None);
         };
         let chunk = self.read_chunk(entry)?;
-        let k = chunk.frames.iter().rposition(|f| f.timestamp <= t).unwrap_or(0);
+        let k = chunk
+            .frames
+            .iter()
+            .rposition(|f| f.timestamp <= t)
+            .unwrap_or(0);
         Ok(Some(chunk.first_frame + k as u64))
     }
 
@@ -443,7 +453,12 @@ impl TakeReader {
             frames: self.frames(),
             duration_s: self.duration(),
             topologies: self.header.topologies.clone(),
-            source_video: self.header.source_video.iter().map(|v| v.path.clone()).collect(),
+            source_video: self
+                .header
+                .source_video
+                .iter()
+                .map(|v| v.path.clone())
+                .collect(),
         }
     }
 
@@ -503,7 +518,10 @@ mod tests {
         assert_eq!(r.frames(), 50);
         assert_eq!(r.header, header());
         assert_eq!(r.frame(37).unwrap(), frame(37));
-        assert_eq!(r.read_all().unwrap(), (0..50).map(frame).collect::<Vec<_>>());
+        assert_eq!(
+            r.read_all().unwrap(),
+            (0..50).map(frame).collect::<Vec<_>>()
+        );
         assert_eq!(r.range(5, 12).unwrap().len(), 7);
         assert_eq!(r.frame_at(10.0 / 30.0 + 1e-6).unwrap(), Some(10));
         assert_eq!(r.frame_at(-1.0).unwrap(), None);
@@ -544,6 +562,9 @@ mod tests {
         let mut h = header();
         h.schema = (SCHEMA_VERSION.0 + 1, 0);
         TakeWriter::create(&path, h).unwrap().finish().unwrap();
-        assert!(matches!(TakeReader::open(&path), Err(TakeError::Schema { .. })));
+        assert!(matches!(
+            TakeReader::open(&path),
+            Err(TakeError::Schema { .. })
+        ));
     }
 }

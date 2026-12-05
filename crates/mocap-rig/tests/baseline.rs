@@ -7,12 +7,19 @@ use mocap_rig::Rig;
 use serde_json::Value;
 
 fn fixture() -> Value {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/data/rigify_human_metarig.json");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/data/rigify_human_metarig.json"
+    );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
 fn meta_bone<'a>(fx: &'a Value, name: &str) -> Option<&'a Value> {
-    fx["meta"].as_array().unwrap().iter().find(|b| b["name"] == name)
+    fx["meta"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["name"] == name)
 }
 
 fn v3(v: &Value) -> [f32; 3] {
@@ -37,7 +44,11 @@ fn every_canonical_bone_resolves_in_the_baseline() {
     for j in &rig.joints {
         assert!(!j.baseline.is_empty(), "{} has no baseline bone", j.name);
         for b in &j.baseline {
-            assert!(meta_bone(&fx, b).is_some(), "{} -> {b} missing from the meta-rig", j.name);
+            assert!(
+                meta_bone(&fx, b).is_some(),
+                "{} -> {b} missing from the meta-rig",
+                j.name
+            );
         }
     }
 }
@@ -46,14 +57,28 @@ fn every_canonical_bone_resolves_in_the_baseline() {
 fn every_system_control_resolves_in_the_generated_rig() {
     let fx = fixture();
     let rig = Rig::canonical();
-    let generated: Vec<&str> = fx["generated"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let generated: Vec<&str> = fx["generated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
     for s in &rig.system {
         if let Some(c) = &s.control {
-            assert!(generated.contains(&c.as_str()), "{} -> {c} missing from the generated rig", s.name);
+            assert!(
+                generated.contains(&c.as_str()),
+                "{} -> {c} missing from the generated rig",
+                s.name
+            );
         }
     }
     // Only the centre of mass has no Blender counterpart.
-    let unmapped: Vec<_> = rig.system.iter().filter(|s| s.control.is_none()).map(|s| s.name.as_str()).collect();
+    let unmapped: Vec<_> = rig
+        .system
+        .iter()
+        .filter(|s| s.control.is_none())
+        .map(|s| s.name.as_str())
+        .collect();
     assert_eq!(unmapped, ["com"]);
 }
 
@@ -67,7 +92,11 @@ fn stored_rest_pose_matches_the_baseline() {
         let head = blender::position_from_blender(v3(&first["head"]));
         let tail = blender::position_from_blender(v3(&last["tail"]));
         assert!(distance(head, j.rest_head) < 1e-4, "{} head", j.name);
-        assert!((distance(head, tail) - j.length).abs() < 1e-4, "{} length", j.name);
+        assert!(
+            (distance(head, tail) - j.length).abs() < 1e-4,
+            "{} length",
+            j.name
+        );
         if j.baseline.len() == 1 {
             let r = first["rotation_wxyz"].as_array().unwrap();
             let r: Vec<f32> = r.iter().map(|x| x.as_f64().unwrap() as f32).collect();

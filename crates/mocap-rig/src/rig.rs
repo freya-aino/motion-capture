@@ -271,8 +271,11 @@ impl Rig {
                 "bone list must equal mocap_core::topology::canonical_body_names() in order".into(),
             ));
         }
-        let by_name: BTreeMap<String, usize> =
-            names.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+        let by_name: BTreeMap<String, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i))
+            .collect();
         let rest_of = |n: &str| {
             r.bone
                 .iter()
@@ -338,17 +341,23 @@ impl Rig {
             by_name,
         };
         for m in &r.marker {
-            let joint = rig.index(&m.parent).ok_or_else(|| RigError::UnknownBone(m.parent.clone()))?;
+            let joint = rig
+                .index(&m.parent)
+                .ok_or_else(|| RigError::UnknownBone(m.parent.clone()))?;
             let j = &rig.joints[joint];
             rig.markers.push(Marker {
                 name: m.name.clone(),
                 joint,
-                local: j.rest_rotation.inverse().rotate(sub(m.position, j.rest_head)),
+                local: j
+                    .rest_rotation
+                    .inverse()
+                    .rotate(sub(m.position, j.rest_head)),
             });
         }
         for c in &rig.channels {
             for b in &c.bones {
-                rig.index(b).ok_or_else(|| RigError::UnknownBone(b.clone()))?;
+                rig.index(b)
+                    .ok_or_else(|| RigError::UnknownBone(b.clone()))?;
             }
             if c.min > 0.0 || c.max < 0.0 {
                 return Err(RigError::Invalid {
@@ -359,7 +368,8 @@ impl Rig {
         }
         for o in &rig.overlap {
             for b in &o.chain {
-                rig.index(b).ok_or_else(|| RigError::UnknownBone(b.clone()))?;
+                rig.index(b)
+                    .ok_or_else(|| RigError::UnknownBone(b.clone()))?;
             }
         }
         rig.derive_locals();
@@ -406,7 +416,9 @@ impl Rig {
             let head = match rig.joints[i].parent {
                 Some(par) => mocap_core::math::add(
                     rig.joints[par].rest_head,
-                    rig.joints[par].rest_rotation.rotate(rig.joints[i].rest_offset),
+                    rig.joints[par]
+                        .rest_rotation
+                        .rotate(rig.joints[i].rest_offset),
                 ),
                 None => rig.joints[i].rest_offset,
             };
@@ -578,7 +590,12 @@ mod tests {
     fn names_are_unique_across_both_sets() {
         let rig = Rig::canonical();
         let mut seen = HashSet::new();
-        for n in rig.joints.iter().map(|j| &j.name).chain(rig.system.iter().map(|s| &s.name)) {
+        for n in rig
+            .joints
+            .iter()
+            .map(|j| &j.name)
+            .chain(rig.system.iter().map(|s| &s.name))
+        {
             assert!(seen.insert(n.clone()), "duplicate {n}");
         }
     }
@@ -610,7 +627,12 @@ mod tests {
     #[test]
     fn only_root_is_exported() {
         let rig = Rig::canonical();
-        let exported: Vec<_> = rig.system.iter().filter(|b| b.exported).map(|b| &b.name).collect();
+        let exported: Vec<_> = rig
+            .system
+            .iter()
+            .filter(|b| b.exported)
+            .map(|b| &b.name)
+            .collect();
         assert_eq!(exported, ["root"]);
     }
 

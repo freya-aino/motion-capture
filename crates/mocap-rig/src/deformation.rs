@@ -36,7 +36,12 @@ pub fn scale_channels(pose: &mut Pose, s: f32) {
 pub fn bone_scales(rig: &Rig, pose: &Pose) -> Vec<Vec3> {
     let mut s = vec![[1.0f32; 3]; rig.len()];
     for c in &rig.channels {
-        let v = pose.channels.get(&c.name).copied().unwrap_or(0.0).clamp(c.min, c.max);
+        let v = pose
+            .channels
+            .get(&c.name)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(c.min, c.max);
         if v == 0.0 {
             continue;
         }
@@ -59,8 +64,17 @@ pub fn bone_scales(rig: &Rig, pose: &Pose) -> Vec<Vec3> {
 /// Fold the spine-curve channels into rotations: the total forward (about local X, flexion)
 /// and lateral (about local Z) bend is distributed evenly over the chain.
 pub fn apply_spine_curve(rig: &Rig, pose: &mut Pose) {
-    for c in rig.channels.iter().filter(|c| c.kind == ChannelKind::SpineCurve) {
-        let v = pose.channels.get(&c.name).copied().unwrap_or(0.0).clamp(c.min, c.max);
+    for c in rig
+        .channels
+        .iter()
+        .filter(|c| c.kind == ChannelKind::SpineCurve)
+    {
+        let v = pose
+            .channels
+            .get(&c.name)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(c.min, c.max);
         if v == 0.0 || c.bones.is_empty() {
             continue;
         }
@@ -93,7 +107,10 @@ pub fn fk_scaled(rig: &Rig, pose: &Pose, scales: &[Vec3]) -> WorldPose {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pivot {
     /// A world contact point (e.g. a locked foot), given as a joint and a local point.
-    Contact { joint: usize, local: Vec3 },
+    Contact {
+        joint: usize,
+        local: Vec3,
+    },
     Pelvis,
     Head,
 }
@@ -154,17 +171,27 @@ impl OverlapState {
         let w = fk(rig, pose);
         for (o, state) in rig.overlap.iter().zip(self.chains.iter_mut()) {
             let first = rig.idx(&o.chain[0]);
-            let parent_world = rig.joints[first].parent.map_or(w.rotations[0], |p| w.rotations[p]);
+            let parent_world = rig.joints[first]
+                .parent
+                .map_or(w.rotations[0], |p| w.rotations[p]);
             // The parent's angular velocity drives the lagging offset (opposite direction).
             let omega = match state.2 {
-                Some(prev) => scale((parent_world * prev.inverse()).canonical().to_rotation_vector(), 1.0 / dt),
+                Some(prev) => scale(
+                    (parent_world * prev.inverse())
+                        .canonical()
+                        .to_rotation_vector(),
+                    1.0 / dt,
+                ),
                 None => [0.0; 3],
             };
             state.2 = Some(parent_world);
             let (x, v) = (state.0, state.1);
             // x'' = -k x - c x' - omega' (drag): semi-implicit Euler, impulse from the parent's motion.
             let acc = sub(scale(x, -o.stiffness), scale(v, o.damping));
-            let v = add(add(v, scale(acc, dt)), scale(omega, -1.0 / o.chain.len() as f32 * 0.5));
+            let v = add(
+                add(v, scale(acc, dt)),
+                scale(omega, -1.0 / o.chain.len() as f32 * 0.5),
+            );
             let x = add(x, scale(v, dt));
             state.0 = x;
             state.1 = v;
@@ -176,8 +203,9 @@ impl OverlapState {
                 let j = rig.idx(b);
                 // World-space offset expressed in the joint's local frame.
                 let local = w.rotations[j].inverse().rotate(per);
-                pose.rotations[j] =
-                    rig.joints[j].hard.clamp((pose.rotations[j] * Quat::from_rotation_vector(local)).normalized());
+                pose.rotations[j] = rig.joints[j]
+                    .hard
+                    .clamp((pose.rotations[j] * Quat::from_rotation_vector(local)).normalized());
             }
         }
     }
@@ -260,8 +288,19 @@ mod tests {
         p.channels.insert("stretch_leg_r".into(), -0.3);
         let s = bone_scales(&rig, &p);
         let foot = rig.idx("foot_l");
-        let comp = pivot_compensation(&rig, &p, &s, Pivot::Contact { joint: foot, local: [0.0; 3] });
-        assert!(comp[1] < -0.1, "body must drop when the legs squash: {comp:?}");
+        let comp = pivot_compensation(
+            &rig,
+            &p,
+            &s,
+            Pivot::Contact {
+                joint: foot,
+                local: [0.0; 3],
+            },
+        );
+        assert!(
+            comp[1] < -0.1,
+            "body must drop when the legs squash: {comp:?}"
+        );
         let mut q = p.clone();
         q.root_position = add(q.root_position, comp);
         let before = fk(&rig, &p).heads[foot];

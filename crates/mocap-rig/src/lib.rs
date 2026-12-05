@@ -7,8 +7,8 @@ pub mod ik;
 pub mod kinematics;
 pub mod limits;
 pub mod linalg;
-pub mod solver;
 pub mod rig;
+pub mod solver;
 
 pub use kinematics::{WorldPose, fk, fk_into, rest_pose};
 pub use rig::{Group, Rig};

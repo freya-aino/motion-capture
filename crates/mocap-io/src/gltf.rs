@@ -12,9 +12,9 @@
 
 use mocap_core::math::{Quat, Rigid, Vec3};
 use mocap_core::pose::PoseFrame;
+use mocap_rig::Rig;
 use mocap_rig::deformation::bone_scales;
 use mocap_rig::kinematics::{fk, heading};
-use mocap_rig::Rig;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -82,8 +82,8 @@ fn mat4(t: &Rigid) -> [f32; 16] {
     let m = t.rotation.to_matrix();
     let p = t.translation;
     [
-        m[0][0], m[1][0], m[2][0], 0.0, m[0][1], m[1][1], m[2][1], 0.0, m[0][2], m[1][2], m[2][2], 0.0,
-        p[0], p[1], p[2], 1.0,
+        m[0][0], m[1][0], m[2][0], 0.0, m[0][1], m[1][1], m[2][1], 0.0, m[0][2], m[1][2], m[2][2],
+        0.0, p[0], p[1], p[2], 1.0,
     ]
 }
 
@@ -91,7 +91,10 @@ fn mat4(t: &Rigid) -> [f32; 16] {
 fn root_transform(rig: &Rig, w: &mocap_rig::WorldPose) -> Rigid {
     let h = heading(rig, w);
     let p = w.heads[0];
-    Rigid::new(Quat::from_axis_angle([0.0, 1.0, 0.0], h[0].atan2(h[2])), [p[0], 0.0, p[2]])
+    Rigid::new(
+        Quat::from_axis_angle([0.0, 1.0, 0.0], h[0].atan2(h[2])),
+        [p[0], 0.0, p[2]],
+    )
 }
 
 /// Build the `.glb` bytes for a clip of canonical poses.
@@ -147,19 +150,51 @@ pub fn clip_glb(rig: &Rig, frames: &[PoseFrame], name: &str) -> Result<Vec<u8>, 
     let mut add_channel = |b: &mut Builder, node: usize, path: &str, data: Vec<f32>, ty: &str| {
         let output = b.push_floats(&data, ty, false);
         samplers.push(json!({ "input": input, "output": output, "interpolation": "LINEAR" }));
-        channels.push(json!({ "sampler": samplers.len() - 1, "target": { "node": node, "path": path } }));
+        channels.push(
+            json!({ "sampler": samplers.len() - 1, "target": { "node": node, "path": path } }),
+        );
     };
     let worlds: Vec<_> = frames.iter().map(|f| fk(rig, &f.pose)).collect();
     let roots: Vec<Rigid> = worlds.iter().map(|w| root_transform(rig, w)).collect();
-    add_channel(&mut b, 0, "translation", roots.iter().flat_map(|r| r.translation).collect(), "VEC3");
-    add_channel(&mut b, 0, "rotation", roots.iter().flat_map(|r| canonical_xyzw(r.rotation)).collect(), "VEC4");
+    add_channel(
+        &mut b,
+        0,
+        "translation",
+        roots.iter().flat_map(|r| r.translation).collect(),
+        "VEC3",
+    );
+    add_channel(
+        &mut b,
+        0,
+        "rotation",
+        roots
+            .iter()
+            .flat_map(|r| canonical_xyzw(r.rotation))
+            .collect(),
+        "VEC4",
+    );
     let pelvis: Vec<Rigid> = worlds
         .iter()
         .zip(&roots)
         .map(|(w, r)| r.inverse() * w.frame(0))
         .collect();
-    add_channel(&mut b, 1, "translation", pelvis.iter().flat_map(|p| p.translation).collect(), "VEC3");
-    add_channel(&mut b, 1, "rotation", pelvis.iter().flat_map(|p| canonical_xyzw(p.rotation)).collect(), "VEC4");
+    add_channel(
+        &mut b,
+        1,
+        "translation",
+        pelvis.iter().flat_map(|p| p.translation).collect(),
+        "VEC3",
+    );
+    add_channel(
+        &mut b,
+        1,
+        "rotation",
+        pelvis
+            .iter()
+            .flat_map(|p| canonical_xyzw(p.rotation))
+            .collect(),
+        "VEC4",
+    );
     for (j, joint) in rig.joints.iter().enumerate().skip(1) {
         let data: Vec<f32> = frames
             .iter()
@@ -171,7 +206,13 @@ pub fn clip_glb(rig: &Rig, frames: &[PoseFrame], name: &str) -> Result<Vec<u8>, 
         let scales: Vec<Vec<Vec3>> = frames.iter().map(|f| bone_scales(rig, &f.pose)).collect();
         for j in 0..n {
             if scales.iter().any(|s| s[j] != [1.0; 3]) {
-                add_channel(&mut b, j + 1, "scale", scales.iter().flat_map(|s| s[j]).collect(), "VEC3");
+                add_channel(
+                    &mut b,
+                    j + 1,
+                    "scale",
+                    scales.iter().flat_map(|s| s[j]).collect(),
+                    "VEC3",
+                );
             }
         }
     }
@@ -260,7 +301,12 @@ fn glb(doc: &Value, bin: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn write_clip(path: impl AsRef<Path>, rig: &Rig, frames: &[PoseFrame], name: &str) -> Result<(), GltfError> {
+pub fn write_clip(
+    path: impl AsRef<Path>,
+    rig: &Rig,
+    frames: &[PoseFrame],
+    name: &str,
+) -> Result<(), GltfError> {
     std::fs::write(path, clip_glb(rig, frames, name)?)?;
     Ok(())
 }
@@ -287,7 +333,8 @@ mod tests {
         (0..n)
             .map(|i| {
                 let mut p: Pose = mocap_rig::rest_pose(rig);
-                p.rotations[rig.idx("forearm_l")] = Quat::from_axis_angle([1.0, 0.0, 0.0], i as f32 * 0.1);
+                p.rotations[rig.idx("forearm_l")] =
+                    Quat::from_axis_angle([1.0, 0.0, 0.0], i as f32 * 0.1);
                 p.rotations[0] = Quat::from_axis_angle([0.0, 1.0, 0.0], i as f32 * 0.05);
                 p.root_position[2] += i as f32 * 0.03;
                 p.face = vec![0.0; 52];
@@ -314,7 +361,10 @@ mod tests {
         let view = &doc["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
         let off = view["byteOffset"].as_u64().unwrap() as usize;
         let len = view["byteLength"].as_u64().unwrap() as usize;
-        bin[off..off + len].chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+        bin[off..off + len]
+            .chunks(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
     }
 
     #[test]
@@ -322,7 +372,10 @@ mod tests {
         let rig = Rig::canonical();
         let fr = frames(&rig, 5);
         let bytes = clip_glb(&rig, &fr, "take").unwrap();
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize, bytes.len());
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize,
+            bytes.len()
+        );
         let (doc, bin) = read_glb(&bytes).unwrap();
         assert_eq!(doc["nodes"].as_array().unwrap().len(), 1 + 55 + 1);
         assert_eq!(doc["skins"][0]["joints"].as_array().unwrap().len(), 56);
@@ -337,7 +390,11 @@ mod tests {
         for c in anim["channels"].as_array().unwrap() {
             let s = &anim["samplers"][c["sampler"].as_u64().unwrap() as usize];
             let out = &doc["accessors"][s["output"].as_u64().unwrap() as usize];
-            let per = if c["target"]["path"] == "weights" { 52 } else { 1 };
+            let per = if c["target"]["path"] == "weights" {
+                52
+            } else {
+                1
+            };
             assert_eq!(out["count"].as_u64().unwrap() as usize, 5 * per);
         }
         assert_eq!(doc["meshes"][0]["extras"]["targetNames"][17], "jawOpen");
@@ -373,7 +430,9 @@ mod tests {
             let s = &anim["samplers"][c["sampler"].as_u64().unwrap() as usize];
             let data = accessor_floats(&doc, &bin, s["output"].as_u64().unwrap() as usize);
             match c["target"]["path"].as_str().unwrap() {
-                "rotation" => local[node].0 = Quat(data[4 * frame..4 * frame + 4].try_into().unwrap()),
+                "rotation" => {
+                    local[node].0 = Quat(data[4 * frame..4 * frame + 4].try_into().unwrap())
+                }
                 "translation" => local[node].1 = data[3 * frame..3 * frame + 3].try_into().unwrap(),
                 _ => {}
             }
@@ -385,7 +444,11 @@ mod tests {
         }
         let w = fk(&rig, &fr[frame].pose);
         for j in 0..rig.len() {
-            assert!(distance(world[j + 1].translation, w.heads[j]) < 1e-4, "{}", rig.joints[j].name);
+            assert!(
+                distance(world[j + 1].translation, w.heads[j]) < 1e-4,
+                "{}",
+                rig.joints[j].name
+            );
         }
     }
 
@@ -395,6 +458,9 @@ mod tests {
         assert!(matches!(clip_glb(&rig, &[], "x"), Err(GltfError::Empty)));
         let mut f = frames(&rig, 1);
         f[0].pose.rotations.pop();
-        assert!(matches!(clip_glb(&rig, &f, "x"), Err(GltfError::Shape(0, 55))));
+        assert!(matches!(
+            clip_glb(&rig, &f, "x"),
+            Err(GltfError::Shape(0, 55))
+        ));
     }
 }

@@ -96,9 +96,9 @@ impl Client {
     /// `tcp:HOST:PORT` or a socket path.
     pub fn connect(target: &str, name: &str) -> Result<Client, ClientError> {
         if let Some(a) = target.strip_prefix("tcp:") {
-            let addr = a
-                .parse()
-                .map_err(|e| ClientError::Connect(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+            let addr = a.parse().map_err(|e| {
+                ClientError::Connect(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+            })?;
             return Self::connect_tcp(addr, name);
         }
         #[cfg(unix)]
@@ -124,7 +124,9 @@ impl Client {
         )?;
         match wire::read_message::<_, ServerMessage>(&mut stream)? {
             Some(ServerMessage::Welcome {
-                server, capabilities, ..
+                server,
+                capabilities,
+                ..
             }) => Ok(Client {
                 stream,
                 next_id: 1,
@@ -143,7 +145,9 @@ impl Client {
         let id = self.next_id;
         self.next_id += 1;
         wire::write_message(&mut self.stream, &ClientMessage::Request { id, command })?;
-        self.stream.set_read_timeout(None).map_err(ClientError::Connect)?;
+        self.stream
+            .set_read_timeout(None)
+            .map_err(ClientError::Connect)?;
         loop {
             match wire::read_message::<_, ServerMessage>(&mut self.stream)? {
                 Some(ServerMessage::Response { id: rid, result }) if rid == id => {
@@ -157,12 +161,25 @@ impl Client {
     }
 
     pub fn push_frame(&mut self, session: SessionId, frame: Frame) -> Result<(), ClientError> {
-        wire::write_message(&mut self.stream, &ClientMessage::PushFrame { session, frame })?;
+        wire::write_message(
+            &mut self.stream,
+            &ClientMessage::PushFrame { session, frame },
+        )?;
         Ok(())
     }
 
-    pub fn push_calibration(&mut self, session: SessionId, calibration: Calibration) -> Result<(), ClientError> {
-        wire::write_message(&mut self.stream, &ClientMessage::PushCalibration { session, calibration })?;
+    pub fn push_calibration(
+        &mut self,
+        session: SessionId,
+        calibration: Calibration,
+    ) -> Result<(), ClientError> {
+        wire::write_message(
+            &mut self.stream,
+            &ClientMessage::PushCalibration {
+                session,
+                calibration,
+            },
+        )?;
         Ok(())
     }
 
@@ -179,7 +196,10 @@ impl Client {
             Ok(Some(other)) => Err(ClientError::Unexpected(format!("{other:?}"))),
             Ok(None) => Err(ClientError::Closed),
             Err(WireError::Io(e))
-                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
             {
                 Ok(None)
             }

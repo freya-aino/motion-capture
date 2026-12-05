@@ -5,9 +5,7 @@
 //! is `pose.root_position`. Pure functions; the `_into` variants do not allocate.
 
 use crate::rig::{Placement, Rig};
-use mocap_core::math::{
-    Quat, Rigid, Vec3, add, cross, dot, length, normalize, scale, sub,
-};
+use mocap_core::math::{Quat, Rigid, Vec3, add, cross, dot, length, normalize, scale, sub};
 use mocap_core::pose::Pose;
 
 /// World-space result of FK.
@@ -26,7 +24,10 @@ impl WorldPose {
     }
 
     pub fn tail(&self, rig: &Rig, i: usize) -> Vec3 {
-        add(self.heads[i], self.rotations[i].rotate([0.0, rig.joints[i].length, 0.0]))
+        add(
+            self.heads[i],
+            self.rotations[i].rotate([0.0, rig.joints[i].length, 0.0]),
+        )
     }
 
     pub fn frame(&self, i: usize) -> Rigid {
@@ -127,7 +128,11 @@ pub fn mirror(rig: &Rig, pose: &Pose) -> Pose {
             } else {
                 k.clone()
             };
-            let v = if k == "spine_bend_lateral" || k == "smear_x" { -v } else { *v };
+            let v = if k == "spine_bend_lateral" || k == "smear_x" {
+                -v
+            } else {
+                *v
+            };
             (swapped, v)
         })
         .collect();
@@ -209,7 +214,11 @@ pub fn marker_position(rig: &Rig, w: &WorldPose, marker: usize) -> Vec3 {
 pub fn heading(rig: &Rig, w: &WorldPose) -> Vec3 {
     let f = w.rest_direction(rig, 0, [0.0, 0.0, 1.0]);
     let f = [f[0], 0.0, f[2]];
-    if length(f) < 1e-6 { [0.0, 0.0, 1.0] } else { normalize(f) }
+    if length(f) < 1e-6 {
+        [0.0, 0.0, 1.0]
+    } else {
+        normalize(f)
+    }
 }
 
 /// Distance of pole targets from their joint.
@@ -245,7 +254,10 @@ pub fn system_transforms_into(rig: &Rig, w: &WorldPose, gaze: Option<Vec3>, out:
                 let p = w.heads[0];
                 let h = heading(rig, w);
                 let yaw = h[0].atan2(h[2]);
-                Rigid::new(Quat::from_axis_angle([0.0, 1.0, 0.0], yaw), [p[0], 0.0, p[2]])
+                Rigid::new(
+                    Quat::from_axis_angle([0.0, 1.0, 0.0], yaw),
+                    [p[0], 0.0, p[2]],
+                )
             }
             Placement::CentreOfMass => Rigid::new(Quat::IDENTITY, centre_of_mass(rig, w)),
             Placement::GazeTarget => {
@@ -255,7 +267,10 @@ pub fn system_transforms_into(rig: &Rig, w: &WorldPose, gaze: Option<Vec3>, out:
                     0.5,
                 );
                 let target = gaze.unwrap_or_else(|| {
-                    add(eyes, scale(w.rest_direction(rig, head, [0.0, 0.0, 1.0]), GAZE_DISTANCE))
+                    add(
+                        eyes,
+                        scale(w.rest_direction(rig, head, [0.0, 0.0, 1.0]), GAZE_DISTANCE),
+                    )
                 });
                 Rigid::new(Quat::IDENTITY, target)
             }
@@ -283,7 +298,7 @@ pub fn system_transforms(rig: &Rig, w: &WorldPose, gaze: Option<Vec3>) -> Vec<Ri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{random_pose, Lcg};
+    use crate::testutil::{Lcg, random_pose};
     use mocap_core::math::distance;
 
     #[test]
@@ -292,7 +307,11 @@ mod tests {
         let w = fk(&rig, &rest_pose(&rig));
         for (i, j) in rig.joints.iter().enumerate() {
             assert!(distance(w.heads[i], j.rest_head) < 1e-5, "{}", j.name);
-            assert!(w.rotations[i].angle_to(j.rest_rotation) < 1e-4, "{}", j.name);
+            assert!(
+                w.rotations[i].angle_to(j.rest_rotation) < 1e-4,
+                "{}",
+                j.name
+            );
         }
     }
 
@@ -338,7 +357,11 @@ mod tests {
         let wm = fk(&rig, &m);
         for (i, j) in rig.joints.iter().enumerate() {
             let h = w.heads[i];
-            assert!(distance(wm.heads[j.mirror], [-h[0], h[1], h[2]]) < 2e-3, "{}", j.name);
+            assert!(
+                distance(wm.heads[j.mirror], [-h[0], h[1], h[2]]) < 2e-3,
+                "{}",
+                j.name
+            );
         }
     }
 

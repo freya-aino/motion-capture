@@ -62,7 +62,13 @@ pub struct SessionEnv {
 }
 
 impl Session {
-    pub fn new(id: SessionId, options: SessionOptions, tier: String, stages: Stages, env: SessionEnv) -> Arc<Session> {
+    pub fn new(
+        id: SessionId,
+        options: SessionOptions,
+        tier: String,
+        stages: Stages,
+        env: SessionEnv,
+    ) -> Arc<Session> {
         let input = Arc::new(Queue::new(env.queue_capacity));
         let s = Arc::new(Session {
             id,
@@ -104,7 +110,14 @@ impl Session {
 
     fn set_state(&self, st: SessionState) {
         *self.state.lock().expect("lock") = st;
-        self.publish(StreamKind::Frames, Event::SessionState { session: self.id, state: st }, true);
+        self.publish(
+            StreamKind::Frames,
+            Event::SessionState {
+                session: self.id,
+                state: st,
+            },
+            true,
+        );
     }
 
     pub fn info(&self) -> SessionInfo {
@@ -136,7 +149,10 @@ impl Session {
     }
 
     pub fn unsubscribe(&self, connection: u64) {
-        self.subscribers.lock().expect("lock").retain(|s| s.connection != connection);
+        self.subscribers
+            .lock()
+            .expect("lock")
+            .retain(|s| s.connection != connection);
     }
 
     pub fn set_style(&self, style: Style) {
@@ -159,7 +175,8 @@ impl Session {
     /// Accept a frame pushed by a client (Push sources) or a source thread.
     pub fn push_frame(&self, frame: Frame) -> bool {
         self.frames_in.fetch_add(1, Ordering::Relaxed);
-        self.input.push(Input::Frame(frame, Instant::now()), self.policy())
+        self.input
+            .push(Input::Frame(frame, Instant::now()), self.policy())
     }
 
     pub fn push_calibration(&self, c: Calibration) {
@@ -176,7 +193,11 @@ impl Session {
                 self.set_state(SessionState::Capturing);
                 return Ok(());
             }
-            SourceSpec::Take { path, realtime, looped } => {
+            SourceSpec::Take {
+                path,
+                realtime,
+                looped,
+            } => {
                 let mut r = TakeReader::open(path).map_err(|e| e.to_string())?;
                 if self.calibration.lock().expect("lock").is_none()
                     && let Some(c) = r.header.calibration.clone()
@@ -192,7 +213,8 @@ impl Session {
                     session_id: format!("session-{}", self.id),
                     ..Default::default()
                 };
-                let imp = mocap_io::bvh::import(&self.rig, &bvh, &opts).map_err(|e| e.to_string())?;
+                let imp =
+                    mocap_io::bvh::import(&self.rig, &bvh, &opts).map_err(|e| e.to_string())?;
                 (imp.frames, *realtime, false)
             }
         };
@@ -214,7 +236,11 @@ impl Session {
         }
         let first = frames[0].timestamp;
         let last = frames.last().expect("non-empty").timestamp;
-        let period = if frames.len() > 1 { (last - first) / (frames.len() - 1) as f64 } else { 1.0 / 30.0 };
+        let period = if frames.len() > 1 {
+            (last - first) / (frames.len() - 1) as f64
+        } else {
+            1.0 / 30.0
+        };
         let start = Instant::now();
         let mut offset = 0.0;
         let mut index = 0u64;
@@ -264,7 +290,8 @@ impl Session {
         }
         let mut h = TakeHeader::new(format!("session-{}", self.id), self.options.mode);
         h.calibration = self.calibration.lock().expect("lock").clone();
-        h.metadata.insert(keys::TIER.into(), Value::Text(self.tier.clone()));
+        h.metadata
+            .insert(keys::TIER.into(), Value::Text(self.tier.clone()));
         *rec = Some(TakeWriter::create(path, h).map_err(|e| e.to_string())?);
         Ok(())
     }
@@ -275,7 +302,12 @@ impl Session {
         while !self.input.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
-        let w = self.recording.lock().expect("lock").take().ok_or("not recording")?;
+        let w = self
+            .recording
+            .lock()
+            .expect("lock")
+            .take()
+            .ok_or("not recording")?;
         let path = w.path().display().to_string();
         let idx = w.finish().map_err(|e| e.to_string())?;
         Ok((path, idx.frames))
@@ -302,7 +334,12 @@ impl Session {
         let rate = self.options.engine_rate_hz.unwrap_or(env.sim_hz);
         let mut engine = EngineResampler::new(rate);
         let mut governor = (mode == Mode::Live).then(|| {
-            Governor::new(env.budget, self.tier.clone(), Duration::from_secs_f32(1.0 / 30.0), env.gpu)
+            Governor::new(
+                env.budget,
+                self.tier.clone(),
+                Duration::from_secs_f32(1.0 / 30.0),
+                env.gpu,
+            )
         });
         let mut last_report = Instant::now();
         let mut validator = mocap_core::validate::StreamValidator::default();
@@ -324,7 +361,11 @@ impl Session {
                     .insert(keys::LADDER_STEP.into(), Value::Int(g.step() as i64));
             }
             if let Err(e) = validator.check(&frame) {
-                tracing::warn!(session = self.id, "dropping invalid frame {}: {e}", frame.frame_index);
+                tracing::warn!(
+                    session = self.id,
+                    "dropping invalid frame {}: {e}",
+                    frame.frame_index
+                );
                 continue;
             }
             if let Some(w) = self.recording.lock().expect("lock").as_mut()
@@ -343,13 +384,34 @@ impl Session {
             if mode == Mode::Live {
                 frame.set_latency_ms(latency.as_secs_f64() * 1e3);
             }
-            self.publish(StreamKind::Frames, Event::Frame { session: self.id, frame }, false);
+            self.publish(
+                StreamKind::Frames,
+                Event::Frame {
+                    session: self.id,
+                    frame,
+                },
+                false,
+            );
             for p in poses {
                 engine.push(p.clone(), &mut engine_out);
-                self.publish(StreamKind::Poses, Event::Pose { source: self.id, frame: p }, false);
+                self.publish(
+                    StreamKind::Poses,
+                    Event::Pose {
+                        source: self.id,
+                        frame: p,
+                    },
+                    false,
+                );
             }
             for p in engine_out.drain(..) {
-                self.publish(StreamKind::Engine, Event::Engine { session: self.id, frame: p }, false);
+                self.publish(
+                    StreamKind::Engine,
+                    Event::Engine {
+                        session: self.id,
+                        frame: p,
+                    },
+                    false,
+                );
             }
             self.frames_out.fetch_add(1, Ordering::Relaxed);
             if let Some(g) = governor.as_mut() {
@@ -362,7 +424,14 @@ impl Session {
                     last_report = Instant::now();
                     let status = g.status();
                     *self.governor.lock().expect("lock") = Some(status.clone());
-                    self.publish(StreamKind::Governor, Event::Governor { session: self.id, status }, false);
+                    self.publish(
+                        StreamKind::Governor,
+                        Event::Governor {
+                            session: self.id,
+                            status,
+                        },
+                        false,
+                    );
                 }
             }
         }

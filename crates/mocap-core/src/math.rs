@@ -42,7 +42,11 @@ pub fn distance(a: Vec3, b: Vec3) -> f32 {
 /// Unit vector, or zero for a zero input.
 pub fn normalize(a: Vec3) -> Vec3 {
     let n = length(a);
-    if n == 0.0 { [0.0; 3] } else { scale(a, 1.0 / n) }
+    if n == 0.0 {
+        [0.0; 3]
+    } else {
+        scale(a, 1.0 / n)
+    }
 }
 
 pub fn lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
@@ -51,7 +55,11 @@ pub fn lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
 
 /// Any unit vector perpendicular to `a` (which must be non-zero).
 pub fn any_perpendicular(a: Vec3) -> Vec3 {
-    let helper = if a[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let helper = if a[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
     normalize(cross(a, helper))
 }
 
@@ -172,7 +180,9 @@ impl Quat {
             d = -d;
         }
         if d > 0.9995 {
-            let r = Quat(std::array::from_fn(|i| self.0[i] + (b.0[i] - self.0[i]) * t));
+            let r = Quat(std::array::from_fn(|i| {
+                self.0[i] + (b.0[i] - self.0[i]) * t
+            }));
             return r.normalized();
         }
         let theta = d.clamp(-1.0, 1.0).acos();
@@ -205,9 +215,21 @@ impl Quat {
     pub fn to_matrix(self) -> [[f32; 3]; 3] {
         let [x, y, z, w] = self.0;
         [
-            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
-            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+            [
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y - z * w),
+                2.0 * (x * z + y * w),
+            ],
+            [
+                2.0 * (x * y + z * w),
+                1.0 - 2.0 * (x * x + z * z),
+                2.0 * (y * z - x * w),
+            ],
+            [
+                2.0 * (x * z - y * w),
+                2.0 * (y * z + x * w),
+                1.0 - 2.0 * (x * x + y * y),
+            ],
         ]
     }
 
@@ -434,7 +456,11 @@ impl DualQuat {
         let mut real = [0.0f32; 4];
         let mut dual = [0.0f32; 4];
         for (dq, w) in items {
-            let sign = if dq.real.dot(first.real) < 0.0 { -1.0 } else { 1.0 };
+            let sign = if dq.real.dot(first.real) < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
             for i in 0..4 {
                 real[i] += dq.real.0[i] * w * sign;
                 dual[i] += dq.dual.0[i] * w * sign;
@@ -527,7 +553,10 @@ mod tests {
     fn rotation_vector_round_trip() {
         for v in [[0.3, -0.2, 0.9], [0.0, 0.0, 1e-9], [PI - 1e-3, 0.0, 0.0]] {
             let q = Quat::from_rotation_vector(v);
-            assert!(qclose(Quat::from_rotation_vector(q.to_rotation_vector()), q));
+            assert!(qclose(
+                Quat::from_rotation_vector(q.to_rotation_vector()),
+                q
+            ));
         }
     }
 
@@ -549,7 +578,10 @@ mod tests {
         let b = Quat::from_axis_angle([0.0, 1.0, 0.0], 1.0);
         assert!(qclose(a.slerp(b, 0.0), a));
         assert!(qclose(a.slerp(b, 1.0), b));
-        assert!(qclose(a.slerp(b, 0.5), Quat::from_axis_angle([0.0, 1.0, 0.0], 0.5)));
+        assert!(qclose(
+            a.slerp(b, 0.5),
+            Quat::from_axis_angle([0.0, 1.0, 0.0], 0.5)
+        ));
     }
 
     #[test]
@@ -603,14 +635,20 @@ mod tests {
                 v[o.axes()[1]] = FRAC_PI_2;
                 v
             });
-            assert!(qclose(Quat::from_euler(o, lock.to_euler(o)), lock), "{o:?} gimbal");
+            assert!(
+                qclose(Quat::from_euler(o, lock.to_euler(o)), lock),
+                "{o:?} gimbal"
+            );
         }
     }
 
     #[test]
     fn rigid_compose_and_inverse() {
         let a = Rigid::new(Quat::from_axis_angle([0.0, 1.0, 0.0], 0.4), [1.0, 2.0, 3.0]);
-        let b = Rigid::new(Quat::from_axis_angle([1.0, 0.0, 0.0], -0.9), [0.5, 0.0, -1.0]);
+        let b = Rigid::new(
+            Quat::from_axis_angle([1.0, 0.0, 0.0], -0.9),
+            [0.5, 0.0, -1.0],
+        );
         let p = [0.3, 0.2, 0.1];
         assert!(close((a * b).apply(p), a.apply(b.apply(p))));
         assert!(close((a * a.inverse()).apply(p), p));
@@ -618,12 +656,18 @@ mod tests {
 
     #[test]
     fn dual_quat_matches_rigid() {
-        let a = Rigid::new(Quat::from_axis_angle([0.0, 1.0, 1.0], 0.8), [1.0, -2.0, 0.5]);
+        let a = Rigid::new(
+            Quat::from_axis_angle([0.0, 1.0, 1.0], 0.8),
+            [1.0, -2.0, 0.5],
+        );
         let b = Rigid::new(Quat::from_axis_angle([1.0, 0.0, 0.0], 0.3), [0.0, 1.0, 2.0]);
         let p = [0.4, -0.7, 2.0];
         assert!(close(a.to_dual().apply(p), a.apply(p)));
         assert!(close(a.to_dual().translation(), a.translation));
-        assert!(close((a.to_dual() * b.to_dual()).apply(p), (a * b).apply(p)));
+        assert!(close(
+            (a.to_dual() * b.to_dual()).apply(p),
+            (a * b).apply(p)
+        ));
         let blended = DualQuat::blend(&[(a.to_dual(), 1.0), (a.to_dual(), 1.0)]);
         assert!(close(blended.apply(p), a.apply(p)));
     }
@@ -631,10 +675,19 @@ mod tests {
     #[test]
     fn blender_conversion_round_trips_and_maps_up() {
         let p = [1.0, 2.0, 3.0];
-        assert!(close(blender::position_to_blender(blender::position_from_blender(p)), p));
+        assert!(close(
+            blender::position_to_blender(blender::position_from_blender(p)),
+            p
+        ));
         // Blender up (+Z) is our up (+Y); Blender forward (-Y) is our +Z.
-        assert!(close(blender::position_from_blender([0.0, 0.0, 1.0]), [0.0, 1.0, 0.0]));
-        assert!(close(blender::position_from_blender([0.0, -1.0, 0.0]), [0.0, 0.0, 1.0]));
+        assert!(close(
+            blender::position_from_blender([0.0, 0.0, 1.0]),
+            [0.0, 1.0, 0.0]
+        ));
+        assert!(close(
+            blender::position_from_blender([0.0, -1.0, 0.0]),
+            [0.0, 0.0, 1.0]
+        ));
         let c = blender::axis_rotation();
         assert!(close(c.rotate([0.0, 0.0, 1.0]), [0.0, 1.0, 0.0]));
         // A rotation about Blender Z is a rotation about our Y.
