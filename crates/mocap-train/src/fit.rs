@@ -138,8 +138,8 @@ where
             Ok(bytes) => {
                 let ck = Checkpoint::decode(&bytes)?;
                 backend.load_state(&ck.state).map_err(FitError::Backend)?;
-                start_epoch = ck.epoch + 1;
-                best_val = ck.best_val_loss;
+                start_epoch = ck.resume_epoch();
+                best_val = ck.best_or(f32::INFINITY);
             }
             Err(DataError::NotFound(_)) => {}
             Err(e) => return Err(e.into()),
@@ -483,6 +483,65 @@ mod tests {
         // The wide-form `history.csv` only covers the session that wrote it.
         let csv = String::from_utf8(store.get("run/history.csv").unwrap()).unwrap();
         assert_eq!(csv.lines().count(), 1 + 7);
+    }
+
+    #[test]
+    fn a_run_that_died_mid_epoch_redoes_that_epoch_exactly_once() {
+        let store = MemoryStore::new();
+        let mut c = cfg("run");
+        c.stop_at = Some(5);
+        fit(&mut model(), &Synthetic(64), &Synthetic(16), &store, &c).unwrap();
+
+        // Epoch 5 wrote its metrics row and then the process died before the last checkpoint:
+        // that checkpoint still says 4, so the resume redoes 5.
+        let log = crate::metrics::MetricsLog::new("run");
+        log.append(
+            &store,
+            &crate::metrics::epoch_rows("run", 5, &[("val_loss", 9.0)]),
+        )
+        .unwrap();
+        let last = Checkpoint::decode(&store.get("run/last.ckpt").unwrap()).unwrap();
+        assert_eq!(last.epoch, 4);
+
+        c.stop_at = None;
+        c.resume = true;
+        let r = fit(&mut model(), &Synthetic(64), &Synthetic(16), &store, &c).unwrap();
+        assert_eq!(r.history.first().unwrap().epoch, 5);
+
+        let rows = log.read(&store).unwrap();
+        let epochs: Vec<u64> = rows
+            .iter()
+            .filter(|r| r.metric == "val_loss")
+            .map(|r| r.epoch)
+            .collect();
+        assert_eq!(epochs, (0..12).collect::<Vec<_>>());
+        // The half-written epoch keeps the value already on disk instead of gaining a second.
+        let five: Vec<f32> = rows
+            .iter()
+            .filter(|r| r.metric == "val_loss" && r.epoch == 5)
+            .map(|r| r.value)
+            .collect();
+        assert_eq!(five, vec![9.0]);
+    }
+
+    #[test]
+    fn a_resumed_run_whose_best_metric_was_nan_can_pick_a_best_again() {
+        let store = MemoryStore::new();
+        let mut c = cfg("run");
+        c.stop_at = Some(2);
+        fit(&mut model(), &Synthetic(64), &Synthetic(16), &store, &c).unwrap();
+
+        // A checkpoint from an epoch with no valid samples carries a NaN best.
+        let mut ck = Checkpoint::decode(&store.get("run/last.ckpt").unwrap()).unwrap();
+        ck.best_val_loss = f32::NAN;
+        store.put("run/last.ckpt", &ck.encode()).unwrap();
+
+        c.stop_at = None;
+        c.resume = true;
+        let r = fit(&mut model(), &Synthetic(64), &Synthetic(16), &store, &c).unwrap();
+        assert!(r.best_epoch.is_some_and(|e| e >= 3), "{:?}", r.best_epoch);
+        assert!(r.best_val_loss.is_finite(), "{}", r.best_val_loss);
+        assert!(Checkpoint::decode(&store.get("run/best.ckpt").unwrap()).is_ok());
     }
 
     #[test]

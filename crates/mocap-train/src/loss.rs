@@ -179,19 +179,96 @@ mod tests {
         assert!((a - b).abs() < 1e-5, "{a} != {b}");
     }
 
+    const ALL: [IouKind; 7] = [
+        IouKind::IoU,
+        IouKind::WIoU,
+        IouKind::EIoU,
+        IouKind::GIoU,
+        IouKind::DIoU,
+        IouKind::CIoU,
+        IouKind::SIoU,
+    ];
+
     #[test]
     fn identical_boxes_have_zero_loss_for_all_kinds() {
-        for k in [
-            IouKind::IoU,
-            IouKind::WIoU,
-            IouKind::EIoU,
-            IouKind::GIoU,
-            IouKind::DIoU,
-            IouKind::CIoU,
-        ] {
+        for k in ALL {
             let (l, i) = one(k, A, A);
             assert!(l.abs() < 1e-5 && i.abs() < 1e-5, "{k:?}: {l} {i}");
         }
+    }
+
+    #[test]
+    fn disjoint_boxes_lose_everything_and_are_penalised_further() {
+        let (p, t) = ([0.0, 0.0, 1.0, 1.0], [3.0, 3.0, 4.0, 4.0]);
+        for k in ALL {
+            let (l, i) = one(k, p, t);
+            close(i, 1.0);
+            assert!(l.is_finite(), "{k:?}: {l}");
+            // Plain IoU saturates at 1; every other kind adds a distance or shape penalty.
+            if k == IouKind::IoU {
+                close(l, 1.0);
+            } else {
+                assert!(l > 1.0, "{k:?}: {l}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_contained_box_scores_its_area_ratio_either_way_round() {
+        // Quarter the area, concentric: IoU = 1/4, so the term is 3/4 with no centre offset.
+        let (small, big) = ([0.5, 0.5, 1.5, 1.5], [0.0, 0.0, 2.0, 2.0]);
+        for k in ALL {
+            let (inside, around) = (one(k, small, big), one(k, big, small));
+            close(inside.1, 0.75);
+            close(around.1, 0.75);
+            close(inside.0, around.0);
+            if k != IouKind::SIoU {
+                // The centres coincide and the enclosing box is the larger box, so every
+                // distance-based term vanishes and only `1 - IoU` is left.
+                close(inside.0, 0.75);
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_area_prediction_scores_as_no_overlap() {
+        let (point, t) = ([1.0, 1.0, 1.0, 1.0], A);
+        for k in ALL {
+            let (l, i) = one(k, point, t);
+            close(i, 1.0);
+            assert!(l.is_finite() && l >= 1.0, "{k:?}: {l}");
+        }
+    }
+
+    #[test]
+    fn two_zero_area_boxes_are_not_a_number_and_must_be_filtered_first() {
+        // Both areas are zero, so the union is zero and `1 - 0/0` is NaN. The caller is
+        // responsible for dropping degenerate pairs: the Burn port gives such predictions an
+        // L1 pull towards the target instead of running them through this.
+        let point = [1.0, 1.0, 1.0, 1.0];
+        for k in ALL {
+            let (l, i) = one(k, point, point);
+            assert!(l.is_nan() && i.is_nan(), "{k:?}: {l} {i}");
+        }
+    }
+
+    #[test]
+    fn an_inverted_prediction_scores_as_no_overlap_but_fools_giou() {
+        // `x1 < x0`: the legacy validity test (`|area| > eps`) accepts this, and the box here
+        // covers exactly the target's corners. The intersection is empty, so the IoU term is
+        // the worst possible for every kind...
+        let inverted = [2.0, 2.0, 0.0, 0.0];
+        for k in ALL {
+            let (l, i) = one(k, inverted, A);
+            close(i, 1.0);
+            assert!(l.is_finite(), "{k:?}: {l}");
+        }
+        // ...except that GIoU's enclosing-area term goes negative (the "union" counts the
+        // negative-width box twice over), and cancels the IoU term exactly. An inverted box
+        // therefore looks *perfect* to GIoU. This is why the port requires positive width and
+        // height rather than trusting `|area|`.
+        close(one(IouKind::GIoU, inverted, A).0, 0.0);
+        assert!(one(IouKind::IoU, inverted, A).0 > 0.9);
     }
 
     #[test]

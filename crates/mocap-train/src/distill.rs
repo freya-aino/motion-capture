@@ -214,8 +214,8 @@ where
                 student
                     .load_state(&ck.state)
                     .map_err(DistillError::Student)?;
-                start_epoch = ck.epoch + 1;
-                best_gap = ck.best_val_loss;
+                start_epoch = ck.resume_epoch();
+                best_gap = ck.best_or(f32::INFINITY);
             }
             Err(DataError::NotFound(_)) => {}
             Err(e) => return Err(e.into()),

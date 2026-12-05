@@ -461,8 +461,8 @@ pub fn fit_head_only<B: HeadOnlyBackend>(
             Ok(bytes) => {
                 let ck = Checkpoint::decode(&bytes)?;
                 backend.load_state(&ck.state).map_err(fail)?;
-                start_epoch = ck.epoch + 1;
-                best_val = ck.best_val_loss;
+                start_epoch = ck.resume_epoch();
+                best_val = ck.best_or(f32::INFINITY);
             }
             Err(DataError::NotFound(_)) => {}
             Err(e) => return Err(e.into()),
