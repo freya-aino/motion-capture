@@ -23,3 +23,19 @@ pub mod sam;
 /// Re-exported so dependants never declare their own `burn` version.
 pub use burn;
 pub use error::NnError;
+
+/// Serialises every test that seeds a device.
+///
+/// Burn's RNG seed is global **per device**, not per module, so a per-module lock guards
+/// nothing: a seeded test in one module can have its seed overwritten by a `train_device` call
+/// from another module's test between its own seed and its first draw. There must be exactly
+/// one lock for the whole crate, and every seeded test must hold it.
+#[cfg(test)]
+pub(crate) static SEED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes [`SEED_LOCK`], ignoring poisoning: the lock guards a seed, not data, so a panic in one
+/// test must not cascade into every other seeded test in the crate.
+#[cfg(test)]
+pub(crate) fn seed_guard() -> std::sync::MutexGuard<'static, ()> {
+    SEED_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}

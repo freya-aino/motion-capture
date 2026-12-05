@@ -71,10 +71,6 @@ pub fn train_device(kind: DeviceKind, seed: u64) -> Device {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    /// Burn's seed is per-device and global, so seeded tests must not overlap.
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn the_cpu_is_always_available_and_is_the_fallback() {
@@ -100,7 +96,7 @@ mod tests {
 
     #[test]
     fn the_same_seed_gives_the_same_random_tensor() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let draw = |seed| {
             let device = train_device(DeviceKind::Cpu, seed);
             burn::tensor::Tensor::<1>::random([8], burn::tensor::Distribution::Default, &device)

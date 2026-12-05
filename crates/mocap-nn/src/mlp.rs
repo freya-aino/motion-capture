@@ -210,10 +210,6 @@ mod tests {
     use crate::backend::{DeviceKind, train_device};
     use burn::optim::{GradientsParams, SgdConfig};
     use mocap_data::rng::Rng;
-    use std::sync::Mutex;
-
-    /// Burn's seed is per-device and global, so seeded tests must not overlap.
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     fn cfg(input: usize, output: usize) -> MlpConfig {
         MlpConfig {
@@ -285,7 +281,7 @@ mod tests {
         // Layer norm removes the scale of the hidden activations, so the output stays of the
         // output layer's own scale however large the input. Without it the scale passes
         // straight through the ReLU to the output.
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let device = train_device(DeviceKind::Cpu, 3).inner();
         let huge: Vec<f32> = [0.5f32, -1.0, 2.0, 0.25, -0.75]
             .iter()
@@ -306,7 +302,7 @@ mod tests {
 
     #[test]
     fn forward_flat_agrees_with_a_batch_of_one_forward() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let device = train_device(DeviceKind::Cpu, 11).inner();
         let net = Mlp::new(&cfg(5, 3), &device);
         let x = vec![0.3, -1.25, 2.0, 0.0, 7.5];
@@ -320,7 +316,7 @@ mod tests {
 
     #[test]
     fn two_hundred_steps_cut_the_loss_on_a_linear_target_by_ninety_percent() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let device = train_device(DeviceKind::Cpu, 5);
         let mut rng = Rng::new(17);
         let xs: Vec<f32> = (0..64).map(|_| rng.range_f32(-1.0, 1.0)).collect();

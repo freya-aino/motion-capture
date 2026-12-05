@@ -342,10 +342,6 @@ mod tests {
     use super::*;
     use crate::mlp::Activation;
     use crate::policy::log_prob;
-    use std::sync::Mutex;
-
-    /// Burn's seed is per-device and global, so seeded tests must not overlap.
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     fn rollout(steps: usize, obs_dim: usize, action_dim: usize) -> Rollout {
         Rollout {
@@ -447,7 +443,7 @@ mod tests {
 
     #[test]
     fn update_rejects_a_rollout_of_the_wrong_width() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let mut learner = PpoLearner::new(policy_only(), net_cfg(), DeviceKind::Cpu)
             .expect("a valid configuration");
         assert!(learner.update(&rollout(4, 2, 1)).is_err());
@@ -456,7 +452,7 @@ mod tests {
 
     #[test]
     fn a_bad_configuration_is_rejected_before_anything_is_built() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let mut cfg = policy_only();
         cfg.epochs = 0;
         assert!(PpoLearner::new(cfg, net_cfg(), DeviceKind::Cpu).is_err());
@@ -480,7 +476,7 @@ mod tests {
 
     #[test]
     fn an_update_on_advantages_favouring_plus_one_moves_the_mean_towards_plus_one() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let mut learner = PpoLearner::new(policy_only(), net_cfg(), DeviceKind::Cpu)
             .expect("a valid configuration");
         let r = favouring_plus_one(&learner, 32);
@@ -494,7 +490,7 @@ mod tests {
 
     #[test]
     fn ratios_pinned_outside_the_clip_band_give_a_clip_fraction_of_one_and_no_movement() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let mut learner = PpoLearner::new(policy_only(), net_cfg(), DeviceKind::Cpu)
             .expect("a valid configuration");
         // Old log probabilities far below the current ones, so every ratio is enormous. With
@@ -510,7 +506,7 @@ mod tests {
 
     #[test]
     fn save_and_load_round_trip_to_an_identical_mean() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let mut trained = PpoLearner::new(policy_only(), net_cfg(), DeviceKind::Cpu)
             .expect("a valid configuration");
         let r = favouring_plus_one(&trained, 32);
@@ -534,7 +530,7 @@ mod tests {
 
     #[test]
     fn a_truncated_checkpoint_is_an_error_not_a_panic() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let mut learner = PpoLearner::new(policy_only(), net_cfg(), DeviceKind::Cpu)
             .expect("a valid configuration");
         assert!(learner.load(&[]).is_err());

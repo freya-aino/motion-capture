@@ -132,10 +132,6 @@ mod tests {
     use crate::mlp::{Activation, Mlp, MlpConfig, to_vec};
     use burn::module::Param;
     use mocap_data::rng::Rng;
-    use std::sync::Mutex;
-
-    /// Burn's seed is per-device and global, so seeded tests must not overlap.
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     /// One scalar weight, so a step can be checked against hand arithmetic.
     #[derive(Module, Debug)]
@@ -274,7 +270,7 @@ mod tests {
 
     #[test]
     fn both_with_and_without_sam_the_linear_fit_loses_ninety_percent_of_its_loss() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         for sam in [None, Some(SamSpec::new(0.05))] {
             let (first, last) = fit(sam, plain_spec());
             assert!(
@@ -286,7 +282,7 @@ mod tests {
 
     #[test]
     fn adam_also_fits_the_linear_target() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let (first, last) = fit(None, OptimSpec::default());
         assert!(last <= first * 0.1, "loss {first} -> {last}");
     }

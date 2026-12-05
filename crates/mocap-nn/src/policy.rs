@@ -318,10 +318,6 @@ fn standard_normal(rng: &mut Rng) -> f32 {
 mod tests {
     use super::*;
     use crate::backend::{DeviceKind, train_device};
-    use std::sync::Mutex;
-
-    /// Burn's seed is per-device and global, so seeded tests must not overlap.
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     fn cfg(shared_trunk: bool, init_log_std: f32) -> ActorCriticConfig {
         ActorCriticConfig {
@@ -336,7 +332,7 @@ mod tests {
 
     #[test]
     fn act_mean_is_deterministic_and_is_the_gaussian_mean() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let device = train_device(DeviceKind::Cpu, 1);
         for shared_trunk in [false, true] {
             let net = ActorCritic::new(&cfg(shared_trunk, 0.0), &device);
@@ -350,7 +346,7 @@ mod tests {
 
     #[test]
     fn the_log_prob_of_the_mean_matches_the_closed_form() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let device = train_device(DeviceKind::Cpu, 2);
         let net = ActorCritic::new(&cfg(false, -0.5), &device);
         let obs = [0.25f32, -1.0, 2.0, 0.5];
@@ -363,7 +359,7 @@ mod tests {
 
     #[test]
     fn the_flat_log_prob_agrees_with_the_batched_tensor_path() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let device = train_device(DeviceKind::Cpu, 4);
         let net = ActorCritic::new(&cfg(true, 0.25), &device);
         let obs = [0.25f32, -1.0, 2.0, 0.5];
@@ -382,7 +378,7 @@ mod tests {
 
     #[test]
     fn act_is_reproducible_from_a_seed_and_differs_between_seeds() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let device = train_device(DeviceKind::Cpu, 6);
         let net = ActorCritic::new(&cfg(false, 0.0), &device);
         let obs = [0.25f32, -1.0, 2.0, 0.5];
@@ -395,7 +391,7 @@ mod tests {
 
     #[test]
     fn init_log_std_is_respected_and_sets_the_spread_of_the_draws() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let device = train_device(DeviceKind::Cpu, 8);
         let obs = [0.25f32, -1.0, 2.0, 0.5];
         for init in [-2.0f32, 0.0, 0.5] {
@@ -419,7 +415,7 @@ mod tests {
 
     #[test]
     fn the_value_head_returns_one_finite_number_per_observation() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let device = train_device(DeviceKind::Cpu, 10);
         for shared_trunk in [false, true] {
             let net = ActorCritic::new(&cfg(shared_trunk, 0.0), &device);
@@ -432,7 +428,7 @@ mod tests {
 
     #[test]
     fn a_shared_trunk_has_fewer_parameters_than_separate_heads() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::seed_guard();
         let device = train_device(DeviceKind::Cpu, 12);
         let shared = ActorCritic::new(&cfg(true, 0.0), &device).num_params();
         let separate = ActorCritic::new(&cfg(false, 0.0), &device).num_params();
