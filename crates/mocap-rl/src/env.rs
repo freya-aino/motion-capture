@@ -623,10 +623,19 @@ mod tests {
     }
 
     /// The companion to the zero-policy test, which can only ever hit the step budget: a
-    /// policy that drives every joint hard must put the body down, or the fall detector and
-    /// the episode machinery are not connected to anything.
+    /// policy that drives every joint hard must *fail* an episode, not merely run out of
+    /// time.
+    ///
+    /// It fails on [`TerminationReason::TrackingError`], every time, and never on a fall —
+    /// which is worth knowing and is a property of the backend, not of the policy.
+    /// `KinematicBackend` resolves ground contact by lifting the **whole body** out of the
+    /// plane, so the root cannot sink however the legs fold, and nothing in it rotates the
+    /// free base, so the root never tilts either. Both of `FallOptions`' criteria are
+    /// therefore close to unreachable there. The fall path is tested directly instead, in
+    /// `episode` (against a state written by hand) and in `metrics` (against the
+    /// accumulator); a fall under load is something only a real solver can show.
     #[test]
-    fn a_saturated_policy_puts_the_body_down() {
+    fn a_saturated_policy_fails_an_episode_on_tracking_error() {
         let body = Body::canonical();
         let clip = stand(&body.rig, 60);
         let cfg = TrackingEnvConfig {
@@ -651,6 +660,12 @@ mod tests {
         assert!(
             reasons.iter().any(|r| r.is_failure()),
             "nothing ever failed: {reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .all(|r| *r == TerminationReason::TrackingError),
+            "this backend cannot produce anything else: {reasons:?}"
         );
     }
 

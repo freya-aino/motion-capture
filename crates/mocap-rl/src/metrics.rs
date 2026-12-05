@@ -40,9 +40,11 @@ pub struct Evaluation {
     /// Mean mechanical power proxy over the actuated joints and over every frame, watts.
     pub energy: f32,
     /// Fraction of frames on which the body counted as down. Frames, not episodes: a replay
-    /// has no episodes, and this way the same number means the same thing either way.
+    /// has no episodes, and this way the same number means the same thing either way. A frame
+    /// whose episode ended in a fall counts, which is why [`Evaluator::note_termination`]
+    /// exists — that frame is the one a vectorised environment has already reset past.
     pub fall_rate: f32,
-    /// Frames the run covered.
+    /// Frames the run covered, including the ones that ended an episode.
     pub frames: usize,
 }
 
@@ -70,6 +72,10 @@ pub struct Evaluator {
     fall: FallOptions,
     weights: RewardWeights,
     frames: usize,
+    /// Frames that ended an episode. Counted for `fall_rate` and for `frames`, but not
+    /// averaged into the other metrics: a vectorised environment has already reset past them,
+    /// so there is no post-step state left to measure.
+    terminated: usize,
     tracking: f32,
     drift: f32,
     skate: f32,
@@ -85,6 +91,7 @@ impl Evaluator {
             fall,
             weights: RewardWeights::default(),
             frames: 0,
+            terminated: 0,
             tracking: 0.0,
             drift: 0.0,
             skate: 0.0,
@@ -152,16 +159,29 @@ impl Evaluator {
         }
     }
 
+    /// Counts a frame that ended an episode. `reason` of [`TerminationReason::Fall`] is what
+    /// makes the fall rate nonzero: by the time a [`VecEnv`] has reported that done it has
+    /// already reset the environment, so the frame the body went down on is gone and
+    /// [`Evaluator::observe`] could not have seen it.
+    pub fn note_termination(&mut self, reason: TerminationReason) {
+        self.terminated += 1;
+        if reason == TerminationReason::Fall {
+            self.falls += 1;
+        }
+    }
+
     pub fn finish(&self) -> Evaluation {
+        // Means over the frames there was a state to measure; rates over every frame.
         let n = self.frames.max(1) as f32;
+        let total = (self.frames + self.terminated).max(1) as f32;
         Evaluation {
             tracking_error: self.tracking / n,
             root_drift: self.drift / n,
             foot_skate: self.skate,
             penetration: self.penetration,
             energy: self.energy / n,
-            fall_rate: self.falls as f32 / n,
-            frames: self.frames,
+            fall_rate: self.falls as f32 / total,
+            frames: self.frames + self.terminated,
         }
     }
 }
@@ -250,7 +270,7 @@ pub fn evaluate<B: PhysicsBackend>(
         let references: Vec<Pose> = (0..envs).map(|e| env.reference(e).clone()).collect();
         let was = planted.clone();
         let out = env.step(&actions);
-        let dones: Vec<bool> = out.dones.to_vec();
+        let reasons: Vec<Option<TerminationReason>> = out.reasons.to_vec();
         obs.clear();
         obs.extend_from_slice(out.obs);
 
@@ -263,15 +283,18 @@ pub fn evaluate<B: PhysicsBackend>(
                 .copied()
                 .filter(|c| was[e].iter().any(|p| p.link == c.link))
                 .collect();
-            if !dones[e] {
-                eval.observe(
+            match reasons[e] {
+                // Done: the environment has already reset, so the state that ended the
+                // episode is gone. Count the frame and why it ended, and measure nothing.
+                Some(reason) => eval.note_termination(reason),
+                None => eval.observe(
                     env.backend().body(),
                     &before[e],
                     env.backend().state(e),
                     &both,
                     &references[e],
                     &actions[e * action_dim..(e + 1) * action_dim],
-                );
+                ),
             }
             planted[e] = now;
         }
@@ -456,6 +479,66 @@ mod tests {
             loud.tracking_error
         );
         assert!(quiet.energy < loud.energy);
+    }
+
+    /// The fall that ends an episode is the one frame a vectorised environment has already
+    /// reset past, so [`Evaluator::note_termination`] is the only thing that can put it in
+    /// the rate. Driven directly, because no policy can produce a fall on this backend — see
+    /// the next test.
+    #[test]
+    fn a_noted_fall_reaches_the_fall_rate_and_the_frame_count() {
+        let fall = FallOptions::default();
+        let mut eval = Evaluator::new(fall.ground_y, fall);
+        let body = Body::canonical();
+        let clip = stand(&body.rig, 4);
+        let reference = clip.pose(0);
+        let state = BodyState::from_pose(&body, reference);
+        let action = vec![0.0f32; 3 * body.joints.len()];
+        for _ in 0..3 {
+            eval.observe(&body, &state, &state, &[], reference, &action);
+        }
+        eval.note_termination(TerminationReason::Fall);
+        eval.note_termination(TerminationReason::TimeLimit);
+        let e = eval.finish();
+        assert_eq!(e.frames, 5, "every frame counts, measured or not");
+        assert!((e.fall_rate - 1.0 / 5.0).abs() < 1e-6, "{}", e.fall_rate);
+        // The means are over the three frames there was a state to measure, so a
+        // terminated frame does not dilute them towards zero.
+        assert_eq!(e.tracking_error, 0.0);
+    }
+
+    /// Why the test above has to drive the accumulator by hand. Recorded as a test so that it
+    /// starts failing the day a real solver lands and the claim stops being true.
+    #[test]
+    fn no_policy_falls_on_the_kinematic_backend_so_its_fall_rate_is_always_zero() {
+        let body = Body::canonical();
+        let clip = stand(&body.rig, 60);
+        let cfg = TrackingEnvConfig {
+            window: 1,
+            reference_state_init: false,
+            termination: Termination {
+                max_steps: 400,
+                ..Termination::default()
+            },
+            ..TrackingEnvConfig::default()
+        };
+        let mut e =
+            TrackingEnv::new(KinematicBackend::new(body, 1), clip, cfg).expect("a valid env");
+        struct Saturated;
+        impl Controller for Saturated {
+            fn act(&mut self, _obs: &[f32], out: &mut [f32]) {
+                out.iter_mut().for_each(|v| *v = 1.0);
+            }
+        }
+        let result = evaluate(&mut e, &mut Saturated, 300);
+        // `KinematicBackend` lifts the whole body out of the ground plane, so the root
+        // cannot sink however the legs fold, and nothing rotates the free base, so it cannot
+        // tilt: both of `FallOptions`' criteria are out of reach. The episode fails on
+        // tracking error instead, which `Evaluation` does not count as a fall.
+        assert_eq!(result.fall_rate, 0.0, "{result:?}");
+        assert!(result.tracking_error > 0.0, "{result:?}");
+        assert!(result.is_finite());
+        assert_eq!(result.frames, 300, "every frame counts, measured or not");
     }
 
     #[test]
