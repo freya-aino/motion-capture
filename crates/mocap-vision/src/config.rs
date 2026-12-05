@@ -7,10 +7,49 @@ use serde::{Deserialize, Serialize};
 pub enum ConfigError {
     #[error("{0}")]
     Invalid(String),
+    /// A single field is out of range. Carries the field name and the offending value, so a
+    /// caller (and a test) can see *which* knob is wrong without parsing prose.
+    #[error("{field} = {value}: {reason}")]
+    Field {
+        field: &'static str,
+        value: String,
+        reason: String,
+    },
+}
+
+impl ConfigError {
+    /// The offending field name, for the structured variant.
+    pub fn field(&self) -> Option<&'static str> {
+        match self {
+            ConfigError::Field { field, .. } => Some(field),
+            ConfigError::Invalid(_) => None,
+        }
+    }
+
+    /// The offending value as it was rendered, for the structured variant.
+    pub fn value(&self) -> Option<&str> {
+        match self {
+            ConfigError::Field { value, .. } => Some(value),
+            ConfigError::Invalid(_) => None,
+        }
+    }
 }
 
 fn invalid<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
     Err(ConfigError::Invalid(msg.into()))
+}
+
+/// Reject one field, naming it and its value.
+pub(crate) fn bad_field<T>(
+    field: &'static str,
+    value: impl std::fmt::Display,
+    reason: impl Into<String>,
+) -> Result<T, ConfigError> {
+    Err(ConfigError::Field {
+        field,
+        value: value.to_string(),
+        reason: reason.into(),
+    })
 }
 
 /// Multi-scale residual-refinement head (RePFormer-style, `PyramidTransformerHead`).

@@ -73,4 +73,80 @@ mod tests {
         assert_eq!(t[2 * 5 + 4], full[2 * 6 + 4]); // row (channel) 2, column (position) 4
         assert_eq!(&t[0..5], &full[0..5]);
     }
+
+    /// DELIBERATE QUIRK -- DO NOT "FIX".
+    ///
+    /// The legacy `PyramidTransformer`/`LL_LM_Attention` tables call
+    /// `positionalencoding1d(length, dims)`: the arguments are swapped, so `d_model` is the
+    /// **sequence length** and the sinusoid index runs over the **channels**. The frequencies
+    /// therefore depend on the sequence length rather than on the model width, which is almost
+    /// certainly not what was intended -- but it is what the trained prototype used, so the
+    /// ported weights are only meaningful against this table. "Fixing" the argument order is a
+    /// modelling decision that invalidates those weights, not a bug fix (mocap-burn SPEC.md,
+    /// "Known legacy quirks found while porting").
+    ///
+    /// The three assertions below pin the quirk from three directions: the frequency depends on
+    /// the length, it does *not* depend on the width, and the table is the transpose of what a
+    /// conventional (dims-as-`d_model`) encoding would give.
+    #[test]
+    fn pyramid_table_frequencies_depend_on_length_not_width_which_is_the_intended_quirk() {
+        let dims = 8;
+        // 1. Same width, different length => different values. Under a conventional encoding
+        //    the per-channel frequencies would be identical and only the number of positions
+        //    would change, so column 1 of channel 2 would agree.
+        let short = pyramid_positional_table(dims, 16);
+        let long = pyramid_positional_table(dims, 64);
+        // Column 2 is the i = 1 term, the first whose frequency involves `d_model` at all.
+        let (c, p) = (2usize, 2usize);
+        assert_ne!(
+            short[c * 16 + p],
+            long[c * 64 + p],
+            "the frequency must depend on the sequence length (the swapped argument)"
+        );
+
+        // 2. Same length, different width => the shared entries are identical, because the
+        //    width does not enter the frequency at all.
+        let narrow = pyramid_positional_table(4, 16);
+        let wide = pyramid_positional_table(16, 16);
+        for channel in 0..4 {
+            assert_eq!(
+                &narrow[channel * 16..(channel + 1) * 16],
+                &wide[channel * 16..(channel + 1) * 16],
+                "channel {channel} must not depend on the table's width"
+            );
+        }
+
+        // 3. Spelled out against the primitive: the table is `pe(d_model = length)` read with
+        //    the channel as the *position* index, i.e. the transpose of the conventional table.
+        let (dims, length) = (6usize, 10usize);
+        let quirky = pyramid_positional_table(dims, length);
+        let legacy = positional_encoding_1d(length, dims).expect("both even");
+        let conventional = positional_encoding_1d(dims, length).expect("both even");
+        for c in 0..dims {
+            for p in 0..length {
+                assert_eq!(quirky[c * length + p], legacy[c * length + p]);
+            }
+        }
+        // And it is genuinely a different table from the conventional one (same element count).
+        assert_eq!(quirky.len(), conventional.len());
+        assert_ne!(quirky, conventional);
+    }
+
+    #[test]
+    fn pyramid_table_is_built_at_an_even_size_and_cropped_so_odd_sizes_work() {
+        // `make_even` exists because the ported primitive rejects an odd `d_model`; the legacy
+        // code builds one row/column too many and crops. Odd dims and odd lengths must not
+        // panic and must agree with the cropped even table.
+        assert_eq!(make_even(0), 0);
+        assert_eq!(make_even(5), 6);
+        assert_eq!(make_even(6), 6);
+        let t = pyramid_positional_table(5, 7);
+        assert_eq!(t.len(), 35);
+        let full = positional_encoding_1d(8, 6).expect("even");
+        for c in 0..5 {
+            for p in 0..7 {
+                assert_eq!(t[c * 7 + p], full[c * 8 + p], "channel {c} position {p}");
+            }
+        }
+    }
 }
