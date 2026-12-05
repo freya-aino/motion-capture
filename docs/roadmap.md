@@ -1,28 +1,141 @@
 # 08 Roadmap and Migration
 
-Status: draft · Owner: freya · Last revised: 2026-11-10
+Status: draft · Owner: freya · Last revised: 2026-12-05
 
 ## Milestones
+Status marks: ✅ exit criteria met · 🟡 partly landed, exit criteria not met · ⬜ not started.
+Per-component detail and test counts: [status](status.md).
+
 | M | Name | Scope | Exit criteria |
 | --- | --- | --- | --- |
 | M0 ✅ | Foundation | Cargo workspace; move Python to `legacy/`; crate skeletons; CI (fmt, clippy, tests, dependency-rule check); config system | `cargo test` green on CPU; dependency rule enforced in CI |
 | M1 🟡 | Burn parity | Port conv blocks, `PyramidTransformerHead`, Wise-IoU, SAM, WIDER Face reader; port ConvNeXtV2-atto weights; train face-box detector on wgpu | Forward-pass parity vs PyTorch on golden tensors; model reaches comparable val IoU; **perf gate** vs PyTorch baseline met or stack revisited |
-| M2 | Single-camera extraction | Mask-first cascade on a shared CNN backbone (instance masks, SMPL-X body head, whole-body keypoints, part classification), tracking, smoothing; robustness bake-off on wgpu for the Live backbone (DINO-pretrained, CNN and ViT candidates); Live and Transfer paths (see [modes](modes.md)) | Metrics on COCO/WFLW/MPII reported; latency per stage measured; Live tier meets the 20 % GPU/CPU/VRAM budget on the reference machine; Perception Stream emitted |
-| M3 | Interchange + takes | Schema in `mocap-core`, **Canonical Rig, system bones, deformation layer definition + FK/IK (`mocap-rig`)**, wire protocol, Take files, BVH importer (retarget-in to the Canonical Rig), daemon skeleton, CLI record/replay | Round-trip tests; FK/IK round trip and bone-length/limit invariants; a Take replays identically; mapper can be fed from BVH |
-| M4 | Physical Body + policy | Body model, `PhysicsBackend` + Rapier, PPO imitation on clean mocap | Policy tracks walk/run clips with low fall rate; deterministic eval |
-| M5 | Multi-camera fusion | Association, triangulation, skeleton solve (calibration and sync come from the external capture system) | Fused 3D beats best single view on a multi-view test set |
-| M6 | Noise-aware mapping + Blender MVP | Noise profile export, noisy-input training, **retargeting engine** (with a spike on a learned residual stage, retarget-out, rig mapping, conformance report, post-processing), Blender addon (connect, replay takes, Transfer + bake as animation priors with Faceit shape keys, Live preview within budget), Live engine output (streamed feed + glTF clip writer) | End-to-end: camera video → Blender animation on a test character in both modes (Transfer result; Live within budget and latency target); `s = 0` path complete |
-| M7 | Style | Style layer (procedural → learned), temperature, text conditioning, camera-referenced staging, squash/stretch channel | `s = 0` identity test; plausibility-vs-`s` curves; Blender slider working |
-| M8 | Hands + face | Five-digit hand keypoints, face blendshape (ARKit-52 / Faceit) regression, expression classes, hand rig, Faceit-rigged character mapping | Hand/face data flows through the stream and drives a character |
-| M9 | GPU sim | wgpu parallel articulated simulator validated against Rapier; large-scale RL | Equivalent policy quality, large speed-up |
+| M2 🟡 | Single-camera extraction | Mask-first cascade on a shared CNN backbone (instance masks, SMPL-X body head, whole-body keypoints, part classification), tracking, smoothing; robustness bake-off on wgpu for the Live backbone (DINO-pretrained, CNN and ViT candidates); Live and Transfer paths (see [modes](modes.md)) | Metrics on COCO/WFLW/MPII reported; latency per stage measured; Live tier meets the 20 % GPU/CPU/VRAM budget on the reference machine; Perception Stream emitted |
+| M3 ✅ | Interchange + takes | Schema in `mocap-core`, **Canonical Rig, system bones, deformation layer definition + FK/IK (`mocap-rig`)**, wire protocol, Take files, BVH importer (retarget-in to the Canonical Rig), daemon skeleton, CLI record/replay | Round-trip tests; FK/IK round trip and bone-length/limit invariants; a Take replays identically; mapper can be fed from BVH |
+| M4 🟡 | Physical Body + policy | Body model, `PhysicsBackend` + Rapier, PPO imitation on clean mocap | Policy tracks walk/run clips with low fall rate; deterministic eval |
+| M5 ⬜ | Multi-camera fusion | Association, triangulation, skeleton solve (calibration and sync come from the external capture system) | Fused 3D beats best single view on a multi-view test set |
+| M6 🟡 | Noise-aware mapping + Blender MVP | Noise profile export, noisy-input training, **retargeting engine** (with a spike on a learned residual stage, retarget-out, rig mapping, conformance report, post-processing), Blender addon (connect, replay takes, Transfer + bake as animation priors with Faceit shape keys, Live preview within budget), Live engine output (streamed feed + glTF clip writer) | End-to-end: camera video → Blender animation on a test character in both modes (Transfer result; Live within budget and latency target); `s = 0` path complete |
+| M7 🟡 | Style | Style layer (procedural → learned), temperature, text conditioning, camera-referenced staging, squash/stretch channel | `s = 0` identity test; plausibility-vs-`s` curves; Blender slider working |
+| M8 ⬜ | Hands + face | Five-digit hand keypoints, face blendshape (ARKit-52 / Faceit) regression, expression classes, hand rig, Faceit-rigged character mapping | Hand/face data flows through the stream and drives a character |
+| M9 ⬜ | GPU sim | wgpu parallel articulated simulator validated against Rapier; large-scale RL | Equivalent policy quality, large speed-up |
 
 Both modes are carried by every milestone: Transfer models are built first, Live students are distilled from them (M2 for extraction, M4/M6 for the policy), and the budget benchmark gates each.
 
-Milestones M2 and M4 can proceed in parallel after M3 since the two systems are decoupled; synthetic and BVH-based Perception Streams let the mapper be developed before extraction is good.
+Milestones M2 and M4 can proceed in parallel after M3 since the two systems are decoupled; synthetic and BVH-based Perception Streams let the mapper be developed before extraction is good. That is what happened, and further than planned: see *Why out of order* below.
 
-### M1 status
-Done (CPU, synthetic data): framework-free data model and training loop, Burn port of conv blocks, attention, `PyramidTransformerHead` and a from-scratch YOLO-style backbone, IoU-family losses verified against the oracle, `BurnTrainer`, checkpoint/resume, `mocap train`.
-Not done: demonstrating that the detector learns to localise (see the output-scale finding in crates/mocap-burn/SPEC.md), real-data training (datasets pending, S3), `S3Store`, pretrained ConvNeXtV2 import, SAM optimizer (plain SGD+momentum for now), numeric parity against PyTorch golden tensors (needs a Python environment with weights), the wgpu throughput gate (needs a GPU run).
+## Milestone status
+
+A large amount of work has landed, and almost none of it is *validated*. The sections below
+say per milestone which exit criteria are met and which are not, and why. Per-component test
+counts and blockers are in [status](status.md).
+
+Three blockers account for nearly every unmet criterion: **no datasets** (pending in S3, and
+`mocap-data` has no `S3Store`), **no usable GPU** (Intel integrated graphics with no Vulkan
+ICD, so `wgpu` cannot be instantiated at all) and **no dynamics solver** (`rapier3d` returns
+HTTP 403 from crates.io).
+
+### M0 — done
+Workspace, `legacy/`, crate skeletons, config system, and CI running fmt, clippy, tests,
+`tools/check_deps.py` and `tools/check_docs.py`. `cargo test` is green on CPU and the
+dependency rule — including the Burn seam — is enforced. Both exit criteria met.
+
+### M1 🟡 — the framework work is done, the gates are not
+Done, on CPU against synthetic data: the framework-free data model and training loop, the
+Burn port of the conv blocks, attention, `PyramidTransformerHead` and a from-scratch
+YOLO-style backbone, the IoU family verified against the scalar oracle, `BurnTrainer`,
+checkpoint/resume and `mocap train`. **The SAM optimiser landed** (`mocap_nn::sam`, two-pass
+step asserted in `mocap-burn`'s `tests/sam.rs`), and so did **the ConvNeXtV2 port and its
+weight loader** (`mocap_burn::convnext`, with `tools/export_timm.py` on the Python side and a
+test pinning the tensor names the two sides share).
+
+The **output-scale finding is resolved**: `mocap_burn::model::BoxParam::CenterSize` is now the
+default, and with it a from-scratch backbone overfits four synthetic rectangles to IoU 0.95 in
+400 steps (`detector_overfits_four_rectangles`). What is unproven is **real-data
+localisation**, not localisation as such.
+
+Exit criteria not met, and why:
+- *Forward-pass parity vs PyTorch on golden tensors* — the harness exists
+  (`mocap-burn/tests/convnext.rs`) and skips: no PyTorch environment and no network to fetch
+  weights. It runs end to end against synthetic goldens it writes itself, which is
+  self-consistent, not authoritative.
+- *Comparable val IoU* — no dataset.
+- *Perf gate vs the PyTorch baseline* — no GPU. The throughput gate, the cross-backend numeric
+  agreement test, the VRAM footprint report and the deformable-attention op spike have no
+  CPU-only stand-in.
+
+### M2 🟡 — the declarative layer only, no model
+Landed in `mocap-vision`: stage and cascade configs with eager shape validation, the output
+contracts derived from `mocap-core` topologies, the verified SMPL-X ↔ Canonical Rig name
+mapping, the six-rung quality ladder (kept identical to the daemon's by a test) and the
+noise-profile file format with read, write and validation.
+
+**There is no model.** The crate is framework-free by mandate and nothing has been trained.
+No exit criterion is met: no dataset metrics (no corpora), no per-stage latency (no GPU), no
+Live budget verdict (no GPU, and `mocap bench` reports GPU/VRAM as *not measured*, which makes
+the verdict undecided rather than a pass), and no Perception Stream from a camera. Blocked on
+datasets and a GPU.
+
+### M3 ✅ — complete
+Landed: the interchange schema and wire protocol (`mocap-core`), the Canonical Rig with its
+system bones, FK, limits and IK setup (`mocap-rig`), Take files and the BVH importer
+(`mocap-io`), the daemon with sessions, jobs, transports, back-pressure and the causality
+harness (`mocap-daemon`), and `mocap record` / `mocap replay` (`mocap-cli`).
+
+The exit criteria are met and tested: round trips (Take truncation and corruption sweeps, BVH
+export/import against `canonical::observe`), FK/IK round trip with bone-length and limit
+invariants, *a Take replays identically* — asserted at the socket level in `mocap-daemon` and
+again at the CLI level by `mocap replay <take> --out <out>`, with the two agreeing — and the
+mapper fed from BVH.
+
+Known gaps that are not exit criteria but are recorded in
+[open-questions](open-questions.md): the Take container has no checksum, and
+`ServerMessage::Refused` carries free text only.
+
+### M4 / M6 / M7 🟡 — the deterministic halves landed far ahead of schedule
+What landed, none of it validated:
+- **M4**: the Physical Body as data (`mocap-physics/data/body.toml`, De Leva segment ratios),
+  `Body::build` with masses, inertias and collision shapes, the `PhysicsBackend` trait, a
+  pure-Rust `KinematicBackend`, the physical metrics, and in `mocap-rl` the frozen observation
+  and action layouts, the reward, episodes with reference-state initialisation, `TrackingEnv`
+  and `VecEnv`, GAE and rollout collection, a PPO training loop with checkpoints, and an
+  evaluation harness.
+- **M6**: the noise-profile format and its reader on the mapper side, and the **complete
+  deterministic retarget path** — conformance report, auto-mapping, rest alignment, stages 1–6
+  including cleanup, post-processing on the Canonical Rig, keyframe reduction and layer
+  separation — plus the glTF writer, validated against a headless Blender 5.2 import, and the
+  pure-Python Blender addon's protocol half.
+- **M7**: the full procedural style layer, eight operators, with the `s = 0` identity asserted
+  bitwise over every subset of the stack and no `s == 0` bypass anywhere.
+
+Exit criteria not met:
+- *Policy tracks walk/run clips with low fall rate* — there is no trained policy (no corpus,
+  no GPU) and **no policy can fall on `KinematicBackend`** at all, so `fall_rate` is
+  structurally unreachable until a real solver lands. The loop demonstrably learns on
+  procedural clips; that is a statement about wiring, not about motion.
+- *Deterministic eval* — met for the kinematic backend (bit-identical repeat runs), but it is
+  determinism of a stand-in, not of physics.
+- *End-to-end camera video → Blender animation* — there is no extraction model, so the chain
+  has never been run from a camera. The `s = 0` path is complete and tested through the
+  daemon's style and retarget stages.
+- *Live within budget and latency target* — undecided, not passing: no GPU figure exists.
+- *Plausibility-vs-`s` curves* — the harness exists (`mocap_rl::metrics::plausibility_vs_s`);
+  it needs a trained policy to mean anything.
+- *Blender slider working* — the panel exists and nothing in `ui/` is verified beyond import
+  and registration.
+
+**Why out of order.** M4, M6 and M7 overtook M2 because their deterministic and procedural
+halves are the part of this system reachable with no data, no GPU and no dynamics solver:
+rig maths, IK, retargeting, procedural style, file formats, the daemon and the CLI are all
+pure CPU logic that can be specified and tested against fixtures. What was deferred is
+uniformly the part that needs a corpus, a device or a solver. The schedule risk this creates
+is that a lot of untested-against-reality code now sits upstream of the first real data, so
+the first real dataset is likely to invalidate assumptions in several crates at once.
+
+### M5, M8, M9 ⬜ — not started
+Multi-camera fusion exists only as declarations in `mocap-vision` (and depends on the external
+capture system for calibration and sync). Hands and face are present as rig bones, topologies
+and ARKit-52 channels but no hand or face model exists. The GPU simulator is gated on the
+Rapier-based pipeline working end to end, which it cannot yet be.
 
 ## Mapping from the previous README roadmap
 | Old | New |
@@ -41,15 +154,15 @@ Not done: demonstrating that the detector learns to localise (see the output-sca
 ## Legacy port table
 | Legacy file | Content | Rust destination | Notes |
 | --- | --- | --- | --- |
-| `motion_capture/model.py` | `Backbone`, `YOLOv8Head`, `PyramidTransformerHead`, `VQVAE` | `mocap-vision` (heads, backbone), `mocap-rl`/`mocap-style` (VQVAE prior) | `Backbone`/`YOLOv8Head` unused by training; port only if needed. `YOLOv8Head.compute_loss` references a missing attribute (legacy bug) |
-| `components/convolution.py` | `ConvBlock`, `BottleneckBlock`, `C2f`, `SPPF`, `Detection` | `mocap-burn::layers`, `mocap-burn::head` | Derived from ultralytics (AGPL), check licence |
+| `motion_capture/model.py` | `Backbone`, `YOLOv8Head`, `PyramidTransformerHead`, `VQVAE` | `mocap-burn` (heads, backbone), `mocap-nn` (VQVAE prior, planned) | `Backbone`/`YOLOv8Head` unused by training; port only if needed. `YOLOv8Head.compute_loss` references a missing attribute (legacy bug) |
+| `components/convolution.py` | `ConvBlock`, `BottleneckBlock`, `C2f`, `SPPF`, `Detection` | `mocap_nn::blocks` (re-exported from `mocap-burn::layers`), `mocap-burn::head` | Derived from ultralytics (AGPL), check licence |
 | `components/transformer.py` | `AttentionBlock`, `PyramidTransformer`, `LL_LM_Attention` | `mocap-burn::layers`, `mocap-burn::head` | RePFormer-based |
 | `components/RePFormer.py`, `special.py` | Earlier head, RNN energy net, discriminator (mostly commented out) | Reference only | Stale imports in legacy; not ported unless needed |
 | `data/datasets.py` | CelebA, WIDER Face, WFLW, MPII, COCO variants, HAKE, `CombinedDataset` | `mocap-data::wider_face` and sibling readers | Rework path handling |
 | `data/preprocessing.py` | Augmentations | `mocap-data::augment` | |
 | `data/thirdpartyannotations.py` | OpenPose / OpenSeeFace auto-annotation, ICP prep | `mocap-train::annotate` (optional tool) | Depends on external programs and undefined globals in legacy |
 | `utils/WiseIoU.py` | IoU-family loss | `mocap-train::loss` (oracle), `mocap-burn::iou` | |
-| `utils/sam.py` | SAM optimiser | `mocap-burn::sam` | |
+| `utils/sam.py` | SAM optimiser | `mocap_nn::sam` (re-exported from `mocap-burn`) | Landed; two-pass step pinned in `mocap-burn/tests/sam.rs` |
 | `utils/ICP.py` | Procrustes / ICP | `mocap-rig` (Procrustes/alignment) or `mocap-core::math` | |
 | `utils/torchhelpers.py` | Positional encodings, quaternion maths | `mocap-core::math`, `mocap-burn::layers`, `mocap-burn::head` | |
 | `utils/benchmark.py` | Speed test | `mocap-cli bench` | |
@@ -67,7 +180,13 @@ Not done: demonstrating that the detector learns to localise (see the output-sca
 | GPU articulated-body simulator effort | Schedule | Gated after a working pipeline; Rapier remains the reference |
 | Style generalisation and data scarcity | Weak stylisation | Procedural baseline first; keep `s = 0` guarantee |
 | Licences (AGPL snippets, research-only datasets/mocap) | Legal | Audit in M0/M1, record in 09 |
+| **Dependency availability**: `rapier3d` cannot be fetched (HTTP 403), so the reference dynamics solver does not exist | M4's exit criteria and every physics claim are unreachable; `KinematicBackend` is a behavioural stand-in only | The `rapier` feature is declared and empty with its acceptance tests written down in [mocap-physics](../crates/mocap-physics/SPEC.md); vendor or mirror the crate, or bring the GPU sim forward |
+| **No reference machine and no GPU driver** | The 20 % budget cannot be measured, so Live is permanently *undecided* rather than passing | `mocap bench` reports unmeasured figures as unmeasured; confirm the reference machine (open question in [modes](modes.md)) |
+| **Implemented-but-unvalidated code accumulating upstream of real data** | The first real dataset or solver may invalidate assumptions in several crates at once | Keep every spec's claim scoped to what was actually measured; prefer fixtures that record a defect over tests that assume correctness |
 
 ## Open questions
-- Order of M2 vs M4: which first for early motivation (extraction demo or physics demo)?
-- Retire `legacy/` at M1 parity, or keep until M6?
+- Order of M2 vs M4: settled by circumstance rather than by choice — M4's and M6/M7's
+  deterministic halves went first because they need neither data nor a GPU. The *demo*
+  question is still open: neither side can show anything end to end yet.
+- Retire `legacy/` at M1 parity, or keep until M6? Still open; M1's parity gate is blocked on
+  a PyTorch environment, so "M1 parity" is not a date yet.

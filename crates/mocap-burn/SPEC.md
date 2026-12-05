@@ -1,6 +1,6 @@
 # mocap-burn
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: implemented on CPU, unvalidated · Owner: freya · Last revised: 2026-12-05
 
 ## Stack
 - **Burn 0.22** as the tensor/autodiff/NN framework. Burn 0.22 uses a runtime-dispatched API: `Tensor<D>` and modules carry no backend type parameter, and the backend is chosen by the `Device` (`Device::flex()`, `Device::wgpu(..)`, `.autodiff()`).

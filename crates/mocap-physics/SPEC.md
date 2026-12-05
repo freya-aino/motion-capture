@@ -1,6 +1,6 @@
 # mocap-physics
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: implemented, unvalidated (no dynamics solver) · Owner: freya · Last revised: 2026-12-05
 
 ## Physical Body
 The Physical Body **is the Canonical Rig** ([mocap-rig](../mocap-rig/SPEC.md)) plus physical properties (mass, inertia, collision shapes, actuators), so its bones and joints map one-to-one onto Canonical Motion and no mapping step sits between the IK-replicated target and the policy. The face is excluded. The rig's system bones are not simulated: `com` is read from the body state, and `root` follows the pelvis ground projection.

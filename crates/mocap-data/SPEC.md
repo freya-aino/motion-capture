@@ -1,6 +1,6 @@
 # mocap-data
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: implemented against fixtures, unvalidated · Owner: freya · Last revised: 2026-12-05
 
 ## Object storage
 Datasets and checkpoints are addressed by string keys through `ObjectStore` (`get`, `put`, `list`). Implemented: `LocalStore`, `MemoryStore`. The planned dataset source is an S3-compatible bucket from a service: an `S3Store` implementing `ObjectStore` is a pending task that needs the service's endpoint, addressing style (path vs virtual-host) and credential mechanism. Training then needs no code change beyond constructing that store.

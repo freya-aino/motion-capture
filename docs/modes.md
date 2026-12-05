@@ -1,6 +1,6 @@
 # Operating Modes: Transfer and Live
 
-Status: draft · Owner: freya · Last revised: 2026-11-10
+Status: draft · Owner: freya · Last revised: 2026-12-05
 
 The system has two first-class modes. They share contracts (the Perception Stream, the Physical Body, the Retarget Rig, the daemon protocol) and differ in model variants, temporal context and resource policy. Mode is a session setting, not a build flag: both ship in the same binary.
 
@@ -66,9 +66,12 @@ Live sessions can record a Take (stream plus source video). That Take can be re-
 - Same schema, same topologies, same Physical Body, same Retarget Rig, same `s` semantics (`s = 0` is physical realism in both).
 - A Live model is never allowed to depend on future context beyond its declared lookahead; this is checked by a causality test (perturb frame *t+k*, output at *t* must not change for *k >* lookahead).
 - **Live gap** is tracked as a metric: error of Live output vs Transfer output on the same Take, per model tier. A change that widens the gap or breaks the budget fails the benchmark gate.
+  - Implemented in `mocap_train::gap` for detection boxes, the only head that exists; OKS-AP, tracking error and foot skate per tier arrive with those heads.
+  - **Caveat before any gap number is quoted**: the two modes currently disagree on when a foot is planted (Transfer enters contact at 6 cm, the Live detector at 3 cm), which widens the gap for a reason unrelated to the model tier. Defect D5 in [open-questions](open-questions.md).
 
 ## Verification
 - **Budget benchmark** (`mocap bench --mode live`): runs a reference Take at camera rate and reports GPU/CPU/VRAM use, p50/p99 frame time and end-to-end latency, on each supported backend. CI gate on the CPU-side parts; GPU parts run on a labelled runner.
+  - The CPU-side parts are implemented ([mocap-cli](../crates/mocap-cli/SPEC.md)). GPU utilisation and VRAM are reported as *not measured*, never as zero, and a Live verdict needs every cap respected **and** every figure measured — so the verdict today is **undecided**, not a pass, and stays that way until there is a machine with a working driver and a confirmed reference machine.
 - **Causality test** for every Live model and filter.
 - **Distillation quality**: Live vs Transfer metrics (OKS-AP, tracking error, foot skate) per tier.
 

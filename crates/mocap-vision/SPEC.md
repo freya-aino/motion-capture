@@ -1,6 +1,6 @@
 # 03 Extraction Pipeline
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: declarative layer only, no model · Owner: freya · Last revised: 2026-12-05
 
 ## Goal
 From one or more camera feeds, produce a Perception Stream ([mocap-core](../mocap-core/SPEC.md)) with the highest fidelity the hardware allows, by extracting information **hierarchically** (coarse to fine) per camera and then **fusing** across cameras.

@@ -1,6 +1,6 @@
 # mocap-style
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: procedural layer implemented, unvalidated · Owner: freya · Last revised: 2026-12-05
 
 ## Pipeline
 ```

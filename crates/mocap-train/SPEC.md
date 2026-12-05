@@ -1,6 +1,6 @@
 # mocap-train
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: implemented against stub backends, unvalidated · Owner: freya · Last revised: 2026-12-05
 
 ## Training infrastructure
 - Training loop in `mocap-train` using Burn's learner abstractions where suitable, otherwise a custom loop (needed for SAM's two-step closure).

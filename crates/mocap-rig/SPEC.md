@@ -1,6 +1,6 @@
 # mocap-rig
 
-Status: draft · Owner: freya · Last revised: 2026-11-06
+Status: implemented, unvalidated · Owner: freya · Last revised: 2026-12-05
 
 The **Canonical Rig**: one reference humanoid skeleton, with its IK setup, that is both the **target** for all incoming motion data and the **origin** for retargeting onto any skeleton that meets the same specification. Shared, neutral crate (depends on `mocap-core` only), so extraction and mapper can both use it without breaking the separation rule.
 

@@ -1,6 +1,6 @@
 # 01 Architecture
 
-Status: draft · Owner: freya · Last revised: 2026-11-10
+Status: draft · Owner: freya · Last revised: 2026-12-05
 
 ## Overview
 ```
@@ -30,21 +30,21 @@ legacy/          Python prototype (reference only)
 CI runs fmt, clippy, tests, `tools/check_deps.py` (separation rule) and `tools/check_docs.py` (every crate has a spec, every link resolves).
 
 ## Cargo workspace
-The current Python code moves to `legacy/` at M0; the workspace lives at the repo root.
+The Python prototype now lives in `legacy/` (reference only) and the workspace is at the repo root. What is actually implemented in each crate, and what blocks it: [status](status.md).
 
 | Crate | Responsibility | May depend on |
 | --- | --- | --- |
 | `mocap-core` | Math (quaternions, dual quaternions, transforms), shared types, the Perception Stream schema and (de)serialisation, units/coordinate conventions | std libs only |
 | `mocap-data` | Framework-agnostic data model: primitive tensors/images/boxes, `Dataset` and `ObjectStore` traits, dataset readers, preprocessing, loader | core |
-| `mocap-io` | Take files, BVH/FBX import (via external crate or converter) | core |
+| `mocap-io` | Take files, BVH/FBX import (via external crate or converter), glTF export | core, rig |
 | `mocap-vision` | Architecture configs/validation and constant tables; later tracking and multi-camera fusion | core, data, io |
-| `mocap-train` | Dataset readers, augmentation, losses, optimizers (SAM), training loops, checkpointing | core, io, vision |
+| `mocap-train` | Framework-free training: the `TrainBackend` seam, loops, schedules, checkpoints, the loss oracle, metrics, distillation and the Live gap. Readers and augmentation are `mocap-data`'s; SAM is `mocap-nn`'s | core, data, io, vision |
 | `mocap-rig` | **Canonical Rig**: reference humanoid skeleton (55 bones, five-digit hands), FK, IK setup and solvers, rig description format. Neutral: usable by both sides | core |
-| `mocap-physics` | Physical Body definition, `PhysicsBackend` trait, Rapier backend, later GPU sim | core, rig |
-| `mocap-rl` | Environments, PPO, policy networks, reward terms, training harness | core, physics |
-| `mocap-style` | Style temperature, motion-intent transforms, text conditioning | core |
+| `mocap-physics` | Physical Body definition, `PhysicsBackend` trait, kinematic backend, Rapier backend (declared, unfetchable), later GPU sim | core, rig |
+| `mocap-rl` | Environments, PPO, policy networks, reward terms, training harness | core, data, rig, physics, style, nn |
+| `mocap-style` | Style temperature, motion-intent transforms, text conditioning | core, rig |
 | `mocap-retarget` | Retargeting engine (retarget-in/out, rig mapping), animation post-processing, deformation channels (squash/stretch), export | core, rig, physics |
-| `mocap-nn` | Tensor-framework seam: Burn devices, conversions, generic blocks, optimisation | core, data |
+| `mocap-nn` | Tensor-framework seam: Burn devices, conversions, generic blocks, SAM and optimisation, MLP/actor-critic, PPO, running normalisation, checkpoint framing | core, data |
 | `mocap-daemon` | Process hosting both systems, protocol server | all of the above |
 | `mocap-cli` | Developer CLI: train, evaluate, record, replay, export | all |
 
@@ -64,6 +64,7 @@ The tensor framework is a special case of the same rule. Both sides need Burn, b
 ## Process model
 - **Daemon**: one Rust process owns GPU contexts, models and simulation. It exposes a local socket (Unix domain socket / named pipe, with a TCP-localhost option) speaking the protocol defined in 02 (stream messages) plus a small control API (sessions, config, start/stop, recording, retarget requests).
 - **Pipelines** inside the daemon run as independent tasks connected by bounded channels: `capture → extraction → (optional record) → mapper → retarget → client`. Back-pressure policy: drop oldest and degrade quality in Live mode, block in Transfer mode. Mode is a per-session setting ([modes](modes.md)); Live sessions run under a budget governor.
+- **Stages are injected, not edited in.** A pipeline's stages come from `DaemonConfig::stages`, a factory the caller supplies, rather than from a hardcoded list in `pipeline.rs`. That is what makes the causality gate a reusable harness over `pipeline::Stages` instead of a test of one model: a future Live model is covered by pointing `DaemonConfig::stages` at its factory ([mocap-daemon](../crates/mocap-daemon/SPEC.md)). Tests substitute their own stages the same way.
 - **GPU sharing**: extraction and the policy may use the same wgpu device; scheduling is cooperative via a single submission queue owned by the daemon.
 - **Transfer jobs** (take processing, training) run through the CLI or as daemon jobs with progress events.
 
@@ -76,7 +77,7 @@ All frames carry a monotonic capture timestamp in seconds (f64) from a single cl
 ## Cross-cutting concerns
 - **Config**: typed config structs loaded from TOML; no hardcoded dataset or model paths (replaces the legacy hardcoded network share).
 - **Errors/logging**: `thiserror` in libraries, `tracing` everywhere.
-- **Testing**: unit tests on CPU backend; golden-file tests using recorded takes; GPU tests gated behind a feature/CI label.
+- **Testing**: unit tests on the CPU backend; golden-file tests using recorded takes; GPU tests gated behind a feature/CI label. No GPU test has ever run (no Vulkan ICD on the development machine), so every number in this workspace is a CPU number.
 - **Licensing**: the repo is GPL-3.0; ported third-party code must be compatibility-checked (see open-questions.md).
 
 ## Open questions

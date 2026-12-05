@@ -1,6 +1,6 @@
 # 07 Blender Addon
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: Python layer implemented, UI unverified · Owner: freya · Last revised: 2026-12-05
 
 ## Principle
 A **thin, pure-Python addon** with no native code. All computation lives in `mocap-daemon`; the addon only manages UI, scene data and a socket connection. This keeps GPU contexts and long-running work out of Blender's process.

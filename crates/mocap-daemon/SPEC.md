@@ -1,6 +1,6 @@
 # mocap-daemon
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: implemented (CPU reference pipeline) · Owner: freya · Last revised: 2026-12-05
 
 One Rust process owning GPU contexts, models and simulation, serving a local socket (Unix domain socket / named pipe, TCP loopback option).
 

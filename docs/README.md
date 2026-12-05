@@ -2,6 +2,8 @@
 
 Living specifications for the Rust rewrite of the homemade motion capture system. Everything here is **draft** and expected to change; when code and spec disagree, fix one of them in the same change.
 
+A great deal of this workspace is implemented, tested and **not validated against reality**: there are no datasets, no usable GPU and no dynamics solver here. Read [status](status.md) before reading a green test suite as a working motion-capture system.
+
 ## Conventions
 - Every spec (docs and `SPEC.md`) starts with a header block: `Status` (draft / agreed / implemented), `Owner`, `Last revised`.
 - Every spec ends with an **Open questions** section. Resolved questions move into the body; unresolved ones are mirrored in [open-questions.md](open-questions.md).
@@ -16,7 +18,8 @@ Cross-cutting documents live here; each component's spec lives next to its code 
 | [modes](modes.md) | Transfer vs Live: requirements, resource budget, design rules |
 | [architecture](architecture.md) | Two-system architecture, Cargo workspace, process model |
 | [roadmap](roadmap.md) | Milestones, legacy port table, risks |
-| [open-questions](open-questions.md) | Consolidated open questions |
+| [open-questions](open-questions.md) | Consolidated open questions and known defects |
+| [status](status.md) | Per-component implementation status, test counts and blockers |
 
 | Component spec | Topic |
 | --- | --- |
@@ -24,7 +27,8 @@ Cross-cutting documents live here; each component's spec lives next to its code 
 | [retargeting survey](research/retargeting-survey.md) | Learned retargeting methods and the conclusions drawn |
 | [mocap-core](../crates/mocap-core/SPEC.md) | Perception Stream: contract between extraction and mapper |
 | [mocap-vision](../crates/mocap-vision/SPEC.md) | Hierarchical extraction and multi-camera fusion |
-| [mocap-burn](../crates/mocap-burn/SPEC.md) | Burn/wgpu stack, framework seam, backbones, losses, legacy quirks |
+| [mocap-burn](../crates/mocap-burn/SPEC.md) | Burn/wgpu stack, backbones, heads, losses, legacy quirks |
+| [mocap-nn](../crates/mocap-nn/SPEC.md) | The tensor-framework seam: the only crate besides `mocap-burn` that may name `burn` |
 | [mocap-data](../crates/mocap-data/SPEC.md) | Object storage, dataset readers, augmentation |
 | [mocap-train](../crates/mocap-train/SPEC.md) | Training loop, checkpoints, tracking |
 | [mocap-io](../crates/mocap-io/SPEC.md) | Takes, importers |

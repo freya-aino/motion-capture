@@ -1,6 +1,6 @@
 # mocap-nn
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: implemented (CPU only) · Owner: freya · Last revised: 2026-12-05
 
 The tensor-framework seam. Burn is reachable only through this crate, so that the extraction
 models ([mocap-burn](../mocap-burn/SPEC.md)) and the mapper's policy networks

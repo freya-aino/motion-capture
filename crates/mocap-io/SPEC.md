@@ -1,6 +1,6 @@
 # mocap-io
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: implemented · Owner: freya · Last revised: 2026-12-05
 
 Take files and mocap-file import. Camera capture, video decode, calibration and clock sync are provided by the external capture system and are out of scope (see [mocap-vision](../mocap-vision/SPEC.md#input)).
 

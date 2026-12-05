@@ -1,6 +1,6 @@
 # 02 Interchange Format: the Perception Stream
 
-Status: draft · Owner: freya · Last revised: 2026-11-06
+Status: implemented · Owner: freya · Last revised: 2026-12-05
 
 ## Purpose
 The only contract between extraction and the mapper. It MUST be sufficient for the mapper to work without ever seeing an image, and MUST be producible by non-camera sources (recorded mocap files, other trackers, synthetic generators used to train the policy).

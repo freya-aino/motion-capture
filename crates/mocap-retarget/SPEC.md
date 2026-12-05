@@ -1,6 +1,6 @@
 # mocap-retarget
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: deterministic path implemented, unvalidated · Owner: freya · Last revised: 2026-12-05
 
 The **retargeting engine**: maps motion between the Canonical Rig ([mocap-rig](../mocap-rig/SPEC.md)) and arbitrary skeletons that meet the same specification (humanoid, five-digit hands, Faceit-style face), in both directions, and runs the animation post-processing between physics and export.
 
