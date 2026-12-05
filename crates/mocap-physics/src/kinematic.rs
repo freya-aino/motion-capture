@@ -350,6 +350,19 @@ mod tests {
             !b.contacts(0).is_empty(),
             "the body never reached the ground"
         );
+        // It must be standing on its feet, not resting on a hip: a settle test that landed on
+        // the wrong link would say nothing about the one that matters.
+        assert!(
+            b.contacts(0).iter().all(|c| {
+                let n = &body.rig.joints[body.links[c.link].joint].name;
+                n.starts_with("foot_") || n.starts_with("toe_")
+            }),
+            "{:?}",
+            b.contacts(0)
+                .iter()
+                .map(|c| &body.rig.joints[body.links[c.link].joint].name)
+                .collect::<Vec<_>>()
+        );
         let settled = b.state(0).root.translation;
         for _ in 0..480 {
             b.step(&actions, DT).expect("steps");

@@ -1,4 +1,9 @@
-//! Physical Body definition and the `PhysicsBackend` trait; Rapier backend first, GPU backend later (see SPEC.md).
+//! Physical Body definition and the `PhysicsBackend` trait; Rapier backend next, GPU backend later (see SPEC.md).
+//!
+//! The Rapier backend is **not written yet**: `rapier3d` cannot be fetched in this
+//! environment, so the non-default `rapier` feature is reserved and carries no code. Until it
+//! lands, [`kinematic::KinematicBackend`] is the only backend, and it is a behavioural
+//! stand-in rather than a solver — read its documentation before trusting a number from it.
 //!
 //! The Physical Body *is* the Canonical Rig ([`mocap_rig`]) plus physical properties, so its
 //! links and joints map one-to-one onto Canonical Motion. The pieces:
