@@ -221,7 +221,10 @@ impl<'a> OperatorContext<'a> {
 ///
 /// Contract: `apply(.., 0.0)` leaves the window bitwise unchanged, on its own and in any
 /// combination with the others.
-pub trait Operator {
+/// `Send` because a styled stage runs on the daemon's session thread: `mocap_daemon`'s
+/// `Mapper` is `Send`, so anything it owns must be. Operators hold only their own causal
+/// state, so this costs nothing.
+pub trait Operator: Send {
     fn name(&self) -> &str;
 
     fn apply(&mut self, ctx: &OperatorContext, w: &mut Window, s: f32);

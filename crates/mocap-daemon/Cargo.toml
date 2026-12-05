@@ -9,6 +9,8 @@ publish.workspace = true
 mocap-core.workspace = true
 mocap-io.workspace = true
 mocap-rig.workspace = true
+mocap-retarget.workspace = true
+mocap-style.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

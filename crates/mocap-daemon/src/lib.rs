@@ -12,6 +12,7 @@ pub mod pipeline;
 pub mod queue;
 pub mod server;
 pub mod session;
+pub mod stages;
 
 pub use client::Client;
 pub use server::{DEFAULT_TCP_PORT, Daemon, DaemonConfig};

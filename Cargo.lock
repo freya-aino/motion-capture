@@ -3963,7 +3963,9 @@ version = "0.1.0"
 dependencies = [
  "mocap-core",
  "mocap-io",
+ "mocap-retarget",
  "mocap-rig",
+ "mocap-style",
  "thiserror 2.0.21",
  "tracing",
 ]

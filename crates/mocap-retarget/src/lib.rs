@@ -187,6 +187,15 @@ impl IkRetarget {
     }
 }
 
+impl IkRetarget {
+    /// The solve profile this retargeter was built with (`effectors::live_options` or
+    /// `transfer_options`). Exposed so a caller that selected a profile can confirm which one
+    /// it got rather than tracking it alongside.
+    pub fn options(&self) -> &SolveOptions {
+        &self.options
+    }
+}
+
 impl RetargetOut for IkRetarget {
     fn retarget(&mut self, p: &PoseFrame) -> PoseFrame {
         self.retarget_with(p, |_| {})
