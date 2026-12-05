@@ -622,6 +622,38 @@ mod tests {
         assert!(!body.joints.is_empty());
     }
 
+    /// The companion to the zero-policy test, which can only ever hit the step budget: a
+    /// policy that drives every joint hard must put the body down, or the fall detector and
+    /// the episode machinery are not connected to anything.
+    #[test]
+    fn a_saturated_policy_puts_the_body_down() {
+        let body = Body::canonical();
+        let clip = stand(&body.rig, 60);
+        let cfg = TrackingEnvConfig {
+            reference_state_init: false,
+            termination: Termination {
+                max_steps: 400,
+                ..Termination::default()
+            },
+            ..TrackingEnvConfig::default()
+        };
+        let mut env = env_with(clip, 1, cfg);
+        env.reset();
+        // Every joint pinned at one end of its hard limit: a shape no body stands up in.
+        let action = vec![1.0f32; env.action_dim()];
+        let mut reasons = Vec::new();
+        for _ in 0..400 {
+            let out = env.step(&action);
+            if let Some(r) = out.reasons[0] {
+                reasons.push(r);
+            }
+        }
+        assert!(
+            reasons.iter().any(|r| r.is_failure()),
+            "nothing ever failed: {reasons:?}"
+        );
+    }
+
     #[test]
     fn the_same_seed_gives_identical_observations() {
         let body = Body::canonical();
