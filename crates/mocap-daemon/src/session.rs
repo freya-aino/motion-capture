@@ -782,6 +782,22 @@ mod tests {
         for i in 0..3 {
             s.push_frame(frame(&rig, i, &[(1, 0.1)]));
         }
+        // `push_frame` only enqueues: the processing thread records a frame when it reaches it,
+        // so stopping straight away races it and the recorded count comes back short on a loaded
+        // machine. Wait for the frames to come out, bounded by a lack of progress rather than by
+        // the clock, so a real regression still fails instead of hanging.
+        let mut idle = Instant::now();
+        let mut seen = 0;
+        while s.info().frames_out < 3 {
+            let now = s.info().frames_out;
+            if now > seen {
+                seen = now;
+                idle = Instant::now();
+            } else if idle.elapsed() > Duration::from_secs(10) {
+                panic!("only {now} of 3 frames were processed");
+            }
+            std::thread::yield_now();
+        }
         let (got, frames) = s.stop_recording().expect("stop");
         assert_eq!((got, frames), (path.display().to_string(), 3));
         assert_eq!(s.info().recording, None);
