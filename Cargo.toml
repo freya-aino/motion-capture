@@ -14,12 +14,15 @@ toml = "0.8"
 safetensors = "0.8"
 thiserror = "2"
 ciborium = "0.2.2"
+# Reachable only through mocap-nn; see tools/check_deps.py.
+burn = { version = "0.22", default-features = false, features = ["std", "autodiff", "optim"] }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tracing-subscriber = "0.3"
 mocap-core = { path = "crates/mocap-core" }
 mocap-data = { path = "crates/mocap-data" }
+mocap-nn = { path = "crates/mocap-nn" }
 mocap-burn = { path = "crates/mocap-burn" }
 mocap-io = { path = "crates/mocap-io" }
 mocap-vision = { path = "crates/mocap-vision" }

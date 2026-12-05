@@ -3916,6 +3916,7 @@ dependencies = [
  "burn",
  "mocap-core",
  "mocap-data",
+ "mocap-nn",
  "mocap-train",
  "mocap-vision",
  "thiserror 2.0.21",
@@ -3925,13 +3926,13 @@ dependencies = [
 name = "mocap-cli"
 version = "0.1.0"
 dependencies = [
- "burn",
  "clap",
  "mocap-burn",
  "mocap-core",
  "mocap-daemon",
  "mocap-data",
  "mocap-io",
+ "mocap-nn",
  "mocap-physics",
  "mocap-retarget",
  "mocap-rl",
@@ -3985,6 +3986,17 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "mocap-nn"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "mocap-core",
+ "mocap-data",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

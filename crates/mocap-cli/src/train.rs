@@ -177,12 +177,12 @@ fn parse_loss(s: &str) -> Result<IouKind, String> {
     })
 }
 
-fn device(name: &str) -> Result<burn::tensor::Device, String> {
+fn device(name: &str) -> Result<mocap_nn::burn::tensor::Device, String> {
     match name {
-        "flex" => Ok(burn::tensor::Device::flex()),
+        "flex" => Ok(mocap_nn::burn::tensor::Device::flex()),
         #[cfg(feature = "wgpu")]
-        "wgpu" => Ok(burn::tensor::Device::wgpu(
-            burn::tensor::DeviceKind::DiscreteGpu(0),
+        "wgpu" => Ok(mocap_nn::burn::tensor::Device::wgpu(
+            mocap_nn::burn::tensor::DeviceKind::DiscreteGpu(0),
         )),
         #[cfg(not(feature = "wgpu"))]
         "wgpu" => Err("this binary was built without the `wgpu` feature".into()),

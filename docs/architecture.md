@@ -44,11 +44,14 @@ The current Python code moves to `legacy/` at M0; the workspace lives at the rep
 | `mocap-rl` | Environments, PPO, policy networks, reward terms, training harness | core, physics |
 | `mocap-style` | Style temperature, motion-intent transforms, text conditioning | core |
 | `mocap-retarget` | Retargeting engine (retarget-in/out, rig mapping), animation post-processing, deformation channels (squash/stretch), export | core, rig, physics |
+| `mocap-nn` | Tensor-framework seam: Burn devices, conversions, generic blocks, optimisation | core, data |
 | `mocap-daemon` | Process hosting both systems, protocol server | all of the above |
 | `mocap-cli` | Developer CLI: train, evaluate, record, replay, export | all |
 
 ### Hard dependency rule
-`mocap-vision`/`mocap-train` MUST NOT depend on `mocap-physics`/`mocap-rl`/`mocap-style`/`mocap-retarget`, and vice versa. Both sides depend only on the neutral crates: `mocap-core`, `mocap-rig`, `mocap-io`, `mocap-data`. A CI check (`cargo deny`/`cargo tree` script) enforces this.
+`mocap-vision`/`mocap-train` MUST NOT depend on `mocap-physics`/`mocap-rl`/`mocap-style`/`mocap-retarget`, and vice versa. Both sides depend only on the neutral crates: `mocap-core`, `mocap-rig`, `mocap-io`, `mocap-data`, `mocap-nn`. `tools/check_deps.py` enforces this.
+
+The tensor framework is a special case of the same rule. Both sides need Burn, but neither may reach it through the other, so `mocap-nn` owns the Burn dependency and the device/tensor seam: `mocap-burn` builds the extraction models on it and the mapper side builds its policy networks on it. No other crate may depend on `burn` directly, which the same check enforces.
 
 ## Motion pipeline
 1. **Ingest**: Perception Stream, or BVH/other skeletons via *retarget-in*.

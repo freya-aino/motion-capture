@@ -8,14 +8,15 @@ publish.workspace = true
 [features]
 default = ["flex"]
 # Pure-Rust CPU backend: used by tests and as the reference.
-flex = ["burn/flex"]
+flex = ["burn/flex", "mocap-nn/flex"]
 # Vendor-agnostic GPU backend (Vulkan / Metal / DX12) via CubeCL.
-wgpu = ["burn/wgpu"]
+wgpu = ["burn/wgpu", "mocap-nn/wgpu"]
 
 [dependencies]
 mocap-core.workspace = true
 mocap-data.workspace = true
+mocap-nn.workspace = true
 mocap-train.workspace = true
 mocap-vision.workspace = true
 thiserror.workspace = true
-burn = { version = "0.22", default-features = false, features = ["std", "autodiff", "optim"] }
+burn.workspace = true

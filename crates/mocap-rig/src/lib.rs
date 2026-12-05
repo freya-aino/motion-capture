@@ -13,8 +13,11 @@ pub mod solver;
 pub use kinematics::{WorldPose, fk, fk_into, rest_pose};
 pub use rig::{Group, Rig};
 
-#[cfg(test)]
-pub(crate) mod testutil {
+/// Deterministic generators for invariant tests, shared with the crates that build on the
+/// rig. Behind the `testutil` feature and outside the public API guarantee: it exists so
+/// that the mapper crates assert against *these* limit semantics rather than a stale copy.
+#[cfg(any(test, feature = "testutil"))]
+pub mod testutil {
     use crate::rig::Rig;
     use mocap_core::math::Quat;
     use mocap_core::pose::Pose;
@@ -23,6 +26,7 @@ pub(crate) mod testutil {
     pub struct Lcg(pub u64);
 
     impl Lcg {
+        /// The next value in `[0, 1)`.
         pub fn next_f32(&mut self) -> f32 {
             self.0 = self
                 .0
@@ -31,6 +35,7 @@ pub(crate) mod testutil {
             ((self.0 >> 40) as f32) / ((1u64 << 24) as f32)
         }
 
+        /// The next value in `[lo, hi)`.
         pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
             lo + (hi - lo) * self.next_f32()
         }
