@@ -45,9 +45,12 @@ impl Attached {
     pub(crate) fn attach(socket: Option<&Path>, who: &str) -> Fallible<Attached> {
         let path = socket.map_or_else(DaemonConfig::default_socket, Path::to_path_buf);
         let target = path.to_str().ok_or("socket path is not valid UTF-8")?;
+        // Phrased as reachability rather than as absence: the connection can also fail because
+        // the path is unusable (too long for a Unix socket, say), and claiming no daemon is
+        // running would send the reader looking in the wrong place.
         let client = Client::connect(target, who).map_err(|e| {
             format!(
-                "no daemon at {}: {e} (start one, or pass --socket)",
+                "cannot reach a daemon at {}: {e} (is one running? --socket selects another)",
                 path.display()
             )
         })?;
