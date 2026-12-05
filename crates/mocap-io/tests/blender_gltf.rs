@@ -165,7 +165,7 @@ fn blender_reproduces_the_exported_skeleton_and_animation() {
         parent_of["root"], None,
         "`root` is the armature's root bone"
     );
-    for (j, joint) in rig.joints.iter().enumerate() {
+    for joint in &rig.joints {
         let want = joint.parent.map_or("root", |p| rig.joints[p].name.as_str());
         assert_eq!(
             parent_of
@@ -175,7 +175,6 @@ fn blender_reproduces_the_exported_skeleton_and_animation() {
             "parent of {}",
             joint.name
         );
-        let _ = j;
     }
 
     // The animated channels: translation and rotation of `root` and `pelvis`, rotation of
@@ -188,11 +187,12 @@ fn blender_reproduces_the_exported_skeleton_and_animation() {
             .map(|(_, v)| v.as_array().unwrap().len())
             .sum()
     };
-    let located: Vec<&str> = channels
+    let mut located: Vec<&str> = channels
         .keys()
         .filter(|k| k.ends_with(".location"))
         .map(|k| k.as_str())
         .collect();
+    located.sort();
     assert_eq!(
         located,
         [

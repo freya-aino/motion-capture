@@ -80,7 +80,6 @@ if arms:
                 "head": list(m.translation),
                 # Blender order is (w, x, y, z); the project's is [x, y, z, w].
                 "quat": [q.x, q.y, q.z, q.w],
-                "tail": list(arm.matrix_world @ pb.tail),
             }
         samples.append({"frame": f, "bones": bones})
     report["samples"] = samples
