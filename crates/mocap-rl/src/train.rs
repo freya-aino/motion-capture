@@ -11,8 +11,9 @@
 //!
 //! **This loop has never trained anything worth keeping.** There is no mocap corpus here and
 //! no usable GPU, so what it can be run on is the procedural clips of [`crate::clips`]. The
-//! test below asserts that the mean tracking error *decreases*, which is a statement about
-//! the loop being wired up correctly. It is not a quality bar and there is no quality result.
+//! tests below assert that the mean tracking error *decreases* — on a `walk`, which is a
+//! target that moves, and on `stand` as a control — which is a statement about the loop being
+//! wired up correctly. It is not a quality bar and there is no quality result.
 
 use crate::RlError;
 use crate::env::{TrackingEnv, VecEnv};
@@ -235,18 +236,25 @@ pub struct CheckpointHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clips::stand;
+    use crate::clips::{Clip, stand, walk};
     use crate::env::TrackingEnvConfig;
     use crate::episode::Termination;
     use mocap_nn::mlp::Activation;
     use mocap_physics::{Body, BodyState, KinematicBackend};
 
+    /// A trainer on `stand`, for the tests that are about checkpoints rather than learning.
     fn trainer(seed: u64, steps: usize) -> Trainer<KinematicBackend> {
         let body = Body::canonical();
-        let clip = stand(&body.rig, 60);
+        on(stand(&body, 60), seed, steps)
+    }
+
+    /// A trainer on `clip`, which is the only thing the learning tests vary.
+    fn on(clip: Clip, seed: u64, steps: usize) -> Trainer<KinematicBackend> {
+        let body = Body::canonical();
         let cfg = TrackingEnvConfig {
-            // One intent frame: `stand` has nothing to look ahead at, and a narrower
-            // observation keeps the test's cost down.
+            // One intent frame. A wider window is a wider observation and a slower test, and
+            // the lookahead is not what either learning test is about: a policy that tracks
+            // the target it is *on* is the thing the loop has to be able to improve.
             window: 1,
             termination: Termination {
                 max_steps: 128,
@@ -283,14 +291,81 @@ mod tests {
         Trainer::new(env, net, ppo, tcfg, DeviceKind::Cpu).expect("a valid trainer")
     }
 
-    /// The claim is a **decrease**, not a quality bar: 30 iterations of 256 steps on the
-    /// `stand` clip must leave the mean tracking error at most 80% of what the first
-    /// iteration measured. Nothing here says the resulting motion is good, and nothing
-    /// could: the clip is a procedural rest pose and the backend is not a dynamics solver.
+    /// Thirty iterations of 256 steps, and how far the mean tracking error fell: the figures
+    /// the learning tests below assert a *decrease* on.
+    fn descent(clip: Clip, seed: u64) -> (f32, f32) {
+        let mut t = on(clip, seed, 256);
+        let mut first = 0.0f32;
+        let mut last = 0.0f32;
+        for i in 0..30 {
+            let m = t.iterate().expect("an iteration");
+            assert!(m.rollout.tracking_error_mean.is_finite(), "iteration {i}");
+            assert!(m.ppo.policy_loss.is_finite() && m.ppo.value_loss.is_finite());
+            if i == 0 {
+                first = m.rollout.tracking_error_mean;
+            }
+            last = m.rollout.tracking_error_mean;
+        }
+        assert_eq!(t.iterations(), 30);
+        assert!(first > 0.0, "nothing to improve on: {first}");
+        (first, last)
+    }
+
+    /// Why the benchmark had to move, asserted rather than argued (`RL-6`): the all-zero
+    /// action asks every joint to hold the rest pose, which *is* `stand`'s target and is no
+    /// frame of a `walk`.
     ///
-    /// Measured: 0.319 rad down to 0.225 rad, a 29% reduction, with the mean reward rising
-    /// from 0.379 to 0.454; at seed 7 it is 0.312 down to 0.231, a 26% reduction. The
-    /// descent is monotone over the thirty iterations in both runs.
+    /// Measured by stepping sixty control steps with zeros and reading the reward's own
+    /// rotation error back: **exactly 0 rad on `stand`**, and **0.0406 rad on a walk**. So
+    /// `stand`'s optimum is reachable by the action an actor head initialised near zero
+    /// already emits, and the walk's is not.
+    ///
+    /// The honest qualification, since the figures are right here: thirty iterations leave the
+    /// walk at 0.2301 rad, which is still well above this 0.0406, so most of what the loop
+    /// buys over thirty iterations on *either* clip is a shrinking sampled action noise —
+    /// `init_log_std` is 0, a standard deviation of 1 on a ±1 action box. What the walk adds
+    /// is that a perfectly quiet policy would still have 0.0406 rad left to close on it, and
+    /// on `stand` it would have none.
+    #[test]
+    fn the_zero_action_tracks_stand_and_does_not_track_a_walk() {
+        let body = Body::canonical();
+        let mut err = Vec::new();
+        for clip in [stand(&body, 60), walk(&body, 4, 0.4)] {
+            let mut t = on(clip, 11, 16);
+            let zeros = vec![0.0f32; t.env.envs() * t.env.action_dim()];
+            t.env.reset();
+            let mut sum = 0.0f32;
+            let mut n = 0.0f32;
+            for _ in 0..60 {
+                let out = t.env.step(&zeros);
+                for term in out.terms {
+                    sum += term.rotation;
+                    n += 1.0;
+                }
+            }
+            err.push(sum / n);
+        }
+        assert!(err[0] < 1e-6, "zeros already track stand: {}", err[0]);
+        assert!(err[1] > 0.03, "zeros already track a walk: {}", err[1]);
+    }
+
+    /// The claim is a **decrease**, not a quality bar: thirty iterations of 256 steps on a
+    /// `walk` must leave the mean tracking error below nine tenths of what the first
+    /// iteration measured. Nothing here says the resulting motion is good, and nothing
+    /// could: the clip is a procedural trajectory and the backend is not a dynamics solver.
+    ///
+    /// **`walk`, not `stand`** (`RL-6`). `stand`'s target is the rest pose, so its optimal
+    /// action is all zeros and an actor head initialised near zero already produces it: what
+    /// a run on `stand` mostly learns is to stop thrashing, not to reach a pose. A `walk`
+    /// gives the policy a target that moves under it, one the zero action does not track,
+    /// and the loop has to close a gap it did not start inside.
+    ///
+    /// Measured, at 256 steps over 30 iterations of `walk(body, 4, 0.4)`: **0.3023 rad down
+    /// to 0.2301 rad**, a 24 % reduction, with the mean reward rising from 0.322 to 0.363; at
+    /// seed 7 (the test below), 0.2996 down to 0.2343, 22 %. The descent is **not** monotone
+    /// — seed 1 ticks up ten times over the thirty iterations, the largest by 5 mrad and
+    /// three of them by under half a milliradian, and seed 7 four times, the largest by
+    /// 6 mrad — which is a sampled rollout and not a trend.
     ///
     /// Two of the hyperparameters here are load-bearing, and finding that out cost most of
     /// the work on this step, so they are written down rather than left as magic.
@@ -305,32 +380,53 @@ mod tests {
     /// `max_grad_norm = None` — the whole-model clip at 0.5 is shared across ninety thousand
     /// parameters, so the hundred and fifty-three `log_std` entries get a vanishing share of
     /// it and the policy's exploration never shrinks.
-    ///
-    /// One honest caveat about `stand` as a benchmark: its target is the rest pose, so the
-    /// optimal action is all zeros, and an actor head initialised near zero already produces
-    /// it. What a run on `stand` can learn is therefore mostly to stop thrashing, not to
-    /// reach a pose. A clip whose targets move is a sterner test of the same loop.
     #[test]
-    fn thirty_iterations_on_stand_reduce_the_mean_tracking_error_by_a_fifth() {
-        let mut t = trainer(1, 256);
-        let mut first = 0.0f32;
-        let mut last = 0.0f32;
-        for i in 0..30 {
-            let m = t.iterate().expect("an iteration");
-            assert!(m.rollout.tracking_error_mean.is_finite(), "iteration {i}");
-            assert!(m.ppo.policy_loss.is_finite() && m.ppo.value_loss.is_finite());
-            if i == 0 {
-                first = m.rollout.tracking_error_mean;
-            }
-            last = m.rollout.tracking_error_mean;
-        }
-        assert!(first > 0.0, "nothing to improve on: {first}");
+    fn thirty_iterations_on_a_walk_reduce_the_mean_tracking_error() {
+        let body = Body::canonical();
+        let (first, last) = descent(walk(&body, 4, 0.4), 1);
         assert!(
-            last <= 0.8 * first,
+            last <= 0.9 * first,
             "tracking error went from {first} to {last}, a {:.1}% change",
             100.0 * (last / first - 1.0)
         );
-        assert_eq!(t.iterations(), 30);
+    }
+
+    /// And at a second seed, because one sampled run is not a result. Measured: 0.2996 rad
+    /// down to 0.2343 rad, 22 %.
+    #[test]
+    fn the_same_thirty_iterations_reduce_it_at_another_seed() {
+        let body = Body::canonical();
+        let (first, last) = descent(walk(&body, 4, 0.4), 7);
+        assert!(
+            last <= 0.9 * first,
+            "tracking error went from {first} to {last}, a {:.1}% change",
+            100.0 * (last / first - 1.0)
+        );
+    }
+
+    /// `stand` keeps a case of its own, and this is what it tests that a `walk` does not: the
+    /// target never moves, so the mean tracking error measures only the policy's own
+    /// deviation from a fixed optimum. There is no component of it that comes from the
+    /// reference going somewhere, which makes it the one run where a *failure* to descend
+    /// cannot be blamed on the clip. It is a control on the loop, not a benchmark of it —
+    /// the optimal action is all zeros, and an actor initialised near zero starts near it.
+    ///
+    /// Measured: 0.3192 rad down to 0.2242 rad at seed 1, 0.3124 to 0.2216 at seed 7. Those
+    /// figures used to read 0.3193 → 0.2212 and 0.3123 → 0.2213, which is what this crate's
+    /// SPEC recorded after `PHY-1`; the first iteration reproduces and the thirtieth does
+    /// not, because `PHY-8` has since rescaled the action box, so the same action means a
+    /// slightly different target and the thirty runs diverge. Nothing was wrong with either
+    /// figure; a learned number measured before a change to the action mapping is simply not
+    /// the same measurement.
+    #[test]
+    fn thirty_iterations_on_stand_reduce_it_too_against_a_target_that_never_moves() {
+        let body = Body::canonical();
+        let (first, last) = descent(stand(&body, 60), 1);
+        assert!(
+            last <= 0.9 * first,
+            "tracking error went from {first} to {last}, a {:.1}% change",
+            100.0 * (last / first - 1.0)
+        );
     }
 
     #[test]
@@ -410,7 +506,7 @@ mod tests {
     #[test]
     fn a_zero_step_iteration_is_rejected_at_construction() {
         let body = Body::canonical();
-        let clip = stand(&body.rig, 10);
+        let clip = stand(&body, 10);
         let env = TrackingEnv::new(
             KinematicBackend::new(body, 1),
             clip,

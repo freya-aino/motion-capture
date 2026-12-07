@@ -166,7 +166,7 @@ mod tests {
     fn a_rest_state_never_terminates() {
         let body = Body::canonical();
         let t = Termination::default();
-        let pose = grounded_rest(&body.rig);
+        let pose = grounded_rest(&body);
         let state = BodyState::from_pose(&body, &pose);
         assert_eq!(terminated(&body, &state, Some(&pose), 0, &t), None);
         assert_eq!(terminated(&body, &state, None, 0, &t), None);
@@ -176,7 +176,7 @@ mod tests {
     fn a_root_below_the_fall_height_gives_fall() {
         let body = Body::canonical();
         let t = Termination::default();
-        let mut pose = grounded_rest(&body.rig);
+        let mut pose = grounded_rest(&body);
         let mut state = BodyState::from_pose(&body, &pose);
         let rest = mocap_physics::metrics::rest_root_height(&body);
         state.root.translation[1] = rest * (t.fall.min_root_height - 0.1);
@@ -191,7 +191,7 @@ mod tests {
     fn a_tilted_root_gives_fall_before_the_tracking_error_is_consulted() {
         let body = Body::canonical();
         let t = Termination::default();
-        let pose = grounded_rest(&body.rig);
+        let pose = grounded_rest(&body);
         let mut state = BodyState::from_pose(&body, &pose);
         let world =
             Quat::from_rotation_vector([t.fall.max_tilt + 0.3, 0.0, 0.0]) * state.root.rotation;
@@ -206,7 +206,7 @@ mod tests {
     fn losing_the_targets_root_gives_tracking_error() {
         let body = Body::canonical();
         let t = Termination::default();
-        let pose = grounded_rest(&body.rig);
+        let pose = grounded_rest(&body);
         let mut state = BodyState::from_pose(&body, &pose);
         state.root.translation[0] += t.max_root_error + 0.1;
         assert_eq!(
@@ -221,7 +221,7 @@ mod tests {
     fn a_non_finite_state_terminates_before_anything_else_is_asked() {
         let body = Body::canonical();
         let t = Termination::default();
-        let pose = grounded_rest(&body.rig);
+        let pose = grounded_rest(&body);
         let mut state = BodyState::from_pose(&body, &pose);
         state.root_velocity[0] = f32::NAN;
         assert_eq!(
@@ -237,7 +237,7 @@ mod tests {
             max_steps: 5,
             ..Termination::default()
         };
-        let pose = grounded_rest(&body.rig);
+        let pose = grounded_rest(&body);
         let state = BodyState::from_pose(&body, &pose);
         assert_eq!(terminated(&body, &state, Some(&pose), 4, &t), None);
         assert_eq!(
@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn reference_state_initialisation_reproduces_the_clip_pose_to_one_micron() {
         let body = Body::canonical();
-        let clip = stand(&body.rig, 8);
+        let clip = stand(&body, 8);
         for i in 0..clip.len() {
             let s = reference_state(&clip, i, &body);
             let back = s.to_pose(&body);
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn reference_state_initialisation_carries_the_clips_finite_difference_velocity() {
         let body = Body::canonical();
-        let mut clip = stand(&body.rig, 8);
+        let mut clip = stand(&body, 8);
         // A root sliding sideways and one joint turning, so there is something to difference.
         let j = body.joints[5].joint;
         for (i, f) in clip.frames.iter_mut().enumerate() {
@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn a_still_clip_initialises_to_a_still_state() {
         let body = Body::canonical();
-        let clip = stand(&body.rig, 6);
+        let clip = stand(&body, 6);
         let s = reference_state(&clip, 3, &body);
         assert_eq!(s.root_velocity, [0.0; 3]);
         assert_eq!(s.root_angular, [0.0; 3]);
@@ -321,7 +321,7 @@ mod tests {
     fn terminating_on_a_pose_the_body_does_not_hold_is_a_tracking_error() {
         let body = Body::canonical();
         let t = Termination::default();
-        let pose = grounded_rest(&body.rig);
+        let pose = grounded_rest(&body);
         let mut away: Pose = pose.clone();
         for a in &body.joints {
             away.rotations[a.joint] = Quat::from_rotation_vector([1.4, 0.0, 0.0]);

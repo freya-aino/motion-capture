@@ -19,9 +19,12 @@
 //! swing ball of radius pi, so a triple is a lossy encoding of some legal rotations (see
 //! [`crate::action`]) while four components never are.
 //!
-//! The `latent` block is a reserved slot. There is no motion prior yet — a VQVAE belongs in
-//! `mocap-nn`, whose SPEC claims it — so today it carries [`mocap_style::StyleParams::latent`]
-//! or zeros. Because the slot already exists, adding the prior later is not a layout change.
+//! The `latent` block is a reserved slot, and today it carries
+//! [`mocap_style::StyleParams::latent`] or zeros. `mocap-nn`'s VQVAE motion prior now exists
+//! and [`crate::prior::MotionPrior::latent`] produces exactly this slot's width, so filling it
+//! with the prior's latent instead of the style's is a decision nobody has made — and, because
+//! the slot is already here, would not be a layout change either. What the prior is used for
+//! so far is the reward's plausibility term ([`crate::prior`]).
 
 use mocap_core::math::{Quat, Vec3, sub};
 use mocap_core::pose::Pose;

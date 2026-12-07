@@ -5,6 +5,16 @@
 //! plausibility measure that disagrees with the reward's measure of the same thing would be
 //! worse than no measure at all.
 //!
+//! **`fall_rate` is not a number on every backend** (`RL-8`). `mocap_physics::KinematicBackend`
+//! resolves ground contact by lifting the whole body out of the plane and nothing in it
+//! rotates the free base, so neither of `FallOptions`' criteria can be reached and no policy
+//! can fall: the fraction of frames the body was down is *structurally* zero there, and a zero
+//! in a report is indistinguishable from a good result. So a backend declares whether a fall
+//! is reachable at all ([`FallCapable`]) and [`Evaluation::fall_rate`] is a [`FallRate`],
+//! which is either `Measured` or `NotMeasurable` with the reason. The declaration belongs on
+//! `mocap_physics::PhysicsBackend` itself and this crate may not add it there, so it is a
+//! local trait implemented for the one backend that exists; `RL-11` is the other half.
+//!
 //! [`plausibility_vs_s`] sweeps the style temperature and returns the curve, which is the
 //! plot `mocap-style`'s SPEC wants: how much physical plausibility a given amount of style
 //! costs. The curve is only as meaningful as the policy that produced it, and no policy
@@ -24,6 +34,103 @@ use mocap_physics::{
 };
 use mocap_style::StyleParams;
 
+/// Whether a fall is reachable on a backend at all, and why not when it is not.
+///
+/// This is a statement about the simulator, not about a policy or a run. A backend with no
+/// constraint solver and no free-base rotation cannot produce the state `mocap_physics::fallen`
+/// is looking for, however badly a policy behaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallReachability {
+    /// A fall is producible, so counting them measures something.
+    Reachable,
+    /// It is not, and this is why. A fall rate from such a backend is a structural zero.
+    Unreachable(&'static str),
+}
+
+impl FallReachability {
+    pub fn is_reachable(&self) -> bool {
+        matches!(self, FallReachability::Reachable)
+    }
+}
+
+/// A backend that says whether a fall can happen in it.
+///
+/// It belongs on `mocap_physics::PhysicsBackend`, next to the rest of what a backend declares
+/// about itself, and this crate may not edit that trait (`RL-11` is the item that moves it
+/// there). Until then it is a local trait: a backend from anywhere has to be given an
+/// implementation here before [`evaluate`] will run on it, which is the point — the question
+/// has to be answered rather than defaulted.
+pub trait FallCapable {
+    fn fall_reachability(&self) -> FallReachability;
+}
+
+/// Why `KinematicBackend` reads `NotMeasurable`, verbatim in every report it produces.
+pub const KINEMATIC_CANNOT_FALL: &str = "KinematicBackend resolves ground contact by lifting \
+     the whole body out of the plane and nothing in it rotates the free base, so neither of \
+     FallOptions' criteria is reachable (D9, PHY-4)";
+
+impl FallCapable for mocap_physics::KinematicBackend {
+    fn fall_reachability(&self) -> FallReachability {
+        FallReachability::Unreachable(KINEMATIC_CANNOT_FALL)
+    }
+}
+
+/// The fraction of frames a body counted as down, or the reason that fraction would be a
+/// structural zero.
+///
+/// There is no `f32` to read out of a `NotMeasurable`: `measured` returns an `Option`, and a
+/// report that wants a number has to say what it does with the absence of one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FallRate {
+    /// Frames the body counted as down over frames measured, on a backend where a fall is
+    /// reachable.
+    Measured(f32),
+    NotMeasurable {
+        why: &'static str,
+    },
+}
+
+impl FallRate {
+    /// The rate, or `None` when the backend cannot fall.
+    pub fn measured(&self) -> Option<f32> {
+        match self {
+            FallRate::Measured(v) => Some(*v),
+            FallRate::NotMeasurable { .. } => None,
+        }
+    }
+
+    pub fn is_measurable(&self) -> bool {
+        self.measured().is_some()
+    }
+
+    /// `v` on a reachable backend, `NotMeasurable` otherwise.
+    pub fn of(reachability: FallReachability, v: f32) -> FallRate {
+        match reachability {
+            FallReachability::Reachable => FallRate::Measured(v),
+            FallReachability::Unreachable(why) => FallRate::NotMeasurable { why },
+        }
+    }
+}
+
+impl Default for FallRate {
+    /// Not a zero: an `Evaluation` nothing has been folded into has not measured a fall rate
+    /// of nought, it has not measured one.
+    fn default() -> FallRate {
+        FallRate::NotMeasurable {
+            why: "nothing has been measured yet",
+        }
+    }
+}
+
+impl std::fmt::Display for FallRate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FallRate::Measured(v) => write!(f, "{v:.4}"),
+            FallRate::NotMeasurable { why } => write!(f, "not measurable: {why}"),
+        }
+    }
+}
+
 /// What one evaluation run measured.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Evaluation {
@@ -39,11 +146,12 @@ pub struct Evaluation {
     pub penetration: f32,
     /// Mean mechanical power proxy over the actuated joints and over every frame, watts.
     pub energy: f32,
-    /// Fraction of frames on which the body counted as down. Frames, not episodes: a replay
+    /// Fraction of frames on which the body counted as down — or [`FallRate::NotMeasurable`]
+    /// on a backend where a fall cannot happen at all (`RL-8`). Frames, not episodes: a replay
     /// has no episodes, and this way the same number means the same thing either way. A frame
     /// whose episode ended in a fall counts, which is why [`Evaluator::note_termination`]
     /// exists — that frame is the one a vectorised environment has already reset past.
-    pub fall_rate: f32,
+    pub fall_rate: FallRate,
     /// Frames the run covered, including the ones that ended an episode.
     pub frames: usize,
 }
@@ -57,7 +165,7 @@ impl Evaluation {
             self.foot_skate,
             self.penetration,
             self.energy,
-            self.fall_rate,
+            self.fall_rate.measured().unwrap_or(0.0),
         ]
         .iter()
         .all(|v| v.is_finite())
@@ -70,6 +178,7 @@ impl Evaluation {
 pub struct Evaluator {
     ground_y: f32,
     fall: FallOptions,
+    reachability: FallReachability,
     weights: RewardWeights,
     frames: usize,
     /// Frames that ended an episode. Counted for `fall_rate` and for `frames`, but not
@@ -85,10 +194,13 @@ pub struct Evaluator {
 }
 
 impl Evaluator {
-    pub fn new(ground_y: f32, fall: FallOptions) -> Evaluator {
+    /// `reachability` is the backend's own answer to whether a fall can happen
+    /// ([`FallCapable`]); it decides whether [`Evaluation::fall_rate`] is a number.
+    pub fn new(ground_y: f32, fall: FallOptions, reachability: FallReachability) -> Evaluator {
         Evaluator {
             ground_y,
             fall,
+            reachability,
             weights: RewardWeights::default(),
             frames: 0,
             terminated: 0,
@@ -180,7 +292,7 @@ impl Evaluator {
             foot_skate: self.skate,
             penetration: self.penetration,
             energy: self.energy / n,
-            fall_rate: self.falls as f32 / total,
+            fall_rate: FallRate::of(self.reachability, self.falls as f32 / total),
             frames: self.frames + self.terminated,
         }
     }
@@ -239,7 +351,7 @@ impl Controller for Policy<'_> {
 ///
 /// Every environment is measured into one [`Evaluation`], which is what a batched backend is
 /// for. The reference each frame is judged against is the clean clip, never a corrupted one.
-pub fn evaluate<B: PhysicsBackend>(
+pub fn evaluate<B: PhysicsBackend + FallCapable>(
     env: &mut TrackingEnv<B>,
     controller: &mut dyn Controller,
     steps: usize,
@@ -249,7 +361,7 @@ pub fn evaluate<B: PhysicsBackend>(
     let action_dim = env.action_dim();
     let ground_y = env.config().termination.fall.ground_y;
     let fall = env.config().termination.fall;
-    let mut eval = Evaluator::new(ground_y, fall);
+    let mut eval = Evaluator::new(ground_y, fall, env.backend().fall_reachability());
     let mut actions = vec![0.0f32; envs * action_dim];
     let mut obs: Vec<f32> = env.reset().to_vec();
     // Planted-on-both-frames contacts, per environment.
@@ -308,7 +420,9 @@ pub fn evaluate<B: PhysicsBackend>(
 /// clip that is itself physically consistent reads zero skate, zero drift and no falls.
 pub fn replay(body: &Body, clip: &Clip) -> Evaluation {
     let fall = FallOptions::default();
-    let mut eval = Evaluator::new(fall.ground_y, fall);
+    // A replay has no backend: the state *is* the clip, so a clip whose pose satisfies
+    // `fallen` reports a fall, and the rate is a measurement of the clip.
+    let mut eval = Evaluator::new(fall.ground_y, fall, FallReachability::Reachable);
     let action = vec![0.0f32; 3 * body.joints.len()];
     let links = crate::obs::contact_links(body);
     for i in 1..clip.len() {
@@ -336,7 +450,7 @@ pub fn replay(body: &Body, clip: &Clip) -> Evaluation {
 /// The plausibility-versus-style curve: one [`Evaluation`] per style temperature.
 ///
 /// The environment's style is restored before returning, so a caller can keep using it.
-pub fn plausibility_vs_s<B: PhysicsBackend>(
+pub fn plausibility_vs_s<B: PhysicsBackend + FallCapable>(
     env: &mut TrackingEnv<B>,
     controller: &mut dyn Controller,
     steps: usize,
@@ -357,16 +471,25 @@ pub fn plausibility_vs_s<B: PhysicsBackend>(
 
 /// Fraction of a run's episodes that ended in a fall, for a caller that would rather count
 /// episodes than frames. [`Evaluation::fall_rate`] counts frames; this counts endings.
-pub fn fall_rate_by_episode(reasons: &[Option<TerminationReason>]) -> f32 {
+///
+/// `reachability` is the backend's declaration, for the same reason as there: a run with no
+/// episode in it, and a run on a backend that cannot fall, both have no rate to report rather
+/// than a rate of zero.
+pub fn fall_rate_by_episode(
+    reasons: &[Option<TerminationReason>],
+    reachability: FallReachability,
+) -> FallRate {
     let episodes = reasons.iter().filter(|r| r.is_some()).count();
     if episodes == 0 {
-        return 0.0;
+        return FallRate::NotMeasurable {
+            why: "no episode ended in this run",
+        };
     }
     let falls = reasons
         .iter()
         .filter(|r| **r == Some(TerminationReason::Fall))
         .count();
-    falls as f32 / episodes as f32
+    FallRate::of(reachability, falls as f32 / episodes as f32)
 }
 
 #[cfg(test)]
@@ -382,14 +505,14 @@ mod tests {
     #[test]
     fn a_perfect_replay_has_no_skate_no_drift_and_no_falls() {
         let body = Body::canonical();
-        let mut clip = walk(&body.rig, 1, 0.4);
-        clip.ground_to_body(&body);
+        let clip = walk(&body, 1, 0.4);
         let e = replay(&body, &clip);
         assert_eq!(e.frames, clip.len() - 1);
         // The body *is* the clip, so there is nothing to track and nothing drifts.
         assert_eq!(e.tracking_error, 0.0);
         assert_eq!(e.root_drift, 0.0);
-        assert_eq!(e.fall_rate, 0.0);
+        // A replay's state *is* the clip, so a fall is reachable here and reads zero.
+        assert_eq!(e.fall_rate, FallRate::Measured(0.0));
         // Skate: f32 rounding in the local-to-world round trip, not motion.
         assert!(e.foot_skate < 1e-5, "{}", e.foot_skate);
         assert!(e.is_finite());
@@ -398,9 +521,9 @@ mod tests {
     #[test]
     fn an_injected_one_centimetre_slide_reads_as_one_centimetre_of_skate() {
         let body = Body::canonical();
-        let clip = stand(&body.rig, 4);
+        let clip = stand(&body, 4);
         let fall = FallOptions::default();
-        let mut eval = Evaluator::new(fall.ground_y, fall);
+        let mut eval = Evaluator::new(fall.ground_y, fall, FallReachability::Reachable);
         let reference = clip.pose(0);
         let previous = BodyState::from_pose(&body, reference);
         // The whole body slid 1 cm along +X between the two frames, so every planted contact
@@ -424,7 +547,7 @@ mod tests {
 
     fn env(envs: usize) -> TrackingEnv<KinematicBackend> {
         let body = Body::canonical();
-        let clip = stand(&body.rig, 40);
+        let clip = stand(&body, 40);
         let cfg = TrackingEnvConfig {
             window: 1,
             termination: Termination {
@@ -454,7 +577,8 @@ mod tests {
             "a random policy tracks nothing"
         );
         assert!(result.energy >= 0.0 && result.penetration >= 0.0);
-        assert!((0.0..=1.0).contains(&result.fall_rate));
+        // This backend cannot fall, so there is no number to put in a range (`RL-8`).
+        assert!(!result.fall_rate.is_measurable(), "{}", result.fall_rate);
     }
 
     #[test]
@@ -488,9 +612,9 @@ mod tests {
     #[test]
     fn a_noted_fall_reaches_the_fall_rate_and_the_frame_count() {
         let fall = FallOptions::default();
-        let mut eval = Evaluator::new(fall.ground_y, fall);
+        let mut eval = Evaluator::new(fall.ground_y, fall, FallReachability::Reachable);
         let body = Body::canonical();
-        let clip = stand(&body.rig, 4);
+        let clip = stand(&body, 4);
         let reference = clip.pose(0);
         let state = BodyState::from_pose(&body, reference);
         let action = vec![0.0f32; 3 * body.joints.len()];
@@ -501,18 +625,24 @@ mod tests {
         eval.note_termination(TerminationReason::TimeLimit);
         let e = eval.finish();
         assert_eq!(e.frames, 5, "every frame counts, measured or not");
-        assert!((e.fall_rate - 1.0 / 5.0).abs() < 1e-6, "{}", e.fall_rate);
+        let rate = e
+            .fall_rate
+            .measured()
+            .expect("a reachable backend reports a number");
+        assert!((rate - 1.0 / 5.0).abs() < 1e-6, "{}", e.fall_rate);
         // The means are over the three frames there was a state to measure, so a
         // terminated frame does not dilute them towards zero.
         assert_eq!(e.tracking_error, 0.0);
     }
 
-    /// Why the test above has to drive the accumulator by hand. Recorded as a test so that it
+    /// Why the test above has to drive the accumulator by hand, and `RL-8`'s whole claim:
+    /// a saturated policy on this backend produces **no** fall, and what the evaluation
+    /// reports for it is *not measurable* rather than zero. Recorded as a test so that it
     /// starts failing the day a real solver lands and the claim stops being true.
     #[test]
-    fn no_policy_falls_on_the_kinematic_backend_so_its_fall_rate_is_always_zero() {
+    fn a_backend_that_cannot_fall_reports_no_fall_rate_rather_than_a_zero() {
         let body = Body::canonical();
-        let clip = stand(&body.rig, 60);
+        let clip = stand(&body, 60);
         let cfg = TrackingEnvConfig {
             window: 1,
             reference_state_init: false,
@@ -530,12 +660,29 @@ mod tests {
                 out.iter_mut().for_each(|v| *v = 1.0);
             }
         }
+        assert_eq!(
+            e.backend().fall_reachability(),
+            FallReachability::Unreachable(KINEMATIC_CANNOT_FALL)
+        );
         let result = evaluate(&mut e, &mut Saturated, 300);
         // `KinematicBackend` lifts the whole body out of the ground plane, so the root
         // cannot sink however the legs fold, and nothing rotates the free base, so it cannot
         // tilt: both of `FallOptions`' criteria are out of reach. The episode fails on
-        // tracking error instead, which `Evaluation` does not count as a fall.
-        assert_eq!(result.fall_rate, 0.0, "{result:?}");
+        // tracking error instead, which `Evaluation` does not count as a fall — and the
+        // structural zero that would come of counting is not reportable as a number.
+        assert_eq!(
+            result.fall_rate,
+            FallRate::NotMeasurable {
+                why: KINEMATIC_CANNOT_FALL
+            },
+            "{result:?}"
+        );
+        assert_eq!(result.fall_rate.measured(), None);
+        assert!(
+            result.fall_rate.to_string().starts_with("not measurable:"),
+            "{}",
+            result.fall_rate
+        );
         assert!(result.tracking_error > 0.0, "{result:?}");
         assert!(result.is_finite());
         assert_eq!(result.frames, 300, "every frame counts, measured or not");
@@ -561,15 +708,39 @@ mod tests {
 
     #[test]
     fn the_episode_fall_rate_counts_endings_not_frames() {
-        assert_eq!(fall_rate_by_episode(&[]), 0.0);
-        assert_eq!(fall_rate_by_episode(&[None, None]), 0.0);
+        let open = FallReachability::Reachable;
+        // No episode ended: nothing to report, and in particular not a zero.
+        assert!(!fall_rate_by_episode(&[], open).is_measurable());
+        assert!(!fall_rate_by_episode(&[None, None], open).is_measurable());
         assert_eq!(
-            fall_rate_by_episode(&[
-                Some(TerminationReason::Fall),
-                Some(TerminationReason::TimeLimit),
-                None
-            ]),
-            0.5
+            fall_rate_by_episode(
+                &[
+                    Some(TerminationReason::Fall),
+                    Some(TerminationReason::TimeLimit),
+                    None
+                ],
+                open
+            ),
+            FallRate::Measured(0.5)
         );
+        // And on a backend that cannot fall, the same endings are not a rate either.
+        assert!(
+            !fall_rate_by_episode(
+                &[Some(TerminationReason::TrackingError)],
+                FallReachability::Unreachable(KINEMATIC_CANNOT_FALL)
+            )
+            .is_measurable()
+        );
+    }
+
+    /// The default is not a zero. An `Evaluation` nothing has been folded into has measured
+    /// no fall rate, which is a different claim from "no falls".
+    #[test]
+    fn a_default_evaluation_has_no_fall_rate_rather_than_a_zero_one() {
+        let e = Evaluation::default();
+        assert!(!e.fall_rate.is_measurable(), "{}", e.fall_rate);
+        assert_eq!(e.fall_rate.measured(), None);
+        assert!(e.is_finite());
+        assert_eq!(e.frames, 0);
     }
 }

@@ -22,6 +22,7 @@ use crate::clips::Clip;
 use crate::episode::{Termination, TerminationReason, reference_state, terminated};
 use crate::noise::Corruption;
 use crate::obs::{ObsContext, ObsLayout};
+use crate::prior::{MotionPrior, PriorLayout, WindowBuffer};
 use crate::reward::{RewardInput, RewardTerms, RewardWeights, evaluate};
 use mocap_core::pose::Pose;
 use mocap_data::rng::Rng;
@@ -73,10 +74,13 @@ pub struct TrackingEnvConfig {
     pub reference_state_init: bool,
     /// Whether the observation carries a phase scalar.
     pub phase: bool,
-    /// Re-ground every clip frame to the body's collision spheres
-    /// ([`crate::clips::ground_to_body`]) when it is installed. On by default: a clip
-    /// grounded to the rig alone floats about 6 cm above where the body can stand, and a
-    /// policy would be charged for the whole gap.
+    /// Ground every clip frame on the body when the clip is installed, through
+    /// `mocap_physics::grounding` — the workspace's one definition of grounded (DEC-1). On by
+    /// default. The procedural clips of [`crate::clips`] are generated grounded on the body
+    /// they are built for, so this moves nothing for them; it is what keeps a clip from
+    /// anywhere else from charging the policy for the gap between the clip and the floor. A
+    /// clip grounded on the rig's lowest *joint* rather than on the body sits 1.5 cm low on
+    /// the canonical body — 6.2 cm before `PHY-1` shrank the foot box.
     pub ground_clip_to_body: bool,
 }
 
@@ -115,6 +119,11 @@ pub struct TrackingEnv<B: PhysicsBackend> {
     previous: Vec<BodyState>,
     confidence: Vec<Vec<f32>>,
     corruption: Option<Corruption>,
+    /// The learned plausibility term's other half: `None` means the term stays at zero
+    /// ([`crate::prior`]).
+    prior: Option<MotionPrior>,
+    /// Rolling window of the frames each environment's body has produced, for the prior.
+    windows: Vec<WindowBuffer>,
     obs: Vec<f32>,
     rewards: Vec<f32>,
     dones: Vec<bool>,
@@ -134,7 +143,7 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
         cfg: TrackingEnvConfig,
     ) -> Result<TrackingEnv<B>, RlError> {
         if cfg.ground_clip_to_body {
-            clip.ground_to_body(backend.body());
+            clip.ground(backend.body());
         }
         if clip.is_empty() {
             return Err(RlError::Invalid {
@@ -171,6 +180,8 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
             target,
             rng: Rng::from_parts(&[cfg.seed, 0xE5A1]),
             corruption: None,
+            prior: None,
+            windows: Vec::new(),
             obs_layout,
             action_layout,
             clip,
@@ -202,7 +213,7 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
             });
         }
         if self.cfg.ground_clip_to_body {
-            clip.ground_to_body(self.backend.body());
+            clip.ground(self.backend.body());
         }
         self.clip = clip;
         self.reset();
@@ -219,6 +230,35 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
 
     pub fn corruption(&self) -> Option<&Corruption> {
         self.corruption.as_ref()
+    }
+
+    /// Wire a learned motion prior into the reward, or take it out again.
+    ///
+    /// This is one half of the flag `RL-5` is behind; the other is
+    /// [`RewardWeights::prior`]'s weight, which is `0.0` by default, so a prior wired in
+    /// without a weight changes [`RewardTerms::prior`] and changes no reward. Every
+    /// environment restarts, because the prior reads a window of recent frames and a window
+    /// spanning a reset would describe motion that never happened.
+    ///
+    /// A prior trained in this repository is trained on procedural clips, which makes it
+    /// wiring rather than a motion prior; [`crate::prior`] says so at length.
+    pub fn set_prior(&mut self, prior: Option<MotionPrior>) {
+        let envs = self.backend.envs();
+        self.windows = match &prior {
+            Some(p) => vec![WindowBuffer::new(p.layout()); envs],
+            None => Vec::new(),
+        };
+        self.prior = prior;
+        self.reset();
+    }
+
+    pub fn prior(&self) -> Option<&MotionPrior> {
+        self.prior.as_ref()
+    }
+
+    /// The prior window layout this environment is judging against, if any.
+    pub fn prior_layout(&self) -> Option<PriorLayout> {
+        self.prior.as_ref().map(MotionPrior::layout)
     }
 
     /// Set the style the observation and the reward see. How the plausibility-versus-`s`
@@ -273,6 +313,10 @@ impl<B: PhysicsBackend> TrackingEnv<B> {
         self.confidence[env].iter_mut().for_each(|c| *c = 1.0);
         if let Some(c) = &mut self.corruption {
             c.reset(env);
+        }
+        if self.prior.is_some() {
+            let state = self.backend.state(env).clone();
+            self.windows[env].fill(self.backend.body(), &state);
         }
         self.prepare_targets(env);
         self.encode(env);
@@ -402,7 +446,14 @@ impl<B: PhysicsBackend> VecEnv for TrackingEnv<B> {
                 previous_action: &self.previous_action[env],
                 style: &self.cfg.style,
             };
-            let terms = evaluate(&input, &self.cfg.weights);
+            let mut terms = evaluate(&input, &self.cfg.weights);
+            // The ninth error, which `evaluate` cannot compute: the prior judges the window
+            // the body has just produced, not this one step (`crate::prior`).
+            if let Some(prior) = &self.prior {
+                let state = self.backend.state(env).clone();
+                self.windows[env].push(self.backend.body(), &state);
+                terms.prior = prior.plausibility(self.windows[env].window());
+            }
             let conf = mean(&self.confidence[env]);
             self.terms[env] = terms;
             self.rewards[env] = terms.total(&self.cfg.weights, conf);
@@ -461,8 +512,8 @@ mod tests {
     /// The amplitude and period here put that lag near a hundredth of a radian, which is what
     /// the oracle test's tolerance is made of.
     fn sine_clip(body: &Body, frames: usize, amplitude: f32, period: f32) -> Clip {
-        let base = grounded_rest(&body.rig);
-        let mut clip = stand(&body.rig, frames);
+        let base = grounded_rest(body);
+        let mut clip = stand(body, frames);
         clip.name = "sine".into();
         clip.periodic = false;
         for (i, f) in clip.frames.iter_mut().enumerate() {
@@ -476,8 +527,8 @@ mod tests {
                     amplitude * 0.5 * (t + phase).cos(),
                 ]);
             }
-            // Re-grounded per frame: see `clips::ground`.
-            crate::clips::ground(&body.rig, f);
+            // Grounded per frame: the one definition, `mocap_physics::grounding`.
+            mocap_physics::grounding::ground(body, f, 0.0);
         }
         clip.contacts = vec![[true; CONTACTS]; frames];
         clip
@@ -596,7 +647,7 @@ mod tests {
     #[test]
     fn a_zero_policy_gives_finite_observations_and_at_least_one_termination() {
         let body = Body::canonical();
-        let clip = stand(&body.rig, 60);
+        let clip = stand(&body, 60);
         let cfg = TrackingEnvConfig {
             termination: Termination {
                 max_steps: 50,
@@ -637,7 +688,7 @@ mod tests {
     #[test]
     fn a_saturated_policy_fails_an_episode_on_tracking_error() {
         let body = Body::canonical();
-        let clip = stand(&body.rig, 60);
+        let clip = stand(&body, 60);
         let cfg = TrackingEnvConfig {
             reference_state_init: false,
             termination: Termination {
@@ -764,7 +815,7 @@ mod tests {
     #[test]
     fn a_non_finite_action_does_not_reach_the_simulator() {
         let body = Body::canonical();
-        let clip = stand(&body.rig, 30);
+        let clip = stand(&body, 30);
         let mut env = env_with(clip, 1, TrackingEnvConfig::default());
         env.reset();
         let action = vec![f32::NAN; env.action_dim()];
@@ -776,7 +827,7 @@ mod tests {
     #[test]
     fn a_done_environment_comes_back_already_restarted() {
         let body = Body::canonical();
-        let clip = stand(&body.rig, 30);
+        let clip = stand(&body, 30);
         let cfg = TrackingEnvConfig {
             reference_state_init: false,
             termination: Termination {
@@ -793,5 +844,132 @@ mod tests {
         assert!(out.dones[0]);
         // Restarted: back at frame zero of a fresh episode.
         assert_eq!(env.frame(0), 0);
+    }
+    /// `RL-5`'s flag, from the environment's side: with no prior wired the ninth error is
+    /// exactly zero and the reward is bit-for-bit what it was, and wiring one changes the
+    /// term without changing the reward until the weight is nonzero too.
+    #[test]
+    fn the_prior_term_is_zero_until_a_prior_is_wired_and_free_until_it_is_weighted() {
+        use crate::prior::{MotionPrior, PriorLayout, PriorTrainConfig};
+        let body = Body::canonical();
+        let clip = stand(&body, 30);
+        let cfg = TrackingEnvConfig {
+            reference_state_init: false,
+            window: 1,
+            ..TrackingEnvConfig::default()
+        };
+        let mut env = env_with(clip.clone(), 1, cfg.clone());
+        let action = vec![0.0f32; env.action_dim()];
+        let (bare_terms, bare_reward) = {
+            let out = env.step(&action);
+            (out.terms[0], out.rewards[0])
+        };
+        assert_eq!(bare_terms.prior, 0.0, "no prior, no term");
+
+        let layout = PriorLayout::canonical(&body);
+        let prior = MotionPrior::untrained(layout, &PriorTrainConfig::default())
+            .expect("an untrained prior");
+        env.set_prior(Some(prior));
+        assert_eq!(env.prior_layout(), Some(layout));
+        let (wired_terms, wired_reward) = {
+            let out = env.step(&action);
+            (out.terms[0], out.rewards[0])
+        };
+        // The term is now a number about the window the body produced, and the reward has
+        // not moved, because `RewardWeights::prior` is zero by default.
+        assert!(
+            wired_terms.prior > 0.0 && wired_terms.prior.is_finite(),
+            "{}",
+            wired_terms.prior
+        );
+        assert_eq!(wired_reward, bare_reward, "an unweighted prior is free");
+        assert_eq!(wired_terms.rotation, bare_terms.rotation);
+
+        // With a weight, the same term is charged for, and a larger plausibility error is a
+        // smaller reward.
+        let w = crate::reward::RewardWeights {
+            prior: crate::reward::Term::new(0.2, 0.05),
+            ..RewardWeights::default()
+        };
+        assert!(wired_terms.total(&w, 1.0) < bare_terms.total(&w, 1.0));
+        assert!(env.prior().is_some());
+        env.set_prior(None);
+        let out = env.step(&action);
+        assert_eq!(out.terms[0].prior, 0.0);
+    }
+
+    /// **What the prior costs per control step**, measured rather than asserted: the same
+    /// environment, the same clip and the same action, stepped with and without a prior
+    /// wired in.
+    ///
+    /// Measured on the canonical body with the canonical prior window (4 frames x 204
+    /// channels, a 32-entry codebook over two 64-wide layers), 300 control steps of one
+    /// environment, debug profile: **0.179 ms a step without the prior and 0.240 ms with it,
+    /// so the prior costs 0.061 ms a step — 34 % on top of a control step** — of which
+    /// **0.050 ms** is the `Vqvae` forward pass itself, timed separately here, and the rest
+    /// is the rolling window. Three runs agree to a microsecond.
+    ///
+    /// It is one forward pass per environment per step on the `flex` CPU backend in an
+    /// unoptimised build, which is the figure to beat rather than a budget: a release build
+    /// and a batched forward over the environments would both move it. What the shape of it
+    /// rules out is the cost that would make the term unusable — it is a constant per step,
+    /// not a function of the rollout — and what it does not tell you is anything about a GPU,
+    /// since there is none here (`NN-2`).
+    #[test]
+    fn the_prior_costs_a_measured_amount_per_control_step() {
+        use crate::prior::{MotionPrior, PriorLayout, PriorTrainConfig};
+        let body = Body::canonical();
+        let clip = stand(&body, 200);
+        let cfg = TrackingEnvConfig {
+            reference_state_init: false,
+            window: 1,
+            termination: Termination {
+                max_steps: 10_000,
+                ..Termination::default()
+            },
+            ..TrackingEnvConfig::default()
+        };
+        const STEPS: usize = 300;
+        let mut env = env_with(clip.clone(), 1, cfg.clone());
+        let action = vec![0.0f32; env.action_dim()];
+        let t = std::time::Instant::now();
+        for _ in 0..STEPS {
+            std::hint::black_box(env.step(&action).rewards[0]);
+        }
+        let bare = t.elapsed().as_secs_f64() / STEPS as f64;
+
+        let layout = PriorLayout::canonical(&body);
+        let prior = MotionPrior::untrained(layout, &PriorTrainConfig::default()).expect("a prior");
+        env.set_prior(Some(prior));
+        let t = std::time::Instant::now();
+        for _ in 0..STEPS {
+            std::hint::black_box(env.step(&action).rewards[0]);
+        }
+        let wired = t.elapsed().as_secs_f64() / STEPS as f64;
+
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        println!(
+            "control step ({profile}): {:.3} ms bare, {:.3} ms with the prior, \
+             {:.3} ms of prior ({:.0}%)",
+            bare * 1e3,
+            wired * 1e3,
+            (wired - bare) * 1e3,
+            100.0 * (wired - bare) / bare
+        );
+        // And the same forward pass on its own, so the step figure can be read against it.
+        let window = vec![0.0f32; layout.window()];
+        let prior = env.prior().expect("a prior");
+        let t = std::time::Instant::now();
+        for _ in 0..STEPS {
+            std::hint::black_box(prior.plausibility(&window));
+        }
+        let forward = t.elapsed().as_secs_f64() / STEPS as f64;
+        println!("one prior forward pass: {:.3} ms", forward * 1e3);
+        assert!(bare > 0.0 && wired > 0.0, "the clock did not move");
+        assert!(wired.is_finite() && forward > 0.0);
     }
 }

@@ -116,7 +116,11 @@ pub struct RolloutStats {
     pub tracking_error_mean: f32,
     /// Episodes that ended inside this rollout, for any reason.
     pub episodes: usize,
-    /// Of those, the ones that ended in a fall.
+    /// Of those, the ones that ended in a fall. A **count of terminations**, not a rate: it
+    /// is zero on a backend where a fall is unreachable, and the thing that must not be read
+    /// as a measurement there is the *rate*, which is why
+    /// [`crate::metrics::Evaluation::fall_rate`] is a [`crate::metrics::FallRate`] and this
+    /// is a number of episodes (`RL-8`).
     pub falls: usize,
     /// Mean and standard deviation of the advantages before normalisation.
     pub advantage_mean: f32,
@@ -450,7 +454,7 @@ mod tests {
 
     fn tiny_env(envs: usize) -> TrackingEnv<KinematicBackend> {
         let body = Body::canonical();
-        let clip = stand(&body.rig, 30);
+        let clip = stand(&body, 30);
         let cfg = TrackingEnvConfig {
             window: 1,
             ..TrackingEnvConfig::default()

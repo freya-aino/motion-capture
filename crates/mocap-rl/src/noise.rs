@@ -9,15 +9,21 @@
 //! `mocap-vision` writes a self-describing TOML noise profile precisely so the mapper side can
 //! read it as **data**. [`NoiseProfile::from_toml`] parses that shape with `toml` directly.
 //!
-//! **One reinterpretation, stated plainly.** The `mocap-vision` format measures *position*
-//! error: its `units` field says `metres`, its `bias` is a translation in the measurement
-//! frame and its `jitter_std` a position standard deviation. This crate corrupts *joint
-//! rotations*, because that is what a Motion Intent is made of, so it reads the same numbers
-//! as **radians** — `bias` as a constant rotation vector and `jitter_std` as the standard
-//! deviation of a rotation vector's components. The field names and the file layout are
-//! shared; the unit is not. A profile emitted from measured position error is therefore not
-//! directly meaningful here, and the honest fix is a rotation-unit variant of the format in
-//! `mocap-vision`; that change is not this crate's to make.
+//! **Which profiles this reader accepts, and why it refuses the rest.** The format has two
+//! kinds, because the two sides measure different things: a `kind = "position"` profile is
+//! keypoint error in metres, a `kind = "rotation"` profile is joint error in radians. This
+//! crate corrupts *joint rotations*, because that is what a Motion Intent is made of, so the
+//! rotation kind is the only one it can use: `bias` is a rotation vector (axis × angle) in
+//! radians and `jitter_std` an angular standard deviation. A position profile is **refused by
+//! name** rather than reinterpreted — metres-sized numbers applied as radians would be a
+//! silent bias of tens of degrees, which is exactly the defect (D8) this reader now closes.
+//! An absent `kind` means `position` by the format's own rule, so an old file is refused too.
+//!
+//! The rules below are a **second copy** of rules the format owns in `mocap-vision`'s
+//! `noise` module (its SPEC's "Noise profile file format"): this crate may not depend on an
+//! extraction crate (`tools/check_deps.py`), and the point of the profile being
+//! hand-inspectable text is that both sides can read it without a shared dependency. Every
+//! duplicated constant and rule below names that owner, so a divergence is findable.
 //!
 //! The probabilities are read as written. `dropout_prob` and `occlusion_prob` are folded into
 //! one per-frame chance of losing a joint (the probability of either), and
@@ -32,11 +38,29 @@ use mocap_physics::Body;
 use mocap_rig::Rig;
 use serde::Deserialize;
 
+// The four constants below are copies of `mocap_vision::noise`'s (`FORMAT`, `FORMAT_VERSION`,
+// `UNITS_METRES`, `UNITS_RADIANS`, `ProfileKind::as_str`), which owns the format. They are
+// duplicated rather than imported because `tools/check_deps.py` forbids this crate from
+// depending on an extraction crate.
+
 /// The `format` field a `mocap-vision` noise profile carries.
 pub const FORMAT: &str = "mocap-noise-profile";
 
-/// The newest `format_version` this reader accepts.
+/// The newest `format_version` this reader accepts. `kind` deliberately did not bump it:
+/// the format owner's pairing rule already makes a reader that predates `kind` fail closed.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// The `kind` of profile this reader can use: joint rotation error.
+pub const KIND_ROTATION: &str = "rotation";
+
+/// The other `kind`, which this reader refuses: keypoint position error.
+pub const KIND_POSITION: &str = "position";
+
+/// The unit a rotation profile declares.
+pub const UNITS_RADIANS: &str = "radians";
+
+/// The unit a position profile declares, and what an absent `units` means.
+pub const UNITS_METRES: &str = "metres";
 
 /// How badly one joint's target is measured.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -75,9 +99,12 @@ impl NoiseProfile {
     }
 
     /// The profile's `[defaults]` block: the noise a joint with no entry of its own gets.
-    pub fn from_toml(text: &str) -> Result<NoiseProfile, RlError> {
+    ///
+    /// `name` is how the file is named in an error and is not otherwise read, so a caller with
+    /// the text but no path may pass anything that identifies it.
+    pub fn from_toml(name: &str, text: &str) -> Result<NoiseProfile, RlError> {
         let file: ProfileFile = toml::from_str(text)?;
-        file.check()?;
+        file.check(name)?;
         Ok(file.defaults.resolve(&JointNoiseFile::default()))
     }
 
@@ -87,9 +114,13 @@ impl NoiseProfile {
     /// A `[[joints]]` entry naming a bone `rig` does not have is ignored rather than rejected:
     /// the profile is written against the extraction system's topology, which is allowed to
     /// know bones this rig does not.
-    pub fn per_joint_from_toml(text: &str, rig: &Rig) -> Result<Vec<NoiseProfile>, RlError> {
+    pub fn per_joint_from_toml(
+        name: &str,
+        text: &str,
+        rig: &Rig,
+    ) -> Result<Vec<NoiseProfile>, RlError> {
         let file: ProfileFile = toml::from_str(text)?;
-        file.check()?;
+        file.check(name)?;
         Ok(rig
             .joints
             .iter()
@@ -115,6 +146,14 @@ struct ProfileFile {
     format: String,
     #[serde(default)]
     format_version: u32,
+    /// What the numbers measure. Absent means `position` — the format owner's rule, because
+    /// every file written before the field existed is a position profile.
+    #[serde(default)]
+    kind: Option<String>,
+    /// The unit the numbers are in. Absent means metres, also the owner's rule, so a rotation
+    /// profile has to say `radians` and cannot be mistaken for one by omission.
+    #[serde(default)]
+    units: Option<String>,
     #[serde(default)]
     defaults: JointNoiseFile,
     #[serde(default)]
@@ -122,17 +161,63 @@ struct ProfileFile {
 }
 
 impl ProfileFile {
-    fn check(&self) -> Result<(), RlError> {
+    /// `name` appears in every message, because the one thing a caller has to do about a
+    /// refusal is find the file and look at its header.
+    fn check(&self, name: &str) -> Result<(), RlError> {
         if self.format != FORMAT {
             return Err(RlError::Profile(format!(
-                "format is {:?}, expected {FORMAT:?}",
+                "{name}: format is {:?}, expected {FORMAT:?}",
                 self.format
             )));
         }
         if self.format_version == 0 || self.format_version > FORMAT_VERSION {
             return Err(RlError::Profile(format!(
-                "format_version {} is not one this reader supports (1..={FORMAT_VERSION})",
+                "{name}: format_version {} is not one this reader supports (1..={FORMAT_VERSION})",
                 self.format_version
+            )));
+        }
+        // Absent `kind` means position, absent `units` means metres: both are the format
+        // owner's rules (`mocap-vision`, `noise`), restated here because this reader cannot
+        // import them. Guessing either way is what D8 was.
+        let kind = self.kind.as_deref().unwrap_or(KIND_POSITION);
+        let units = self.units.as_deref().unwrap_or(UNITS_METRES);
+        if units != UNITS_METRES && units != UNITS_RADIANS {
+            return Err(RlError::Profile(format!(
+                "{name}: unknown units {units:?}; version {FORMAT_VERSION} defines \
+                 {UNITS_METRES:?} for kind = {KIND_POSITION:?} and {UNITS_RADIANS:?} for \
+                 kind = {KIND_ROTATION:?}"
+            )));
+        }
+        let expected = match kind {
+            KIND_ROTATION => UNITS_RADIANS,
+            KIND_POSITION => UNITS_METRES,
+            other => {
+                return Err(RlError::Profile(format!(
+                    "{name}: unknown kind {other:?}; version {FORMAT_VERSION} defines \
+                     {KIND_POSITION:?} and {KIND_ROTATION:?}"
+                )));
+            }
+        };
+        // The layout is identical across the kinds, so the declared pair is the only thing
+        // that says what the numbers mean. A pair that disagrees is refused, never coerced.
+        if units != expected {
+            return Err(RlError::Profile(format!(
+                "{name}: kind = {kind:?} and units = {units:?} disagree: a {kind} profile is \
+                 measured in {expected:?}"
+            )));
+        }
+        if kind != KIND_ROTATION {
+            let absent = if self.kind.is_none() {
+                " (by omitting `kind`, which the format defines as position)"
+            } else {
+                ""
+            };
+            return Err(RlError::Profile(format!(
+                "{name}: declares kind = {KIND_POSITION:?} in {units:?}{absent}, but this \
+                 consumer corrupts joint rotations and needs a rotation profile in \
+                 {UNITS_RADIANS:?}: its bias is a rotation vector (axis × angle) in radians \
+                 and its jitter_std an angular standard deviation. Reading a position \
+                 profile's metres as radians is the misreading this refusal exists to stop"
             )));
         }
         Ok(())
@@ -216,14 +301,16 @@ impl Corruption {
         c
     }
 
-    /// Reads a `mocap-vision` noise profile and applies it per joint.
+    /// Reads a `mocap-vision` rotation noise profile and applies it per joint. `name` is how
+    /// the file is named in a refusal.
     pub fn from_toml(
+        name: &str,
         text: &str,
         body: &Body,
         envs: usize,
         seed: u64,
     ) -> Result<Corruption, RlError> {
-        let profiles = NoiseProfile::per_joint_from_toml(text, &body.rig)?;
+        let profiles = NoiseProfile::per_joint_from_toml(name, text, &body.rig)?;
         Ok(Corruption::new(profiles, body, envs, seed))
     }
 
@@ -337,12 +424,14 @@ mod tests {
     use crate::clips::walk;
     use mocap_core::math::length;
 
-    /// A profile in exactly the shape `mocap-vision` emits, with the fields it writes.
+    /// A rotation profile in exactly the shape `mocap-vision` emits, with the fields it
+    /// writes. Every number here is radians, and none of them is measured.
     const SAMPLE: &str = r#"
 format = "mocap-noise-profile"
 format_version = 1
 topology = "canonical55"
-units = "metres"
+kind = "rotation"
+units = "radians"
 source = "a fixture, not a measurement"
 
 [defaults]
@@ -362,11 +451,38 @@ name = "a_bone_this_rig_does_not_have"
 jitter_std = 9.0
 "#;
 
+    /// The zero profile, declared as a rotation profile: zero is zero in both units, but the
+    /// file still has to say which one it is.
     const IDENTITY_TOML: &str = r#"
 format = "mocap-noise-profile"
 format_version = 1
 topology = "canonical55"
+kind = "rotation"
+units = "radians"
+"#;
+
+    /// What `mocap-vision` actually measures today, and what this reader must refuse.
+    const POSITION_TOML: &str = r#"
+format = "mocap-noise-profile"
+format_version = 1
+topology = "canonical55"
+kind = "position"
 units = "metres"
+
+[defaults]
+bias = [0.05, 0.0, -0.05]
+jitter_std = 0.02
+"#;
+
+    /// A file written before `kind` existed. The format says an absent `kind` is position.
+    const NO_KIND_TOML: &str = r#"
+format = "mocap-noise-profile"
+format_version = 1
+topology = "canonical55"
+units = "metres"
+
+[defaults]
+jitter_std = 0.02
 "#;
 
     fn body() -> Body {
@@ -375,7 +491,7 @@ units = "metres"
 
     #[test]
     fn the_defaults_block_is_what_from_toml_returns() {
-        let p = NoiseProfile::from_toml(SAMPLE).expect("reads");
+        let p = NoiseProfile::from_toml("sample.toml", SAMPLE).expect("reads");
         assert_eq!(p.jitter_rad, 0.02);
         assert_eq!(p.dropout, 0.01);
         assert_eq!(p.occlusion_frames, 4.0);
@@ -386,7 +502,7 @@ units = "metres"
     #[test]
     fn a_joints_own_entry_overrides_the_defaults_and_an_unknown_bone_is_ignored() {
         let rig = Rig::canonical();
-        let all = NoiseProfile::per_joint_from_toml(SAMPLE, &rig).expect("reads");
+        let all = NoiseProfile::per_joint_from_toml("sample.toml", SAMPLE, &rig).expect("reads");
         assert_eq!(all.len(), rig.len());
         let hand = all[rig.idx("hand_l")];
         assert_eq!(hand.jitter_rad, 0.2);
@@ -402,21 +518,23 @@ units = "metres"
 
     #[test]
     fn a_file_that_is_not_a_noise_profile_is_rejected() {
-        assert!(NoiseProfile::from_toml("jitter_std = 1.0").is_err());
+        assert!(NoiseProfile::from_toml("x.toml", "jitter_std = 1.0").is_err());
         assert!(
             NoiseProfile::from_toml(
+                "x.toml",
                 "format = \"mocap-noise-profile\"\nformat_version = 7\ntopology = \"x\"\n"
             )
             .is_err()
         );
-        assert!(NoiseProfile::from_toml("not = [valid").is_err());
+        assert!(NoiseProfile::from_toml("x.toml", "not = [valid").is_err());
     }
 
     #[test]
     fn a_zero_profile_is_a_bitwise_identity() {
         let body = body();
-        let clip = walk(&body.rig, 1, 0.4);
-        let mut c = Corruption::from_toml(IDENTITY_TOML, &body, 2, 7).expect("reads");
+        let clip = walk(&body, 1, 0.4);
+        let mut c =
+            Corruption::from_toml("identity.toml", IDENTITY_TOML, &body, 2, 7).expect("reads");
         assert!(c.is_identity());
         let mut intent: Vec<Pose> = clip.frames.iter().take(4).cloned().collect();
         let before = intent.clone();
@@ -429,7 +547,7 @@ units = "metres"
     #[test]
     fn dropout_zeroes_the_confidence_and_leaves_the_pose_untouched() {
         let body = body();
-        let clip = walk(&body.rig, 1, 0.4);
+        let clip = walk(&body, 1, 0.4);
         // Certain loss, no jitter and no bias: only the confidence may move.
         let profile = NoiseProfile {
             dropout: 1.0,
@@ -449,7 +567,7 @@ units = "metres"
     #[test]
     fn an_occlusion_lasts_for_the_frames_the_profile_says() {
         let body = body();
-        let clip = walk(&body.rig, 1, 0.4);
+        let clip = walk(&body, 1, 0.4);
         let profile = NoiseProfile {
             dropout: 1.0,
             occlusion_frames: 3.0,
@@ -471,7 +589,7 @@ units = "metres"
     #[test]
     fn a_corrupted_clip_stays_inside_the_hard_limits() {
         let body = body();
-        let clip = walk(&body.rig, 1, 0.4);
+        let clip = walk(&body, 1, 0.4);
         // Violent noise, so the clamp is what keeps the target legal.
         let profile = NoiseProfile {
             jitter_rad: 1.5,
@@ -500,7 +618,7 @@ units = "metres"
     #[test]
     fn the_same_seed_gives_the_same_corruption_and_a_different_one_does_not() {
         let body = body();
-        let clip = walk(&body.rig, 1, 0.4);
+        let clip = walk(&body, 1, 0.4);
         let profile = NoiseProfile {
             jitter_rad: 0.1,
             bias_rad: [0.01, 0.0, 0.0],
@@ -529,7 +647,7 @@ units = "metres"
     #[test]
     fn successive_episodes_of_one_environment_see_different_noise() {
         let body = body();
-        let clip = walk(&body.rig, 1, 0.4);
+        let clip = walk(&body, 1, 0.4);
         let profile = NoiseProfile {
             jitter_rad: 0.1,
             ..NoiseProfile::IDENTITY
@@ -550,7 +668,7 @@ units = "metres"
     #[test]
     fn jitter_moves_a_joint_by_roughly_the_standard_deviation_it_declares() {
         let body = body();
-        let clip = walk(&body.rig, 1, 0.4);
+        let clip = walk(&body, 1, 0.4);
         let profile = NoiseProfile {
             jitter_rad: 0.05,
             ..NoiseProfile::IDENTITY
@@ -572,5 +690,130 @@ units = "metres"
         // distribution.
         assert!(mean > 0.02 && mean < 0.2, "{mean}");
         assert!(length(profile.bias_rad) == 0.0);
+    }
+
+    #[test]
+    fn a_position_profile_is_refused_by_name() {
+        let err = NoiseProfile::from_toml("vision/hand_profile.toml", POSITION_TOML)
+            .expect_err("a position profile is not readable here");
+        let msg = err.to_string();
+        // The three things a reader of the message needs: which file, what it declares, and
+        // what this consumer wanted instead.
+        assert!(msg.contains("vision/hand_profile.toml"), "{msg}");
+        assert!(
+            msg.contains("\"position\"") && msg.contains("\"metres\""),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("rotation") && msg.contains("\"radians\""),
+            "{msg}"
+        );
+        // And the per-joint reader refuses it on the same rule, not only the defaults one.
+        let rig = Rig::canonical();
+        let err =
+            NoiseProfile::per_joint_from_toml("vision/hand_profile.toml", POSITION_TOML, &rig)
+                .expect_err("refused");
+        assert!(err.to_string().contains("vision/hand_profile.toml"));
+    }
+
+    #[test]
+    fn a_file_with_no_kind_is_refused_as_the_position_profile_the_format_says_it_is() {
+        let err = NoiseProfile::from_toml("old_profile.toml", NO_KIND_TOML).expect_err("refused");
+        let msg = err.to_string();
+        assert!(msg.contains("old_profile.toml"), "{msg}");
+        assert!(msg.contains("position"), "{msg}");
+        // Stated in the message, because omission is the one case where the file does not say
+        // the thing it is being refused for.
+        assert!(msg.contains("omitting `kind`"), "{msg}");
+    }
+
+    #[test]
+    fn a_declared_pair_that_disagrees_or_is_unknown_is_refused_rather_than_coerced() {
+        let header = "format = \"mocap-noise-profile\"\nformat_version = 1\ntopology = \"x\"\n";
+        // Rotation numbers under a metres label: the file contradicts itself, so neither the
+        // kind nor the unit is believed.
+        let msg = NoiseProfile::from_toml(
+            "mixed.toml",
+            &format!("{header}kind = \"rotation\"\nunits = \"metres\"\n"),
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(msg.contains("mixed.toml"), "{msg}");
+        assert!(msg.contains("disagree"), "{msg}");
+        assert!(
+            msg.contains("\"rotation\"") && msg.contains("\"metres\""),
+            "{msg}"
+        );
+        // A rotation profile that omits `units` is this same refusal, because absent means
+        // metres: it cannot become a rotation profile by omission.
+        let msg = NoiseProfile::from_toml("terse.toml", &format!("{header}kind = \"rotation\"\n"))
+            .expect_err("refused")
+            .to_string();
+        assert!(msg.contains("disagree"), "{msg}");
+        // Unknown *values* of either field are refused; unknown *fields* are still ignored.
+        assert!(
+            NoiseProfile::from_toml("u.toml", &format!("{header}units = \"furlongs\"\n"))
+                .expect_err("refused")
+                .to_string()
+                .contains("unknown units")
+        );
+        assert!(
+            NoiseProfile::from_toml(
+                "k.toml",
+                &format!("{header}kind = \"torque\"\nunits = \"radians\"\n")
+            )
+            .expect_err("refused")
+            .to_string()
+            .contains("unknown kind")
+        );
+        assert!(
+            NoiseProfile::from_toml(
+                "f.toml",
+                &format!("{header}kind = \"rotation\"\nunits = \"radians\"\nfuture_field = 3\n")
+            )
+            .is_ok()
+        );
+    }
+
+    /// The unit pinned by arithmetic rather than by a field name: `bias = [0, 0.1, 0]` in the
+    /// file has to come out as a rotation of **0.1 rad about +y**, whose quaternion is
+    /// `[0, sin(0.05), 0, cos(0.05)]`. If the number were read as anything else — metres, or
+    /// degrees — the components below would not match.
+    #[test]
+    fn a_bias_of_a_tenth_in_the_file_rotates_the_target_by_a_tenth_of_a_radian() {
+        let body = body();
+        let j = body.rig.idx("spine");
+        let text = r#"
+format = "mocap-noise-profile"
+format_version = 1
+topology = "canonical55"
+kind = "rotation"
+units = "radians"
+
+[[joints]]
+name = "spine"
+bias = [0.0, 0.1, 0.0]
+"#;
+        let mut c = Corruption::from_toml("rotation.toml", text, &body, 1, 3).expect("reads");
+        assert_eq!(c.profiles()[j].bias_rad, [0.0, 0.1, 0.0]);
+        let mut intent = vec![Pose::rest(body.rig.len(), [0.0, 0.0, 0.0])];
+        let mut conf = vec![1.0f32; body.joints.len()];
+        c.corrupt(0, &body, &mut intent, &mut conf);
+        // Hand-computed: half-angle 0.05 rad, so (x, y, z, w) = (0, 0.049979169, 0, 0.99875026).
+        let q = intent[0].rotations[j];
+        let want = [0.0, 0.049_979_17, 0.0, 0.998_750_26];
+        for (k, (got, want)) in q.0.iter().zip(want).enumerate() {
+            assert!((got - want).abs() < 1e-6, "component {k}: {got} vs {want}");
+        }
+        // The same statement read back the other way: the angle is 0.1 rad, 5.73 degrees.
+        let angle = length(q.to_rotation_vector());
+        assert!((angle - 0.1).abs() < 1e-6, "{angle}");
+        assert!((angle.to_degrees() - 5.729_578).abs() < 1e-4);
+        // Every other joint is untouched, so the bias landed on the joint the file named.
+        let other = body.rig.idx("hand_l");
+        assert_eq!(
+            intent[0].rotations[other],
+            Pose::rest(1, [0.0; 3]).rotations[0]
+        );
     }
 }

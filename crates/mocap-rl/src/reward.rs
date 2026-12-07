@@ -19,9 +19,17 @@
 //! deadband is exactly zero and the terms are bit-for-bit what they would be with no style at
 //! all — which is what `s = 0` means everywhere in this workspace (`mocap-style`'s SPEC).
 //!
-//! There is **no adversarial or motion-prior term**. The SPEC leaves room for one; it needs a
-//! discriminator or a VQVAE prior trained on clean mocap, neither of which exists in this
-//! repository. Its absence is why nothing here can be read as a plausibility measure.
+//! The learned plausibility term is the ninth error, and it is the one [`evaluate`] does not
+//! compute: a plausibility error is a property of a *window* of frames and this function sees
+//! one step, so [`crate::env::TrackingEnv`] fills [`RewardTerms::prior`] from
+//! [`crate::prior::MotionPrior`] before taking the total. With no prior wired it is exactly
+//! `0`, and [`RewardWeights::prior`]'s weight is `0.0` by default, so a run that has not asked
+//! for the prior is bit-for-bit the run it was before the term existed.
+//!
+//! What that term is **not** is a measure of whether motion looks human. The only clips here
+//! are procedural, so a prior trained on them has learned the generator
+//! ([`crate::prior`]); the term is wiring, and the SPEC's adversarial prior over a mocap
+//! corpus is still missing.
 
 use crate::action::PER_JOINT;
 use mocap_core::math::{Quat, Vec3, distance, length, sub};
@@ -37,7 +45,7 @@ pub const EFFECTOR_BONES: [&str; 7] = [
     "hand_l", "hand_r", "foot_l", "foot_r", "toe_l", "toe_r", "head",
 ];
 
-/// The eight errors one control step is judged on. Each is zero when perfect.
+/// The nine errors one control step is judged on. Each is zero when perfect.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RewardTerms {
     /// Confidence-weighted mean rotation error over the actuated joints, radians.
@@ -56,6 +64,11 @@ pub struct RewardTerms {
     pub action_rate: f32,
     /// Mean amount by which a joint exceeds its *soft* limit, radians.
     pub limit: f32,
+    /// Learned plausibility error of the window the body has just produced: the motion
+    /// prior's mean squared reconstruction error ([`crate::prior::MotionPrior::plausibility`]).
+    /// `0` unless a prior is wired into the environment, because [`evaluate`] cannot compute
+    /// it — it judges one step and the prior judges a window.
+    pub prior: f32,
 }
 
 /// One term's weight and the error at which it has decayed by `1/e`.
@@ -80,7 +93,7 @@ impl Term {
     }
 }
 
-/// How the eight errors are weighted and scaled, plus the style tolerance.
+/// How the nine errors are weighted and scaled, plus the style tolerance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RewardWeights {
     pub rotation: Term,
@@ -91,6 +104,10 @@ pub struct RewardWeights {
     pub energy: Term,
     pub action_rate: Term,
     pub limit: Term,
+    /// The learned plausibility term. Weight `0.0` by default: this is the flag's other half,
+    /// so wiring a prior into the environment and leaving this at zero costs nothing, and the
+    /// term only enters a reward a caller has explicitly asked for it to enter.
+    pub prior: Term,
     /// How many `scale`s of tracking error one unit of style temperature forgives. Zero makes
     /// style irrelevant to the reward.
     pub style_tolerance: f32,
@@ -109,6 +126,7 @@ impl Default for RewardWeights {
             energy: Term::new(0.02, 50.0),
             action_rate: Term::new(0.02, 0.2),
             limit: Term::new(0.01, 0.05),
+            prior: Term::new(0.0, 0.05),
             style_tolerance: 0.5,
         }
     }
@@ -129,9 +147,13 @@ impl RewardWeights {
             + self.root.weight
     }
 
-    /// The weight the three physical regularisers carry between them.
+    /// The weight the physical regularisers and the learned plausibility term carry between
+    /// them. The prior is in here rather than among the tracking terms because it is not
+    /// measured against the target: a window can be implausible while tracking perfectly, and
+    /// scaling it by the target's confidence would forgive it for a reason that has nothing
+    /// to do with it.
     pub fn regulariser_weight(&self) -> f32 {
-        self.energy.weight + self.action_rate.weight + self.limit.weight
+        self.energy.weight + self.action_rate.weight + self.limit.weight + self.prior.weight
     }
 }
 
@@ -155,7 +177,8 @@ impl RewardTerms {
             + w.root.reward(self.root);
         let regularisers = w.energy.reward(self.energy)
             + w.action_rate.reward(self.action_rate)
-            + w.limit.reward(self.limit);
+            + w.limit.reward(self.limit)
+            + w.prior.reward(self.prior);
         conf * tracking + regularisers
     }
 
@@ -170,6 +193,7 @@ impl RewardTerms {
             self.energy,
             self.action_rate,
             self.limit,
+            self.prior,
         ]
         .iter()
         .all(|v| v.is_finite())
@@ -212,7 +236,8 @@ pub fn rotation_error(a: Quat, b: Quat) -> f32 {
     2.0 * length(d.vector()).min(1.0).asin()
 }
 
-/// The eight errors of one control step.
+/// Eight of the nine errors of one control step; [`RewardTerms::prior`] is left at `0` for
+/// the environment to fill, since a plausibility error is a property of a window.
 pub fn evaluate(input: &RewardInput, weights: &RewardWeights) -> RewardTerms {
     let body = input.body;
     let now = input.state.world(body);
@@ -289,6 +314,7 @@ pub fn evaluate(input: &RewardInput, weights: &RewardWeights) -> RewardTerms {
         energy: energy / n,
         action_rate: 0.0,
         limit: limit / n,
+        prior: 0.0,
     };
 
     let mut effector = 0.0f32;
@@ -601,5 +627,40 @@ mod tests {
         // this; `rotation_error` is linear here.
         assert!((rotation_error(a, b) - 1e-5).abs() < 1e-7);
         assert_eq!(rotation_error(a, a), 0.0);
+    }
+    /// The ninth term: free at the default weight, charged for when asked for, and never
+    /// forgiven by a low-confidence target, because it is not measured against the target.
+    #[test]
+    fn the_prior_term_is_free_by_default_and_is_not_scaled_by_confidence() {
+        let w = RewardWeights::default();
+        assert_eq!(w.prior.weight, 0.0, "the flag is off by default");
+        let quiet = RewardTerms::default();
+        let loud = RewardTerms {
+            prior: 1.0,
+            ..RewardTerms::default()
+        };
+        assert_eq!(loud.total(&w, 1.0), quiet.total(&w, 1.0));
+        assert_eq!(w.max_total(), RewardWeights::default().max_total());
+
+        let weighted = RewardWeights {
+            prior: Term::new(0.2, 0.05),
+            ..RewardWeights::default()
+        };
+        assert!(loud.total(&weighted, 1.0) < quiet.total(&weighted, 1.0));
+        // A worthless target silences the tracking terms and leaves the plausibility term
+        // standing: a window can be implausible while tracking nothing in particular.
+        let silenced = quiet.total(&weighted, 0.0) - loud.total(&weighted, 0.0);
+        let trusted = quiet.total(&weighted, 1.0) - loud.total(&weighted, 1.0);
+        assert!(
+            (silenced - trusted).abs() < 1e-6,
+            "{silenced} against {trusted}"
+        );
+        assert!(loud.is_finite());
+        // And the regulariser block is where it is counted.
+        assert!(
+            (weighted.regulariser_weight() - w.regulariser_weight() - 0.2).abs() < 1e-7,
+            "{}",
+            weighted.regulariser_weight()
+        );
     }
 }

@@ -18,6 +18,9 @@
 //! - [`episode`]: termination and reference-state initialisation.
 //! - [`env`]: [`env::TrackingEnv`] over any [`mocap_physics::PhysicsBackend`].
 //! - [`clips`]: the procedural reference clips that stand in for a dataset.
+//! - [`modes`]: the Transfer and Live configurations, and the Live mode's declared lookahead.
+//! - [`prior`]: the learned plausibility term's prior, trained on those procedural clips —
+//!   which makes it wiring rather than a motion prior.
 //! - [`noise`]: target corruption from a `mocap-vision` noise profile, read as data.
 //! - [`rollout`]: GAE, advantage normalisation and [`mocap_nn::ppo::Rollout`] filling.
 //! - [`train`]: the PPO training loop and its checkpoints.
@@ -28,8 +31,10 @@ pub mod clips;
 pub mod env;
 pub mod episode;
 pub mod metrics;
+pub mod modes;
 pub mod noise;
 pub mod obs;
+pub mod prior;
 pub mod reward;
 pub mod rollout;
 pub mod train;
