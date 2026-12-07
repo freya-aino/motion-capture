@@ -37,7 +37,7 @@ from pathlib import Path
 
 import blender_env
 from mocap_blender import client as client_mod
-from mocap_blender import clip, daemon, protocol
+from mocap_blender import clip, daemon, protocol, rigmap
 from mocap_blender import runtime as runtime_mod
 from mocap_blender.runtime import Runtime
 
@@ -323,6 +323,148 @@ class RealDaemon(unittest.TestCase):
             welcome.server, MOCK_SERVER_NAME, "mock_daemon.SERVER_NAME has drifted"
         )
 
+    # -- the reduced bake (`ADD-3`) ---------------------------------------------------
+
+    def rollout_take(self) -> str:
+        """A real `.take`, made by the binary under test: `mocap rollout --clip walk`.
+
+        The *only* recorded take this workspace can produce -- camera capture is external, so
+        nothing here records one -- and it is what makes an end-to-end reduction measurable:
+        71 frames of a procedural walk, which is smooth motion rather than the noise a random
+        fixture would give, and so has a reduction worth asking for. It is the rollout's own
+        proof of export and not a motion claim (`mocap rollout` says so itself).
+
+        ~1.8 s to write, so it is made per test that needs it rather than cached across the
+        suite, and it is bounded: a `rollout` that does not finish is a failure with its own
+        stderr, not a hang.
+        """
+        path = os.path.join(
+            tempfile.mkdtemp(prefix="mocap-rollout-"), "walk.take"
+        )
+        self.addCleanup(shutil.rmtree, os.path.dirname(path), ignore_errors=True)
+        made = subprocess.run(
+            [MOCAP_BIN, "rollout", "--clip", "walk", "--out", path],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(made.returncode, 0, made.stderr[-2000:])
+        self.assertTrue(os.path.exists(path), made.stdout[-2000:])
+        return path
+
+    def drain_until(self, c, done, idle: float = 60.0) -> list:
+        """Collect messages until `done(messages)`; the budget is on *silence*, not on the work.
+
+        The rule `DMN-18` settled for the daemon's own socket tests, applied to this side of the
+        socket: a solve on a loaded machine takes longer than the same solve on an idle one, so
+        a wall-clock deadline on the whole wait fails for the one reason that is not a defect.
+        A bake is never legitimately silent -- it reports progress through the solve and then
+        streams poses -- so silence is exactly the thing worth bounding, and the failure says
+        which silence it found.
+        """
+        seen: list = []
+        start = last = time.monotonic()
+        while True:
+            messages = c.drain()
+            if messages:
+                seen.extend(messages)
+                last = time.monotonic()
+                if done(seen):
+                    return seen
+            elif time.monotonic() - last > idle:
+                waited = time.monotonic() - start
+                self.fail(
+                    f"{len(seen)} message(s) and then {idle} s of silence ({waited:.1f} s in "
+                    f"all): the bake stopped before this test's condition was met"
+                )
+            else:
+                time.sleep(0.01)
+
+    def test_the_real_daemon_reduces_a_bake_and_sends_the_key_set_before_the_poses(self):
+        """`ADD-3` end to end: the addon asks, the real daemon reduces, the addon decodes it.
+
+        This is what stands in for a golden byte vector of `Command::Bake`'s `reduce` and
+        `Event::BakeKeys`, the same way `test_the_real_daemon_describes_its_own_rig` does for
+        `DescribeRig`: both are checked by the decoder that has to live with them -- `ciborium`
+        for the command, this package for the event -- rather than against a hex string.
+
+        The key set itself is `mocap_retarget::clip::reduce`'s output, which is the whole point:
+        the addon does not reduce and must not, because `reduce` is a fixed point and a second
+        implementation would be a second answer. So what is asserted here is that the answer
+        *is* a reduction (fewer keys than frames), that it is addressed in the numbering the
+        poses carry, and that the poses stay dense so a client ignoring it still gets the take.
+        """
+        self.serve()
+        c = self.connected()
+        self.assertIn(protocol.CAPABILITY_BAKE_REDUCE, c.welcome.capabilities)
+        take = self.rollout_take()
+        job = c.call(
+            protocol.Commands.bake(take, reduce=clip.reduce_options()), timeout=60.0
+        )["JobStarted"]["job"]
+
+        def finished(messages):
+            return any(
+                protocol.server_message_kind(m) == "Event"
+                and protocol.variant_name(protocol.variant_payload(m)) == "JobFinished"
+                for m in messages
+            )
+
+        events = [
+            protocol.variant_payload(m)
+            for m in self.drain_until(c, finished)
+            if protocol.server_message_kind(m) == "Event"
+        ]
+        names = [protocol.variant_name(e) for e in events]
+        outcome = protocol.variant_payload(events[names.index("JobFinished")])
+        self.assertEqual(outcome["job"], job)
+        self.assertEqual(
+            protocol.variant_name(outcome["outcome"]),
+            "Completed",
+            protocol.variant_payload(outcome["outcome"]),
+        )
+
+        # The ordering a client's curve allocation depends on, asserted on arrival order: the
+        # key set is *read* before the first pose, not merely sent before it.
+        self.assertEqual(names.count("BakeKeys"), 1, names)
+        self.assertLess(names.index("BakeKeys"), names.index("Pose"), names)
+
+        keys = clip.bake_keys(protocol.variant_payload(events[names.index("BakeKeys")]))
+        poses = [
+            protocol.variant_payload(e)["frame"]
+            for e in events
+            if protocol.variant_name(e) == "Pose"
+        ]
+        delivered = [f["frame_index"] for f in poses]
+        # Dense on the wire: the reduction is a key set, not a decimation of the stream.
+        self.assertEqual(delivered, sorted(delivered))
+        self.assertEqual(len(delivered), outcome["outcome"]["Completed"]["frames"])
+        self.assertGreater(len(delivered), 1)
+
+        # One entry per curve of the clip: the root plus every joint of the rig the daemon
+        # described, and nothing this addon cannot place in a layer.
+        rig = c.describe_rig(timeout=60.0)
+        self.assertEqual(len(keys), 1 + len(rig))
+        groups = rig.groups
+        for curve in keys:
+            self.assertIn(clip.layer_of(curve, groups), clip.LAYERS)
+        # Every key names a frame that actually arrived, in the take's own numbering, and the
+        # ends are keys -- the two properties the writer relies on to place a curve at all.
+        for curve, frames in keys.items():
+            self.assertTrue(frames <= set(delivered), f"{curve}: {sorted(frames)[:8]}")
+            self.assertIn(delivered[0], frames, curve)
+            self.assertIn(delivered[-1], frames, curve)
+
+        # And it is a reduction rather than a formality. The figure is reported as the test's
+        # own measurement rather than pinned: it is the canonical solver's output on this
+        # rollout, and would move with either.
+        total = sum(len(f) for f in keys.values())
+        dense = len(keys) * len(delivered)
+        sys.stderr.write(
+            f"\nreduced bake of {len(delivered)} frames: {total} keys against {dense} dense "
+            f"({100.0 * total / dense:.1f}%)\n"
+        )
+        self.assertLess(total * 2, dense, f"{total} of {dense} is not a reduction")
+
     def test_the_real_capability_list_is_the_mocks(self):
         """The mock's list and the daemon's `CAPABILITIES`, held equal in both directions.
 
@@ -481,6 +623,58 @@ class RealDaemon(unittest.TestCase):
         rig = c.describe_rig(protocol.CANONICAL_SKELETON, session=session, timeout=30.0)
         self.assertEqual(rig.skeleton_id, protocol.CANONICAL_SKELETON)
         self.assertEqual(len(rig), 53, "the id says 55; the answer is the session's character")
+
+    def test_the_bone_map_follows_the_rig_the_session_described(self):
+        """`ADD-9`, on the real toe-less description: 53 joints, and 53 indices.
+
+        The armature here is a character that still has toe bones -- the canonical names, as a
+        rig that spells them canonically would -- while the session it is to be streamed into
+        drives a 53-joint character. So the toes are bones this rig has no joint for, and the
+        joints after `foot_l` have moved: pose index 50 is `thigh_r` here and `toe_l` in the
+        55-joint list. `rigmap` is handed the description rather than the name list, and the
+        fallback's answer is asserted alongside it to show what the shift would have cost.
+
+        No count here comes from `skeleton_id`: the id asked about is the canonical one and the
+        answer has 53 joints, which is the sibling test above
+        (`test_the_echoed_skeleton_id_does_not_identify_the_rig_that_answered`).
+        """
+        self.serve()
+        c = self.connected()
+        target = {
+            "schema": 1,
+            "name": "toeless",
+            "drop": ["toe_l", "toe_r"],
+            "insert": [],
+            "proportions": {"scale": 1.0, "group": {}},
+            "names": {},
+            "mapping": {},
+        }
+        options = dict(
+            protocol.session_options(
+                mode=protocol.Mode.LIVE, source=protocol.source_push()
+            ),
+            target=target,
+        )
+        session = c.call(protocol.Commands.create_session(options), timeout=30.0)[
+            "SessionCreated"
+        ]["session"]
+        rig = c.describe_rig(protocol.CANONICAL_SKELETON, session=session, timeout=30.0)
+        self.assertEqual(len(rig), 53)
+
+        bones = list(rigmap.CANONICAL_NAMES)
+        mapping = rigmap.map_bones(bones, rig=rig)
+        self.assertEqual(len(mapping.by_index), 53)
+        self.assertEqual([joint for joint, _b, _s in mapping.rows()], list(rig.names))
+        self.assertEqual(mapping.by_index[50], "thigh_r")
+        self.assertEqual(mapping.by_index[rig.names.index("thigh_r")], "thigh_r")
+        self.assertEqual(sorted(mapping.unmatched), ["toe_l", "toe_r"])
+        self.assertEqual(mapping.report(), "53/53 joints mapped, 2 unused bone(s)")
+
+        # The name list, asked the same question: 55 indices, and the pose this session writes
+        # at index 50 -- its `thigh_r` -- would be applied to a toe bone.
+        fallback = rigmap.map_bones(bones)
+        self.assertEqual(len(fallback.by_index), 55)
+        self.assertEqual(fallback.by_index[50], "toe_l")
 
     def test_a_session_the_daemon_does_not_have_is_refused(self):
         self.serve()

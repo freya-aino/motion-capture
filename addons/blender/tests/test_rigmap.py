@@ -14,7 +14,7 @@ import tomllib
 import unittest
 from pathlib import Path
 
-from mocap_blender import rigmap
+from mocap_blender import protocol, rigmap
 
 #: The Canonical Rig's own description, which owns the joint names and their order.
 CANONICAL_RIG = (
@@ -257,6 +257,113 @@ class Overrides(unittest.TestCase):
     def test_an_override_naming_a_joint_that_does_not_exist_is_ignored(self):
         mapping = rigmap.map_bones(["hand.L"], {"not_a_joint": "hand.L"})
         self.assertEqual(mapping.overridden, {})
+
+
+class AgainstADescribedRig(unittest.TestCase):
+    """`ADD-9`: the joint list a map is built against, when the daemon has described one.
+
+    The rig here is `RIG-5`'s toe-less profile -- the Canonical Rig without `toe_l`/`toe_r`, so
+    53 joints -- built through `protocol.rig_description` exactly as a `Reply::Rig` payload
+    would be, which is the shape `runtime.rig` holds. The same thing against the *real* daemon's
+    answer is `test_daemon_launch.py`'s
+    `test_the_bone_map_follows_the_rig_the_session_described`; this is the part that needs no
+    daemon.
+    """
+
+    def described(self, skeleton_id="toeless", drop=("toe_l", "toe_r")):
+        with open(CANONICAL_RIG, "rb") as f:
+            bones = tomllib.load(f)["bone"]
+        return protocol.rig_description(
+            {
+                "skeleton_id": skeleton_id,
+                "joints": [
+                    {"name": b["name"], "group": b["group"]}
+                    for b in bones
+                    if b["name"] not in drop
+                ],
+            }
+        )
+
+    def test_the_joints_and_the_indices_are_the_described_rigs_own(self):
+        rig = self.described()
+        self.assertEqual(len(rig), 53)
+        joints = rigmap.joint_list(rig)
+        self.assertEqual(len(joints), 53)
+        self.assertNotIn("toe_l", joints.index)
+        # The shift the canonical list would get wrong: index 50 is `thigh_r` in this rig.
+        self.assertEqual(joints.index["thigh_r"], 50)
+        self.assertEqual(rigmap.CANONICAL_INDEX["thigh_r"], 51)
+
+    def test_a_map_against_it_is_as_long_as_the_rig_and_indexed_by_it(self):
+        rig = self.described()
+        mapping = rigmap.map_bones(rigmap.CANONICAL_NAMES, rig=rig)
+        self.assertEqual(len(mapping.by_index), 53)
+        self.assertEqual(mapping.by_index[50], "thigh_r")
+        self.assertEqual(mapping.report(), "53/53 joints mapped, 2 unused bone(s)")
+        self.assertEqual([joint for joint, _b, _s in mapping.rows()], list(rig.names))
+
+    def test_a_bone_this_rig_has_no_joint_for_is_unused_rather_than_mapped(self):
+        """The toe bones are still in the armature; this rig simply has no joint for them."""
+        bones = list(rigmap.CANONICAL_NAMES)
+        mapping = rigmap.map_bones(bones, rig=self.described())
+        self.assertIn("toe_l", mapping.unmatched)
+        self.assertIn("toe_r", mapping.unmatched)
+        self.assertNotIn("toe_l", mapping.matched)
+        # What the fallback does with the same bones, which is the mis-map `ADD-9` names: the
+        # pose at index 50 is this session's `thigh_r` and the canonical list hands it to a toe.
+        fallback = rigmap.map_bones(bones)
+        self.assertEqual(fallback.by_index[50], "toe_l")
+
+    def test_the_count_is_read_from_the_names_and_never_from_the_skeleton_id(self):
+        """The echoed id identifies the question, not the rig that answered it (`CORE-11`)."""
+        rig = self.described(skeleton_id=protocol.CANONICAL_SKELETON)
+        self.assertEqual(rig.skeleton_id, protocol.CANONICAL_SKELETON)
+        mapping = rigmap.map_bones(rigmap.CANONICAL_NAMES, rig=rig)
+        self.assertEqual(len(mapping.by_index), 53)
+        self.assertIn("53/53 joints mapped", mapping.report())
+
+    def test_no_description_in_hand_falls_back_to_the_canonical_names(self):
+        """Character setup's own case: a scene with no daemon connection."""
+        self.assertIs(rigmap.joint_list(None), rigmap.CANONICAL)
+        mapping = rigmap.map_bones(rigmap.CANONICAL_NAMES)
+        self.assertEqual(len(mapping.by_index), 55)
+        self.assertEqual(mapping.report(), "55/55 joints mapped")
+
+    def test_a_description_with_no_joints_is_read_as_no_description(self):
+        """A rig with no joints is not a rig, and a 0/0 map would drive nothing silently."""
+        empty = protocol.rig_description({"skeleton_id": "canonical55", "joints": []})
+        self.assertEqual(len(empty), 0)
+        self.assertIs(rigmap.joint_list(empty), rigmap.CANONICAL)
+
+    def test_a_plain_sequence_of_joint_names_is_a_rig_too(self):
+        mapping = rigmap.map_bones(["hand.L", "spine"], rig=["spine", "hand_l"])
+        self.assertEqual(mapping.by_index, ["spine", "hand.L"])
+
+    def test_a_rig_that_spells_a_joint_its_own_way_is_not_rewritten_to_a_canonical_name(self):
+        """The no-rewrite guard is the matched rig's stems, not the canonical ones.
+
+        `arm_l` is rewritten to `upper_arm_l` against the canonical list, because `arm` is a
+        synonym there and nothing is spelled `arm_l`. A rig that *does* have a joint called
+        `arm_l` spells it that way itself, so the synonym must not fire.
+        """
+        self.assertEqual(rigmap.match_name("arm_l"), "upper_arm_l")
+        joints = rigmap.joint_list(["pelvis", "arm_l"])
+        self.assertEqual(joints.match("arm_l"), "arm_l")
+        self.assertEqual(joints.match("LeftArm"), "arm_l")
+        self.assertIsNone(joints.match("upper_arm_l"))
+
+    def test_an_override_for_a_joint_this_rig_does_not_have_is_dropped(self):
+        """How a map edited against one rig degrades against another."""
+        mapping = rigmap.map_bones(
+            ["toe.L", "pelvis"], {"toe_l": "toe.L"}, rig=self.described()
+        )
+        self.assertEqual(mapping.overridden, {})
+        self.assertIn("toe.L", mapping.unmatched)
+
+    def test_the_module_level_match_is_still_the_canonical_one(self):
+        """`stem` and `match_name` are the fallback's, so a caller with no rig is unaffected."""
+        self.assertEqual(rigmap.match_name("mixamorig:LeftToeBase"), "toe_l")
+        self.assertEqual(rigmap.stem("mixamorig:LeftToeBase"), "toel")
 
 
 class Reporting(unittest.TestCase):

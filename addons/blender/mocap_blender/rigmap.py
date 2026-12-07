@@ -5,19 +5,39 @@ automatically, and everything else gets a **bone mapping UI with a conformance r
 module is the name matching behind both, and it is pure names: no `bpy`, no armature geometry,
 so it is testable outside Blender exactly as `faceit` is.
 
-The canonical joint *names* are `CANONICAL_NAMES` below, and this module owns them (`ADD-8`).
-The joint **groups** are not here and are not anywhere in the addon any more: they come from the
-daemon, as `Command::DescribeRig` describes the session's rig. The names cannot, and the reason
-is the code path: matching an armature's bones is Character setup, which a user does on a scene
-with **no daemon connection** -- the Conformance panel draws its report before anything has been
-launched or connected, so there is no handshake to ask. What a name list can be held to instead
-is a cross-check: `tests/test_rigmap.py` compares it with `crates/mocap-rig/data/canonical_rig.toml`
-bone by bone, so it cannot drift silently.
+Which joint list a map is built against
+---------------------------------------
+A map is built against a `JointList`: the joints, in `PoseFrame.pose.rotations` order, that the
+map's indices mean. `map_bones(names, rig=...)` takes one from the rig the daemon **described**
+(`protocol.RigDescription`, or any object with a `names` sequence), and `CANONICAL` -- built
+from `CANONICAL_NAMES` below -- is the fallback for `rig=None` (`ADD-9`).
 
-Matching against a *described* rig -- a session whose target character has 53 joints rather than
-55, so the map's indices are that rig's -- is not here either: `match_name`'s rewrite tables are
-keyed by canonical name and the map is indexed by `CANONICAL_INDEX`, so another joint list is a
-change to this module, not a parameter it already has. Recorded as `ADD-9`.
+The fallback is not a fallback of convenience, it is the code path: matching an armature's bones
+is Character setup, which a user does on a scene with **no daemon connection** -- the
+Conformance panel draws its report before anything has been launched or connected, so there is
+no handshake to ask. So the canonical names stay in this module and `map_bones` works with no
+argument. The joint **groups** did not stay and are nowhere in the addon any more (`ADD-8`):
+they have no equivalent fallback, because nothing but the daemon knows them. What a name list
+can be held to instead is a cross-check: `tests/test_rigmap.py` compares it with
+`crates/mocap-rig/data/canonical_rig.toml` bone by bone, so it cannot drift silently.
+
+A described rig's joint *count* is read from `len(rig.names)` and from nothing else. In
+particular it is never read from `skeleton_id`: the daemon checks that id against whichever rig
+the session resolved to and echoes it back, so a session driving a 53-joint character answers
+`canonical55` with 53 joints (measured -- `addons/blender/SPEC.md`, "Asking the daemon for the
+rig"). The echo identifies the question, not the rig.
+
+This works because the matching is keyed by *name* throughout: `_PHRASES`, `_EXACT` and the
+stem table all map a bone name onto a joint name, and only the final index comes from the joint
+list. A rig that drops `toe_l`/`toe_r` therefore maps the 53 joints it has at the 53 indices it
+has, and the armature's toe bones -- which no longer name a joint of this rig -- are reported as
+unused bones rather than mapped onto whatever sits at the old index.
+
+Which callers have one in hand is not this module's business, and today none of the addon's own
+do: the UI's three `map_bones` calls -- the Map bones operator, the Conformance panel and
+`_bone_names` -- all run with no `rig`, so they get the fallback. Threading `runtime.rig` into
+them is a change to the *UI* and to what the applier and the bake writer index by, and it is
+not made here.
 
 What matching tolerates
 -----------------------
@@ -77,6 +97,9 @@ import re
 __all__ = [
     "CANONICAL_NAMES",
     "CANONICAL_INDEX",
+    "CANONICAL",
+    "JointList",
+    "joint_list",
     "stem",
     "match_name",
     "is_helper",
@@ -87,9 +110,9 @@ __all__ = [
 #: The Canonical Rig's joint names, in `PoseFrame.pose.rotations` (= topology) order: the
 #: `[[bone]]` list of `crates/mocap-rig/data/canonical_rig.toml`, in file order.
 #:
-#: The fallback for a map built before any daemon has been asked; `map_bones(names=...)` takes
-#: the described rig's names instead when a caller has them. See the module docstring for why
-#: this list stays and the groups did not.
+#: The fallback joint list, for a map built before any daemon has been asked;
+#: `map_bones(..., rig=...)` matches against a described rig's joints instead when a caller has
+#: one. See the module docstring for why this list stays and the groups did not.
 CANONICAL_NAMES: tuple[str, ...] = (
     "pelvis",
     "spine",
@@ -147,9 +170,6 @@ CANONICAL_NAMES: tuple[str, ...] = (
     "foot_r",
     "toe_r",
 )
-
-#: Canonical joint name -> index into `PoseFrame.pose.rotations`.
-CANONICAL_INDEX: dict[str, int] = {n: i for i, n in enumerate(CANONICAL_NAMES)}
 
 _SIDES = {
     "l": "l",
@@ -263,24 +283,94 @@ def _rewrite(text: str) -> str:
     return _EXACT.get(text, text)
 
 
+class JointList:
+    """The joints a map is built against, in `PoseFrame.pose.rotations` order.
+
+    Either a described rig's joints (`joint_list(rig)`) or `CANONICAL`, the no-connection
+    fallback. The matching itself is the same either way -- it is keyed by joint *name*, and the
+    joint list only decides which names exist and at which index -- so `JointList` holds what
+    depends on the list: the names, the index, and the stem table that says a joint is spelled
+    the way this rig spells it and must therefore not be rewritten.
+    """
+
+    __slots__ = ("names", "index", "stems")
+
+    def __init__(self, names) -> None:
+        #: Joint names in order: index `i` is `Curve::Bone(i)`.
+        self.names: tuple[str, ...] = tuple(str(n) for n in names)
+        #: Joint name -> index into `PoseFrame.pose.rotations`.
+        self.index: dict[str, int] = {n: i for i, n in enumerate(self.names)}
+        #: Stem -> joint name, built from `_split` alone, so a joint this rig spells itself is
+        #: never rewritten. First spelling wins if a rig gives two joints the same stem: the
+        #: later one is then simply unreachable by name, which the conformance report shows as
+        #: an unmapped joint rather than as a mis-mapped one.
+        stems: dict[str, str] = {}
+        for joint in self.names:
+            body, side = _split(joint)
+            stems.setdefault(body + side, joint)
+        self.stems = stems
+
+    def __len__(self) -> int:
+        return len(self.names)
+
+    def stem(self, name: str) -> str:
+        """Side-, case-, separator- and spelling-tolerant key for one bone name."""
+        body, side = _split(name)
+        if body + side in self.stems:
+            return body + side
+        return _rewrite(body) + side
+
+    def match(self, name: str) -> str | None:
+        """The joint of this list `name` refers to, or `None` when it is not one of them."""
+        return self.stems.get(self.stem(name))
+
+    def __repr__(self) -> str:  # pragma: no cover - diagnostics only
+        return f"JointList({len(self.names)} joints)"
+
+
+#: The Canonical Rig as a joint list: the fallback, and what the module-level `stem`,
+#: `match_name` and a `map_bones` call with no `rig` match against.
+CANONICAL = JointList(CANONICAL_NAMES)
+
+#: Canonical joint name -> index into `PoseFrame.pose.rotations`. A described rig's own index is
+#: `joint_list(rig).index`, which is what `map_bones` uses; this stays for the callers that mean
+#: the canonical list specifically.
+CANONICAL_INDEX: dict[str, int] = CANONICAL.index
+
+
+def joint_list(rig=None) -> JointList:
+    """The joint list to match against: a described rig's joints, or the canonical fallback.
+
+    `rig` is a `protocol.RigDescription` (anything carrying a `names` sequence), a plain
+    sequence of joint names, a `JointList`, or `None` for "no description in hand" -- Character
+    setup's own case, which is why the fallback exists.
+
+    The count comes from `len(rig.names)` and never from `skeleton_id`, which the daemon echoes
+    back from the question rather than deriving from the rig that answered. A description with
+    *no* joints is read as no description: a rig with no joints is not a rig, and mapping an
+    armature against it would report "0/0 joints mapped" and quietly drive nothing, which is a
+    worse failure than falling back to the list this module can vouch for.
+    """
+    if rig is None:
+        return CANONICAL
+    if isinstance(rig, JointList):
+        return rig
+    names = getattr(rig, "names", rig)
+    return JointList(names) if len(names) else CANONICAL
+
+
 def stem(name: str) -> str:
-    """Side-, case-, separator- and spelling-tolerant key for one bone name."""
-    body, side = _split(name)
-    if body + side in _CANONICAL_STEMS:
-        return body + side
-    return _rewrite(body) + side
-
-
-#: Canonical stem -> joint name. Built from `_split` alone: a canonical name is never rewritten.
-_CANONICAL_STEMS: dict[str, str] = {}
-for _joint in CANONICAL_NAMES:
-    _body, _side = _split(_joint)
-    _CANONICAL_STEMS[_body + _side] = _joint
+    """Side-, case-, separator- and spelling-tolerant key, against the canonical joints."""
+    return CANONICAL.stem(name)
 
 
 def match_name(name: str) -> str | None:
-    """The canonical joint `name` refers to, or `None` when it is not one of them."""
-    return _CANONICAL_STEMS.get(stem(name))
+    """The canonical joint `name` refers to, or `None` when it is not one of them.
+
+    The canonical list is the fallback one; `joint_list(rig).match` is the same match against a
+    described rig's joints.
+    """
+    return CANONICAL.match(name)
 
 
 def is_helper(name: str) -> bool:
@@ -291,13 +381,15 @@ def is_helper(name: str) -> bool:
 
 
 class BoneMap:
-    """Result of matching an armature's bone names against the Canonical Rig.
+    """Result of matching an armature's bone names against a rig's joints.
 
-    `by_index[i]` is the bone driving `CANONICAL_NAMES[i]`, or `None` where the character has no
+    `by_index[i]` is the bone driving `joints.names[i]`, or `None` where the character has no
     bone for it. That is what the bone-mapping UI edits and what the conformance report shows.
+    The indices are the joint list's, so a map built against a described 53-joint rig has 53 of
+    them and a map built against the fallback has 55.
     """
 
-    __slots__ = ("by_index", "unmatched", "ambiguous", "helpers", "overridden")
+    __slots__ = ("by_index", "unmatched", "ambiguous", "helpers", "overridden", "joints")
 
     def __init__(
         self,
@@ -306,6 +398,7 @@ class BoneMap:
         ambiguous: dict[str, list[str]],
         helpers: list[str],
         overridden: dict[str, str],
+        joints: JointList = CANONICAL,
     ) -> None:
         self.by_index = by_index
         #: Bones that are not canonical joints and not helpers (props, extra spine, accessories).
@@ -316,16 +409,20 @@ class BoneMap:
         self.helpers = helpers
         #: Canonical joint -> bone, for the entries a user set by hand.
         self.overridden = overridden
+        #: The joints these indices mean: the described rig's, or `CANONICAL` (`ADD-9`).
+        self.joints = joints
 
     @property
     def matched(self) -> dict[str, str]:
-        """Canonical joint -> bone name, for the joints that have one."""
-        return {CANONICAL_NAMES[i]: b for i, b in enumerate(self.by_index) if b is not None}
+        """Joint -> bone name, for the joints that have one."""
+        names = self.joints.names
+        return {names[i]: b for i, b in enumerate(self.by_index) if b is not None}
 
     @property
     def missing(self) -> list[str]:
-        """Canonical joints with no bone, in canonical order."""
-        return [CANONICAL_NAMES[i] for i, b in enumerate(self.by_index) if b is None]
+        """Joints with no bone, in joint order."""
+        names = self.joints.names
+        return [names[i] for i, b in enumerate(self.by_index) if b is None]
 
     @property
     def complete(self) -> bool:
@@ -336,7 +433,7 @@ class BoneMap:
 
     def report(self) -> str:
         """One-line conformance summary for the conformance panel."""
-        parts = [f"{len(self)}/{len(CANONICAL_NAMES)} joints mapped"]
+        parts = [f"{len(self)}/{len(self.joints)} joints mapped"]
         if self.missing:
             parts.append(f"{len(self.missing)} unmapped")
         if self.ambiguous:
@@ -348,13 +445,13 @@ class BoneMap:
         return ", ".join(parts)
 
     def rows(self) -> list[tuple[str, str, str]]:
-        """`(joint, bone, state)` per canonical joint, in order, for the report panel.
+        """`(joint, bone, state)` per joint, in order, for the report panel.
 
         `state` is one of ``auto`` (matched by name), ``manual`` (a user override),
         ``ambiguous`` (several bones claimed it) or ``missing``.
         """
         out = []
-        for index, joint in enumerate(CANONICAL_NAMES):
+        for index, joint in enumerate(self.joints.names):
             bone = self.by_index[index]
             if joint in self.ambiguous:
                 state = "ambiguous"
@@ -368,22 +465,28 @@ class BoneMap:
         return out
 
 
-def map_bones(names, overrides=None) -> BoneMap:
+def map_bones(names, overrides=None, rig=None) -> BoneMap:
     """Match an iterable of bone names (e.g. `armature.data.bones.keys()`) to the joints.
 
-    `overrides` is the `{canonical joint: bone name}` mapping the user edited in the UI. It wins
-    over the name match, including over an ambiguity, and a bone named there is not reported as
-    unused. An override naming a bone the armature does not have is ignored, so a stale mapping
-    degrades to the automatic match rather than driving nothing.
+    `rig` is the rig to match against, as `joint_list` takes it: a `protocol.RigDescription`
+    when the session's rig has been described, and `None` -- the canonical fallback -- when
+    nothing has been asked, which is Character setup's own case (`ADD-9`).
+
+    `overrides` is the `{joint: bone name}` mapping the user edited in the UI. It wins over the
+    name match, including over an ambiguity, and a bone named there is not reported as unused.
+    An override naming a bone the armature does not have is ignored, so a stale mapping degrades
+    to the automatic match rather than driving nothing; so is one naming a joint this rig does
+    not have, which is how a map edited against one rig degrades against another.
     """
+    joints = joint_list(rig)
     names = list(names)
     present = set(names)
     overrides = {
         joint: bone
         for joint, bone in (overrides or {}).items()
-        if bone in present and joint in CANONICAL_INDEX
+        if bone in present and joint in joints.index
     }
-    by_index: list[str | None] = [None] * len(CANONICAL_NAMES)
+    by_index: list[str | None] = [None] * len(joints)
     claims: dict[str, list[str]] = {}
     unmatched: list[str] = []
     helpers: list[str] = []
@@ -391,7 +494,7 @@ def map_bones(names, overrides=None) -> BoneMap:
         if is_helper(name):
             helpers.append(name)
             continue
-        joint = match_name(name)
+        joint = joints.match(name)
         if joint is None:
             unmatched.append(name)
         else:
@@ -401,11 +504,11 @@ def map_bones(names, overrides=None) -> BoneMap:
         if joint in overrides:
             continue
         if len(candidates) == 1:
-            by_index[CANONICAL_INDEX[joint]] = candidates[0]
+            by_index[joints.index[joint]] = candidates[0]
         else:
             ambiguous[joint] = candidates
     for joint, bone in overrides.items():
-        by_index[CANONICAL_INDEX[joint]] = bone
+        by_index[joints.index[joint]] = bone
     used = {bone for bone in by_index if bone is not None}
     unmatched = [n for n in unmatched if n not in used]
-    return BoneMap(by_index, unmatched, ambiguous, helpers, overrides)
+    return BoneMap(by_index, unmatched, ambiguous, helpers, overrides, joints)

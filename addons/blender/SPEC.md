@@ -28,7 +28,7 @@ A **thin, pure-Python addon** with no native code. All computation lives in `moc
 | Import | Import external mocap (BVH) as a Take to drive the mapper |
 | Character setup | Choose target armature; name matching maps what it can and the bone-mapping UI (the Conformance panel) is where the rest is filled in, with a conformance report that warns on twist/helper bones, which are never driven; face blendshape mapping. See "Character setup, measured" -- *proportion fit* is still absent (`ADD-2`) |
 | Style | Temperature slider `s`, text prompt field, camera selector, toggle squash/stretch. The camera is a *name*: only one from the pushed calibration resolves on the daemon, and a scene camera needs `CORE-6` -- see "The camera the addon can honestly offer" |
-| Bake | Bake result to keyframes/Actions (including deformation channels as bone scale / shape keys) with range, step and interpolation options. Implemented as one Action per layer on its own NLA track, plus a confidence channel; see "The bake". Bone scale as a channel target waits on the deformation-channel declaration character setup still does not collect (`ADD-2`), reduced keys on `ADD-3`. |
+| Bake | Bake result to keyframes/Actions (including deformation channels as bone scale / shape keys) with range, step and interpolation options. Implemented as one Action per layer on its own NLA track, plus a confidence channel; see "The bake". Keys are **reduced** when the daemon advertises `bake_reduce`: the addon asks for a reduction and keys the key set the daemon's `reduce` resolved to, with confidence left dense. Bone scale as a channel target waits on the deformation-channel declaration character setup still does not collect (`ADD-2`). |
 | Debug | Toggles for the Physical Body, the fused skeleton and the confidence overlay. The toggles exist and are drawn; **no overlay is drawn from them** -- a viewport overlay needs a GPU draw handler nothing headless can exercise (`ADD-2`) |
 
 ## Data mapping
@@ -84,7 +84,7 @@ below; `crates/mocap-rig/SPEC.md` and `canonical_rig.toml` still say 5.2.3 and a
 correct). On bake, the Canonical Rig's effectors map to the IK controls of a Rigify-generated rig; deformation layer channels are written as bone scale, shape keys (including the deformation shapes) and, in Blender only, optional lattice/curve drivers. Of those targets the bake writes **shape keys** today, falling back to a `mocap_<name>` custom property; bone scale and the drivers need the channel declaration `ADD-2` collects. Animators can refine all of it with the usual Rigify tools.
 
 ## Role per mode
-**Transfer** is the primary Blender workflow: results arrive as animation priors (layered Actions; *keyframe-reduced* is the part still outstanding -- see "The bake"). **Live** output targets a game engine; Blender can attach as a preview client but is not the delivery target.
+**Transfer** is the primary Blender workflow: results arrive as animation priors -- layered Actions, keyframe-reduced against the daemon's own `reduce` where the daemon offers one (`ADD-3`; the confidence channel stays dense, for the reason in "The bake"). **Live** output targets a game engine; Blender can attach as a preview client but is not the delivery target.
 
 ## What has landed
 The pure-Python layer of the addon is implemented; see [README.md](README.md) for the layout and
@@ -99,11 +99,11 @@ Blender, and that is where everything verified lives.
 | `client.py` | Unix socket with TCP-loopback fallback, the `Hello`/`Welcome` handshake with version negotiation, socket I/O on a worker thread, a thread-safe queue drained on the main thread, queued sends, and a `CancelToken` on every blocking wait. |
 | `convert.py` | The single home of the Y-up/Z-up and unit conversion, mirroring `mocap_core::math::blender`, plus the `[x, y, z, w]` / `mathutils` `(w, x, y, z)` adapters. |
 | `faceit.py` | The canonical 52 in `mocap_core::topology::ARKIT52_NAMES` order, and case-, separator- and side-spelling-tolerant matching with a conformance report. |
-| `clip.py` | The Python mirror of `mocap-retarget`'s `clip.rs`: `Clip::curves`' order, `clip::layer_of`'s rule and the Canonical Rig's 55 joint groups, so the bake writer can place a curve in a layer. `tests/test_clip.py` compares the joint list with `crates/mocap-rig/data/canonical_rig.toml` bone by bone. |
+| `clip.py` | The Python mirror of the curve vocabulary: `Clip::curves`' order and `clip::layer_of`'s rule, so the bake writer can place a curve in a layer, plus `ReduceOptions`' tolerances and `Curve`'s wire spelling (`reduce_options`, `curve_from_wire`, `bake_keys`) so a bake can ask for a reduction and read the answer. The joint *groups* are not here: they come from `Reply::Rig` (`ADD-8`). The reduction *algorithm* is not here either and will not be -- see "The bake". |
 | `rigmap.py` | Canonical-joint name matching for an arbitrary armature, with the conformance report the UI edits: tolerant of case, separators, side spelling, zero padding and a small explicit synonym table, and refusing to guess a numbered spine segment. See "Character setup, measured". |
 | `calibration.py` | Reads the capture system's calibration file into the `Calibration` `PushCalibration` carries, validates its shape field by field, and reports which cameras can actually stage. It never estimates anything. |
 | `daemon.py` | Launching the daemon as a subprocess: bounded waits, readiness as the *socket* rather than the process, and every failure a message. See "Launching the daemon". |
-| `runtime.py` | The process-wide connection state and the event dispatch the modal timer drives: the bake writer handed over when `Event::JobFinished` arrives, the session and job ids adopted from `Reply::SessionCreated`/`JobStarted`, the daemon's `Err` kept verbatim, and the handle of a daemon the addon itself started. |
+| `runtime.py` | The process-wide connection state and the event dispatch the modal timer drives: the bake writer handed over when `Event::JobFinished` arrives, `Event::BakeKeys` handed to the bake in flight when it names this job, the session and job ids adopted from `Reply::SessionCreated`/`JobStarted`, the daemon's `Err` kept verbatim, and the handle of a daemon the addon itself started. |
 | `ui/` | The eleven panels of the feature table plus the Conformance child panel, their nineteen operators, the scene properties and the addon preferences. Declarative; `bpy` is imported only from `register()`. |
 | `ui/bake.py` | The bake writer: one Action per layer on its own NLA track, Faceit shape-key keyframes, deformation channels and the confidence channel. See "The bake" below. |
 
@@ -189,17 +189,49 @@ deformation channels to `deformation`), together with the Canonical Rig's 55 joi
 `tests/test_clip.py` compares that joint list with `crates/mocap-rig/data/canonical_rig.toml`
 bone by bone, so the mirror cannot drift silently.
 
-**Keyframe reduction: the addon bakes dense, and the protocol is why.** `mocap-retarget`'s
-`reduce` is the owner of the algorithm and a fixed point (`Reduced::again` returns its own
-output unchanged), so re-implementing it here would be a second, divergent answer. The addon
-therefore does not reduce -- and the daemon cannot hand it a reduction either, because
-`Command::Bake` answers with a dense `Event::Pose` stream and nothing in `protocol.rs` carries a
-key set. **Consequence:** a baked Action has one key per received frame on every curve, so a
-600-frame take with a full face lands roughly 90 000 keys; animators get editable but dense
-curves, and `docs/modes.md`'s "keys reduced to editable density" is not yet met by this path.
-`step` is the only thinning available and it is a *decimation* in Blender's sense -- fewer keys,
-unchanged timing -- not a reduction measured against reconstruction error. The two protocol
-fields that would close this are named under "Protocol gaps the bake found".
+**Keyframe reduction: the addon asks, it does not reduce (`ADD-3`).** `mocap-retarget`'s
+`reduce` owns the algorithm and is a fixed point (`Reduced::again` returns its own output
+unchanged), so a second implementation here would be a second, divergent answer. So the addon
+does the two things a client can honestly do: it **asks** -- `Command::Bake`'s
+`reduce: Option<ReduceOptions>`, sent when the handshake advertised `bake_reduce` -- and it
+**honours the answer**: `Event::BakeKeys`, which arrives before the job's first `Event::Pose`,
+carries the frames each `Curve` has to be keyed on, and `BakeWriter.wants` consults it per curve
+and frame. The poses still arrive dense, so the applier writes every frame onto the scene as
+before; it is the *keys* that are fewer.
+
+Three cases, told apart on purpose:
+
+- **No key set at all** -- no reduction was asked for, or the daemon does not advertise
+  `bake_reduce`, or it advertised one and sent none: every curve is keyed on every delivered
+  frame, which is the dense bake this path used to be. A client that *assumed* the key set were
+  coming would key nothing at all, which is why the default is dense rather than empty.
+- **A curve the key set does not mention** -- `Event::BakeKeys` defines that as "not reduced", so
+  that curve is keyed on every frame. Read as "no keys", it would be a silently dropped curve,
+  which is the one failure mode a reduction must not have.
+- **A curve with an entry** -- keyed on exactly those frames, in the take's own `frame_index`
+  numbering, which is what `PoseFrame` carries and so the only numbering both sides can name a
+  frame in.
+
+**Confidence stays dense**, and that is a decision rather than an omission: `Clip::curves` has no
+confidence curve, so no key set covers it, and inventing one here -- a local reduction, or the
+union of the other curves' keys -- would be exactly the second answer this writer refuses to
+give. It is also the channel an animator reads to find the passages *not* to trust, where a
+dropped key is a dip that disappears. The cost is stated rather than hidden: it leaves
+`joints + 1` dense curves, which on the seven-frame session fixture is **392 of the reduced
+bake's 1186 keys** -- a third of them, against 2331 for the same bake dense.
+
+`step` is still available and is still a *decimation* in Blender's sense -- fewer keys, unchanged
+timing, decided locally by frame index -- not a reduction measured against reconstruction error.
+The two compose: `step` chooses which frames are delivered, the key set chooses which of those
+each curve is keyed on.
+
+**No tolerance in the panel.** The bake asks at `ReduceOptions::default()` -- 1 mm of root
+translation, 1 mrad of bone rotation, 1/1000 of a weight's range, mirrored in
+`clip.REDUCE_POSITION`/`_ROTATION`/`_WEIGHT` and asserted against the Rust default. A slider was
+rejected: the house default is the one figure with a measurement behind it, and a tolerance
+control with none is a number an animator has to guess at. The measured effect on real motion is
+the daemon's to report (`crates/mocap-daemon/SPEC.md`, *Reduced keys on a bake*: **1338 keys
+against 3920** on a 70-frame `mocap rollout --clip walk`, 34.1%).
 
 **The confidence channel** is a `mocap_confidence` custom property, keyframed: one curve on the
 armature object carrying the frame's *minimum* over joints (the worst-tracked joint), and one per
@@ -227,10 +259,31 @@ dipping joint's own curve, the evaluated scene reading those values back after a
 a second bake with `start=1, end=6, step=2` writing three frames on 1, 3 and 5 instead of seven
 on 1..7. The expected numbers were mutated one at a time and the Blender run exits 1 for each.
 
+**And a third bake, reduced.** The mock answers its `reduce` with an `Event::BakeKeys` before the
+poses, and the session asserts, in real Blender: the command carried the house tolerance; the
+root is keyed on 1 and 7 only, a reduced bone on 1, 4 and 7, a face weight on 1 and 7, both
+deformation channels on 1, 3, 5 and 7; the one joint the key set deliberately carries **no entry**
+for is keyed on all seven; confidence is keyed on all seven; the kept keys carry the same values
+the dense bake gave them (a reduction drops keys, it does not resample); every frame was still
+offered and applied; and the total is **1186 keys against the dense bake's 2331**, asserted
+exactly, because every term of it is a decision. The first two bakes are made dense by taking
+`bake_reduce` out of the `Welcome`'s capability list -- the Bake operator consults nothing else --
+so their "every curve on every frame" expectations stay honest. Both halves of the writer's rule
+were mutated and the Blender run exits 1 for each: keying densely despite the key set, and
+reading a curve with no entry as a curve with no keys.
+
 What the bake coverage does **not** prove: the daemon's bake job. The poses come from
 `tests/mock_daemon.py`, which replays the test's own fixture and deliberately ignores the range
 and step it is sent, so this is evidence that the addon writes correct Blender data from correct
-protocol messages -- nothing end to end.
+protocol messages -- nothing end to end. **That extends to the reduction**: the key set the
+session honours is the test's own fixture, not `reduce`'s output, because the mock has no
+retargeter and the addon must not have one. That the *daemon's* key set is `mocap-retarget`'s own
+answer, arrives before the poses over a real socket, and is a reduction on real motion is
+asserted outside Blender, against the real binary, in `test_daemon_launch.py`'s
+`test_the_real_daemon_reduces_a_bake_and_sends_the_key_set_before_the_poses`: `mocap rollout
+--clip walk` into `mocap serve`, **1338 keys against 3920 dense over 70 frames**, every key
+naming a frame that actually arrived. The two halves meet in the message shape and nowhere else;
+joining them needs a real daemon inside the Blender session, which is `ADD-1`'s remainder.
 
 ### The UI, and what a headless run cannot see
 `tests/test_headless_ui.py` is the other half of the headless coverage: it registers the addon in
@@ -343,11 +396,19 @@ lose the only coverage the rule above has.
   and the addon read capabilities but had **no `Commands` constructor for `DescribeRig`**: the
   only thing the real handshake offered that the mock did not was a command the addon could not
   send. `ADD-8` added both, so the two lists are now asserted **equal** in both directions and a
-  capability added on either side fails until the other follows.
-- **A command it cannot decode closes the connection**, rather than answering `Err`. The mock
-  decodes with this package's own CBOR codec and accepts anything the addon can encode; the real
-  daemon decodes into a Rust enum, and a `StreamKind` in the wrong case drops the connection
-  mid-request. The daemon itself survives; only that connection dies.
+  capability added on either side fails until the other follows. That is what happened next:
+  `ADD-3` added `bake_reduce` to the daemon, and this test failed until the mock advertised it
+  *and* answered it -- the mechanism working rather than a nuisance.
+- **A command it cannot decode used to close the connection**, rather than answering `Err`. The
+  mock decodes with this package's own CBOR codec and accepts anything the addon can encode; the
+  real daemon decodes into a Rust enum, and a `StreamKind` in the wrong case failed inside the
+  decoder. Finding it here is what filed `DMN-16`, which has since **fixed** it: the daemon now
+  answers such a message with `Refused` carrying `RefusalKind::Undecodable` and skips it, so the
+  connection survives and the next request on the same socket is answered. The test that
+  asserted the old behaviour asserts the new one, including that the refusal carries **no
+  request id** -- the id is inside the bytes that failed to decode -- so it is reportable but
+  never correlatable with the pending `call`, which waits out its own timeout while the refusal
+  surfaces as an event.
 - **A failing job fails late.** `LoadTake` on a missing file is answered `Err` synchronously, but
   `Bake` on the same path is answered **`JobStarted`** and only then an `Event::JobFinished`
   carrying `Failed`. The request succeeding is not the job succeeding, and the mock chose both
@@ -388,8 +449,19 @@ moved from `clip` into `rigmap`, where the one consumer is. Bone matching is Cha
 user maps an armature on a scene with **no daemon connection**, and the Conformance panel draws
 its report before anything has been launched or connected, so there is no handshake to ask. A
 name list can still be held to a cross-check, so `tests/test_rigmap.py` compares it with
-`canonical_rig.toml` bone by bone. Matching against a *described* rig (a 53-joint character, so
-the map's indices are that rig's) is a change to `rigmap` rather than a parameter it has, and is
+`canonical_rig.toml` bone by bone. Matching against a *described* rig is what `rigmap` now does
+(`ADD-9`): a map is built against a `JointList` -- the described rig's joints when one is in hand,
+the canonical name list when none is -- so a 53-joint character's map has 53 entries at that rig's
+indices and the bones it has no joint for are reported unused rather than mapped onto the joints
+that moved up. The matching stays keyed by joint *name* throughout (the rewrite tables, the stem
+table); only the final index comes from the joint list, which is why this was a change to the
+module and not a parameter threaded through it. The count is read from `len(RigDescription.names)`
+and **never** from `skeleton_id`, because the echo identifies the question and not the rig. Two
+smaller calls, both deliberate: the no-rewrite stem guard is the *matched* rig's spellings, so a
+rig that calls a joint `arm_l` keeps it instead of having the `arm` synonym fire; and a description
+carrying zero joints is read as no description, since a `0/0 joints mapped` map would quietly drive
+nothing. What is still the name list is the **UI** -- Character setup maps with no `rig`, which is
+honest while nothing is connected and stale once something is, and is
 `ADD-9`.
 
 **How the capability is respected.** `describe_rig` is an additive *command*, so a daemon that
@@ -469,16 +541,21 @@ Camera *sources* are still a plain text field, and there are no preview thumbnai
 capture system's listing, which is not defined yet (`ADD-5`).
 
 ### Protocol gaps the bake found
-Two fields `mocap-core` did not have, proposed rather than invented here. One of the two has
-since landed; it is kept here because they were proposed together and the other is still open:
+Two fields `mocap-core` did not have, proposed rather than invented here. **Both have since
+landed, in the shape proposed**; they are kept here because the shape is the record of why the
+protocol looks like this:
 
-- **A reduction on the bake job.** `Command::Bake` has `take`, `start`, `end` and `step` and no
-  tolerance, and no message carries the resulting key set. The smallest honest shape is
+- **A reduction on the bake job. Landed on all three sides** -- `CORE-7` in the protocol,
+  `ADD-3` in the daemon and here. The proposal was
   `Command::Bake { reduce: Option<ReduceOptions> }` (the `position`/`rotation`/`weight`
-  tolerances) plus one event sent before the pose stream -- `Event::BakeKeys { job: JobId, keys:
-  Vec<(Curve, Vec<u64>)> }` -- which needs `Curve` and `ReduceOptions` to move from
-  `mocap-retarget` into `mocap-core`, since the protocol cannot depend on the retargeter.
-  Without it the addon cannot bake reduced keys without re-implementing `reduce`.
+  tolerances) plus one event before the pose stream,
+  `Event::BakeKeys { job: JobId, keys: Vec<(Curve, Vec<u64>)> }`, which needed `Curve` and
+  `ReduceOptions` to move out of `mocap-retarget` into `mocap-core` because the protocol cannot
+  depend on the retargeter. That is what shipped, field for field, and the move is why
+  `clip.py` mirrors `mocap-core`'s `clip.rs` for the vocabulary and nothing for the algorithm.
+  A *capability* was needed for the field even though an additive field is normally ignorable:
+  not to protect the daemon, which skips an unknown key, but because a client that assumed the
+  key set were coming would key nothing -- see "The bake".
 - **A rig description. Landed, on both sides** -- `CORE-8`/`CORE-11` in the protocol,
   `DMN-13` in the daemon, `ADD-8` here. What the addon does with it is "Asking the daemon for
   the rig", above.
@@ -490,19 +567,31 @@ tree and compares the result with the shipped `crates/mocap-rig/data/` files num
 The protocol encoding was cross-checked against `ciborium` itself: the golden byte vectors in
 `tests/test_protocol.py` come from a throwaway Rust program built on the `protocol.rs` type
 definitions, and `ciborium` was confirmed to accept this client's output (64-bit floats where a
-field is `f32`, and explicit CBOR nulls for `Option` fields).
+field is `f32`, and explicit CBOR nulls for `Option` fields). `ADD-3`'s two `Bake` vectors -- with
+`reduce` null and with tolerances -- were produced the same way, from a throwaway test in
+`crates/mocap-daemon/tests/protocol.rs` that printed `wire::encode`'s bytes and was then deleted.
+They also recorded something worth knowing: `ciborium` writes a float at the **narrowest lossless
+width**, so `0.5` is two bytes, and the house tolerance of `1e-3` is *not* representable as an
+`f32` -- a golden carrying it would decode to `0.0010000000474974513` and could not be compared
+with what the builder was handed. So that vector uses powers of two, and the default is asserted
+against the Rust default separately in `tests/test_clip.py`.
 
 ## Deferred
 - **The daemon in every *Blender* test is the Python mock.** `tests/mock_daemon.py` runs
   in-process and frames and encodes with the addon's own `wire`/`cbor`, which is why the golden
   vectors tie those bytes to `ciborium`. The real binary is now in the loop outside Blender
   (`ADD-7`, "Launching the daemon"): `test_daemon_launch.py` launches `mocap serve` and runs the
-  handshake and a session through it. What is still missing is the *replay*, and the reason is
-  the fixture, not the daemon: **no recorded `.take` file exists in this workspace**, so the
+  handshake and a session through it. What is still missing is the *replay inside Blender*: the
   take the headless session replays is a seven-frame fixture in the test, the "take" the UI
   session names is a text file no operator reads, and a real `mocap serve` handed that path
-  creates the session and then fails the job on the missing file. So nothing covers the daemon's
-  own replay or its own bake job; that remainder is `ADD-1`'s.
+  creates the session and then fails the job on the missing file. The daemon's own **bake job**
+  is no longer uncovered, though, and the reason is worth recording: `mocap rollout --clip walk`
+  writes a real `.take` (71 frames, ~370 KB, ~1.8 s), so `test_daemon_launch.py` bakes one
+  through a real `mocap serve` and asserts the reduction end to end (`ADD-3`). It is a
+  *procedural* take and not a recorded one -- nothing here records from cameras, which are
+  external -- so it does not settle `ADD-1`, which asks for a recorded take replayed into
+  Blender. It does narrow it: the blocker is the Blender session's fixture and expectations,
+  not the absence of any take at all.
 - **`MOCAP_OT_stream`'s modal path cannot be covered headlessly**, and is not faked: a modal
   operator needs a window for its timer and its events, and `blender -b` has none. Its `invoke`
   refusal and its `cancel` are exercised; its timer body is `runtime.drain`, which both headless
@@ -528,11 +617,11 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `ADD-1` | **The headless session's remaining reach.** It runs and asserts applied poses *and* baked keyframes (see "What has landed"), but the SPEC's "Testing" line asks for a *daemon* replaying a *recorded Take*. `ADD-7` put the real `mocap serve` under the launch path and the handshake, so what is left is the **take**: no recorded `.take` file exists here, so the session still replays a fixture through the in-process mock and nothing covers the daemon's own replay or its bake job. | The session drives `mocap serve` replaying a recorded `.take` and asserts the baked keyframes. | a recorded `.take` fixture | P2 |
+| `ADD-1` | **The headless session's remaining reach.** It runs and asserts applied poses *and* baked keyframes (see "What has landed"), but the SPEC's "Testing" line asks for a *daemon* replaying a *recorded Take*. `ADD-7` put the real `mocap serve` under the launch path and the handshake, so what is left is the **replay**: the session still replays a fixture through the in-process mock. The take is no longer the whole blocker -- `mocap rollout --clip walk` writes a real one, and `ADD-3` baked it through a real `mocap serve` outside Blender, so the daemon's own bake job is covered; what a rollout take is not is a *recorded* one, and what is still missing is a real daemon inside the Blender session, with expectations that cannot be computed from a fixture. | The session drives `mocap serve` replaying a `.take` and asserts the baked keyframes against it. | a `.take` the session can state expectations for | P2 |
 | `ADD-2` | **What is left of the UI.** Every operator runs and every panel's `draw` is asserted against real RNA (see "The UI, and what a headless run cannot see"), and a non-baseline rig is mapped through the UI with its conformance report. What is *not* there: **proportion fit**, the **deformation-channel declaration** bone scale needs, and the **debug overlays** (the toggles are drawn and drive nothing). `MOCAP_OT_stream`'s modal path and Blender's layout engine stay unexercisable for want of a window and a GPU. | Proportion fit fits the Canonical Rig to the character and is asserted on a non-baseline rig; a declared channel drives bone scale; the overlays draw. | `DescribeRig` (proportion fit) | P3 |
-| `ADD-3` | **Reduced keys on the bake.** The bake path is implemented and asserted -- layered Actions matching `Clip::layers`, Faceit shape keys, deformation channels, a confidence channel, range/step/interpolation (see "The bake") -- but it bakes **dense**, because `Command::Bake` answers with a dense `Event::Pose` stream and no message carries a key set, and `reduce` is `mocap-retarget`'s to own. | `mocap-core` gains `Command::Bake { reduce }` and an event carrying `Reduced`'s key set (see "Protocol gaps the bake found"), the daemon sends them, and the session asserts the baked keys are `reduce`'s own output rather than one key per frame. | `mocap-core` protocol item, daemon bake job | P2 |
+| `ADD-3` | **One reduced bake, asserted in two halves that do not meet.** The reduction itself has landed: `mocap-core` carries `Command::Bake { reduce }` and `Event::BakeKeys` (`CORE-7`), the daemon honours them with `mocap_retarget::clip::reduce` and advertises `bake_reduce`, and this addon asks for a reduction whenever the handshake allows and keys only the key set it is answered with (see "The bake"). What is **not** asserted anywhere is both at once: the Blender session honours a key set the *test* wrote, because its mock has no retargeter, and the end-to-end test proves `reduce`'s own key set over a real socket with no Blender in it. So "the keys an animator gets are `reduce`'s own output" is an inference across two tests rather than one measurement. Also still dense by decision: the confidence channel, which no key set covers. | One run asserts both: a real `mocap serve` reduces a real `.take` and real Blender keys exactly that key set -- which is the same missing piece as `ADD-1`, a real daemon inside the session. | `ADD-1` | P3 |
 | `ADD-6` | **Which bones are keyed** — Rigify control bones, the underlying deform bones, or both. The applier and the bake writer now agree on a bone *list*, which the character setup's map can supply by name, but the default is still the meta-rig bone at the joint's index and nothing decides which bones of a Rigify rig mocap *should* drive. | Decided (recommendation: deform bones as the contract, with an optional pass onto the FK controls so animators can refine) and asserted in the bake test. | decision | P2 |
-| `ADD-9` | **Bone matching still knows only the 55-joint canonical name list.** `ADD-8` deleted the addon's copy of the joint *groups* in favour of `Reply::Rig`, but `rigmap.CANONICAL_NAMES` stayed, for a stated reason: bone matching is Character setup, which runs on a scene with **no daemon connection**, so there is no handshake to ask. The consequence is that a session whose target character is not the Canonical Rig -- 53 joints rather than 55 -- is mapped against the wrong joint list and the wrong indices. | `rigmap` matches against a described rig's joints when one is in hand (`match_name`'s rewrite tables and `CANONICAL_INDEX` are keyed by canonical name, so this is a change to the module, not a parameter), with the name list as the no-connection fallback; asserted on the toe-less 53-joint description `test_daemon_launch.py` already obtains. | `ADD-8`, `ADD-2` | P4 |
+| `ADD-10` | **The bone map follows the canonical name list in the UI.** `ADD-9` landed the module half: `rigmap.map_bones(names, rig=...)` matches against whichever joint list it is handed, so a 53-joint session's map has 53 entries at that rig's indices and the armature's toe bones are reported *unused* rather than mapped onto the joints that moved up. What did **not** change is the UI: the Map bones operator, the Conformance panel and `_bone_names` all call `map_bones` with no `rig`, so a connected session's own rig is still not what the panel, the applier or the bake writer index by. The blocker is a **fixture**, and it was measured rather than guessed: the wiring was written, run and reverted, because `tests/test_headless_ui.py` describes a deliberately artificial **4-joint** rig and the one long Blender session connects to it *before* character setup, so the wiring correctly produced `2/4 joints mapped` and failed the session's `len(rows) == len(rigmap.CANONICAL_NAMES)`. Making it pass means rewriting that session around a plausible character rig -- which would also have to re-express `ADD-2`'s non-baseline-rig conformance coverage and the proof that the applier follows the map rather than an index zip, and which decides what the bake writer indexes by. That last part is `ADD-6`'s question, so this waits on a decision rather than on effort. | The UI passes `runtime.rig` when a session has described one, with the headless session's described rig a plausible character rig rather than 4 diagnostic joints, and the applier and bake assertions expressed in that rig's indices. | `ADD-6`, `ADD-2` | P4 |
 | `ADD-5` | **Camera sources.** Launching a daemon and pushing a calibration have landed (see "Launching the daemon" and "The camera the addon can honestly offer"), but the *source* list is still a plain text field with no thumbnails, because the external capture system has no listing to read. A scene camera also still cannot stage, which is `CORE-6`. | Camera sources are listed and previewed from the capture system's own enumeration. | capture system, `CORE-6` | P4 |
 
 ## Decided: the minimum Blender version (DEC-10)
