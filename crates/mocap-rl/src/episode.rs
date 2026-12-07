@@ -13,7 +13,8 @@ use mocap_core::math::{Quat, distance, scale};
 use mocap_physics::{Body, BodyState, FallOptions, fallen};
 
 /// Why an episode ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TerminationReason {
     /// The root sank or tilted past [`FallOptions`].
     Fall,
@@ -31,6 +32,16 @@ impl TerminationReason {
     /// time. A time limit must not be bootstrapped away in the value target.
     pub fn is_failure(&self) -> bool {
         !matches!(self, TerminationReason::TimeLimit)
+    }
+
+    /// The reason's name, as a debug record writes it (`crate::export`).
+    pub fn name(&self) -> &'static str {
+        match self {
+            TerminationReason::Fall => "fall",
+            TerminationReason::TrackingError => "tracking_error",
+            TerminationReason::NotFinite => "not_finite",
+            TerminationReason::TimeLimit => "time_limit",
+        }
     }
 }
 

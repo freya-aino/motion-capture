@@ -23,6 +23,7 @@
 use crate::clips::Clip;
 use crate::env::{TrackingEnv, VecEnv};
 use crate::episode::TerminationReason;
+use crate::export::{Discard, ExportConfig, FrameDebug, FrameMetrics, RolloutSink, RolloutStep};
 use crate::reward::{RewardInput, RewardWeights, rotation_error};
 use mocap_core::math::{Quat, distance};
 use mocap_core::pose::Pose;
@@ -218,6 +219,11 @@ impl Evaluator {
     /// `previous` is the state before the step, `contacts` the ones that were planted on both
     /// frames (a contact that has just touched down has not slid), and `action` the flat
     /// action that produced `state`.
+    ///
+    /// Returns what it measured about this one frame, which is the per-frame debug view
+    /// (`RL-7`): every number in a [`FrameMetrics`] is one this function already computed to
+    /// fold into the run's means, and used to discard. A caller that only wants the summary
+    /// ignores the return.
     pub fn observe(
         &mut self,
         body: &Body,
@@ -226,7 +232,7 @@ impl Evaluator {
         contacts: &[ContactPoint],
         reference: &Pose,
         action: &[f32],
-    ) {
+    ) -> FrameMetrics {
         self.frames += 1;
         let n = body.joints.len().max(1) as f32;
         let mut rotation = 0.0f32;
@@ -243,8 +249,10 @@ impl Evaluator {
                 .unwrap_or(Quat::IDENTITY);
             rotation += rotation_error(have, want);
         }
-        self.tracking += rotation / n;
-        self.drift += distance(state.root.translation, reference.root_position);
+        let tracking_error = rotation / n;
+        let root_drift = distance(state.root.translation, reference.root_position);
+        self.tracking += tracking_error;
+        self.drift += root_drift;
         self.skate = self.skate.max(foot_skate(body, previous, state, contacts));
         self.penetration = self
             .penetration
@@ -268,6 +276,11 @@ impl Evaluator {
         self.energy += terms.energy;
         if fallen(body, state, &self.fall) {
             self.falls += 1;
+        }
+        FrameMetrics {
+            tracking_error,
+            root_drift,
+            terms,
         }
     }
 
@@ -351,10 +364,41 @@ impl Controller for Policy<'_> {
 ///
 /// Every environment is measured into one [`Evaluation`], which is what a batched backend is
 /// for. The reference each frame is judged against is the clean clip, never a corrupted one.
+///
+/// Nothing is exported: see [`evaluate_exported`] for the run that can be looked at.
 pub fn evaluate<B: PhysicsBackend + FallCapable>(
     env: &mut TrackingEnv<B>,
     controller: &mut dyn Controller,
     steps: usize,
+) -> Evaluation {
+    evaluate_exported(
+        env,
+        controller,
+        steps,
+        &ExportConfig::default(),
+        &mut Discard,
+    )
+}
+
+/// As [`evaluate`], handing every control step to `sink` as it happens (`RL-7`).
+///
+/// The summary is identical: this is the same loop, and `evaluate` is this function with a
+/// [`Discard`] sink. What the sink receives per step is the achieved pose of every
+/// environment that still had one — [`BodyState::to_pose`], which round-trips — as a
+/// [`crate::export::RolloutStep`] whose frame a Take can carry, plus one
+/// [`crate::export::FrameDebug`] per environment. A sink that does not want frames
+/// ([`RolloutSink::wants_frames`]) costs nothing: no pose is converted and no observation is
+/// built.
+///
+/// The debug records carry the **environment's own** reward terms, the ones the policy was
+/// judged by, including confidence weighting and the learned plausibility term — not a second
+/// measurement of the same quantities.
+pub fn evaluate_exported<B: PhysicsBackend + FallCapable>(
+    env: &mut TrackingEnv<B>,
+    controller: &mut dyn Controller,
+    steps: usize,
+    export: &ExportConfig,
+    sink: &mut dyn RolloutSink,
 ) -> Evaluation {
     let envs = env.envs();
     let obs_dim = env.obs_dim();
@@ -370,7 +414,11 @@ pub fn evaluate<B: PhysicsBackend + FallCapable>(
         *p = env.backend().contacts(e).to_vec();
     }
 
-    for _ in 0..steps {
+    let wants_frames = sink.wants_frames();
+    let mut debug: Vec<FrameDebug> = vec![FrameDebug::default(); envs];
+    let mut poses: Vec<(usize, Pose)> = Vec::new();
+
+    for step in 0..steps {
         for e in 0..envs {
             let row = e * action_dim;
             controller.act(
@@ -380,11 +428,18 @@ pub fn evaluate<B: PhysicsBackend + FallCapable>(
         }
         let before: Vec<BodyState> = (0..envs).map(|e| env.backend().state(e).clone()).collect();
         let references: Vec<Pose> = (0..envs).map(|e| env.reference(e).clone()).collect();
+        // The clip frame each environment was judged against on *this* step: by the time the
+        // step has returned, a running environment has advanced and a terminated one has
+        // reset, so neither can be asked afterwards.
+        let reference_frames: Vec<usize> = (0..envs).map(|e| env.frame(e)).collect();
         let was = planted.clone();
         let out = env.step(&actions);
         let reasons: Vec<Option<TerminationReason>> = out.reasons.to_vec();
+        let rewards: Vec<f32> = out.rewards.to_vec();
+        let terms: Vec<crate::reward::RewardTerms> = out.terms.to_vec();
         obs.clear();
         obs.extend_from_slice(out.obs);
+        poses.clear();
 
         for e in 0..envs {
             let now = env.backend().contacts(e).to_vec();
@@ -395,21 +450,52 @@ pub fn evaluate<B: PhysicsBackend + FallCapable>(
                 .copied()
                 .filter(|c| was[e].iter().any(|p| p.link == c.link))
                 .collect();
-            match reasons[e] {
+            let measured = match reasons[e] {
                 // Done: the environment has already reset, so the state that ended the
                 // episode is gone. Count the frame and why it ended, and measure nothing.
-                Some(reason) => eval.note_termination(reason),
-                None => eval.observe(
-                    env.backend().body(),
-                    &before[e],
-                    env.backend().state(e),
-                    &both,
-                    &references[e],
-                    &actions[e * action_dim..(e + 1) * action_dim],
-                ),
-            }
+                Some(reason) => {
+                    eval.note_termination(reason);
+                    FrameMetrics::default()
+                }
+                None => {
+                    let m = eval.observe(
+                        env.backend().body(),
+                        &before[e],
+                        env.backend().state(e),
+                        &both,
+                        &references[e],
+                        &actions[e * action_dim..(e + 1) * action_dim],
+                    );
+                    if wants_frames {
+                        poses.push((e, env.backend().state(e).to_pose(env.backend().body())));
+                    }
+                    m
+                }
+            };
+            debug[e] = FrameDebug {
+                env: e,
+                step,
+                reference_frame: reference_frames[e],
+                reward: Some(rewards[e]),
+                terms: terms[e],
+                terms_are_weighted: true,
+                tracking_error: measured.tracking_error,
+                root_drift: measured.root_drift,
+                terminated: reasons[e],
+            };
             planted[e] = now;
         }
+
+        let frame = if wants_frames {
+            crate::export::step_frame(export, &env.backend().body().rig, step, &poses, &debug)
+        } else {
+            mocap_core::stream::Frame::new(export.session_id.clone(), step as u64, 0.0)
+        };
+        sink.step(RolloutStep {
+            step,
+            frame,
+            debug: &debug,
+        });
     }
     eval.finish()
 }
@@ -419,6 +505,26 @@ pub fn evaluate<B: PhysicsBackend + FallCapable>(
 /// No simulation and no policy, so this is the floor every metric is measured against. A
 /// clip that is itself physically consistent reads zero skate, zero drift and no falls.
 pub fn replay(body: &Body, clip: &Clip) -> Evaluation {
+    replay_exported(body, clip, &ExportConfig::default(), &mut Discard)
+}
+
+/// As [`replay`], handing every frame to `sink` (`RL-7`).
+///
+/// The controller-free path: there is no policy and no environment, so a record's `reward` is
+/// `None` and its terms are the evaluator's own unweighted reading
+/// ([`FrameDebug::terms_are_weighted`] is false). A replay has no episodes either, so no
+/// record is ever terminated.
+///
+/// `export.dt` is ignored in favour of the clip's own interval: the frames a replay exports
+/// *are* the clip's, and timing them by anything else would misreport the motion.
+pub fn replay_exported(
+    body: &Body,
+    clip: &Clip,
+    export: &ExportConfig,
+    sink: &mut dyn RolloutSink,
+) -> Evaluation {
+    let export = ExportConfig::new(export.session_id.clone(), clip.dt() as f64);
+    let wants_frames = sink.wants_frames();
     let fall = FallOptions::default();
     // A replay has no backend: the state *is* the clip, so a clip whose pose satisfies
     // `fallen` reports a fall, and the rate is a measurement of the clip.
@@ -442,7 +548,32 @@ pub fn replay(body: &Body, clip: &Clip) -> Evaluation {
                 ));
             }
         }
-        eval.observe(body, &previous, &state, &contacts, clip.pose(i), &action);
+        let measured = eval.observe(body, &previous, &state, &contacts, clip.pose(i), &action);
+        // Step `i - 1` of the export: a replay measures frame 1 onwards, because the first
+        // frame has no previous frame to have slid from.
+        let step = i - 1;
+        let debug = [FrameDebug {
+            env: 0,
+            step,
+            reference_frame: i,
+            reward: None,
+            terms: measured.terms,
+            terms_are_weighted: false,
+            tracking_error: measured.tracking_error,
+            root_drift: measured.root_drift,
+            terminated: None,
+        }];
+        let frame = if wants_frames {
+            let poses = [(0usize, state.to_pose(body))];
+            crate::export::step_frame(&export, &body.rig, step, &poses, &debug)
+        } else {
+            mocap_core::stream::Frame::new(export.session_id.clone(), step as u64, 0.0)
+        };
+        sink.step(RolloutStep {
+            step,
+            frame,
+            debug: &debug,
+        });
     }
     eval.finish()
 }

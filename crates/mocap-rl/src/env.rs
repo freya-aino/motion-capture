@@ -38,7 +38,7 @@ pub struct StepOut<'a> {
     pub dones: &'a [bool],
     /// Why each environment ended, `None` where it did not.
     pub reasons: &'a [Option<TerminationReason>],
-    /// The reward's eight errors per environment, so an evaluation harness or a training loop
+    /// The reward's nine errors per environment, so an evaluation harness or a training loop
     /// can report tracking error without recomputing it.
     pub terms: &'a [RewardTerms],
 }

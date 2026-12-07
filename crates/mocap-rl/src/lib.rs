@@ -25,11 +25,14 @@
 //! - [`rollout`]: GAE, advantage normalisation and [`mocap_nn::ppo::Rollout`] filling.
 //! - [`train`]: the PPO training loop and its checkpoints.
 //! - [`metrics`]: the evaluation harness.
+//! - [`export`]: a rollout's frames and its per-frame debug records, handed to a caller's
+//!   sink so the harness's output can be written as a Take and looked at (`RL-7`).
 
 pub mod action;
 pub mod clips;
 pub mod env;
 pub mod episode;
+pub mod export;
 pub mod metrics;
 pub mod modes;
 pub mod noise;

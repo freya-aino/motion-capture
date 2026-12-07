@@ -12,6 +12,7 @@
 mod bake;
 mod bench;
 mod gate;
+mod rollout;
 mod serve;
 mod session;
 mod target;
@@ -204,6 +205,25 @@ enum Command {
         #[arg(long, default_value_t = 0.0)]
         style: f32,
     },
+    /// Export an RL rollout as a Take, so it can be baked and looked at.
+    Rollout {
+        /// Destination Take.
+        #[arg(long)]
+        out: PathBuf,
+        /// Procedural clip to track.
+        #[arg(long, value_enum, default_value_t = rollout::ClipKind::Walk)]
+        clip: rollout::ClipKind,
+        /// Control steps to run; the default is the clip's own length.
+        #[arg(long, default_value_t = 0)]
+        steps: usize,
+        /// Also write the per-frame debug records here as JSON. They are in the Take's frame
+        /// metadata either way.
+        #[arg(long)]
+        debug: Option<PathBuf>,
+        /// Export the controller-free kinematic replay instead of a simulated rollout.
+        #[arg(long)]
+        replay: bool,
+    },
     /// Benchmark throughput and, with `--mode live`, the resource budget.
     Bench {
         /// Reference Take to run.
@@ -331,6 +351,19 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             out,
             style,
         })?),
+        Command::Rollout {
+            out,
+            clip,
+            steps,
+            debug,
+            replay,
+        } => Ok(rollout::rollout(&rollout::RolloutOptions {
+            out,
+            clip,
+            steps,
+            debug,
+            replay,
+        })?),
         Command::Bench {
             take,
             mode,
@@ -408,6 +441,46 @@ mod tests {
         match cli.command {
             Command::Eval { checkpoint, .. } => assert_eq!(checkpoint.as_str(), "last"),
             _ => panic!("expected eval"),
+        }
+    }
+
+    #[test]
+    fn rollout_defaults_to_a_walk_of_the_clips_own_length() {
+        let cli = Cli::try_parse_from(["mocap", "rollout", "--out", "r.take"]).unwrap();
+        match cli.command {
+            Command::Rollout {
+                clip,
+                steps,
+                debug,
+                replay,
+                ..
+            } => {
+                assert_eq!(clip, rollout::ClipKind::Walk);
+                assert_eq!(steps, 0, "0 means the clip's own length");
+                assert_eq!(debug, None);
+                assert!(!replay);
+            }
+            _ => panic!("expected rollout"),
+        }
+        let cli = Cli::try_parse_from([
+            "mocap", "rollout", "--out", "r.take", "--clip", "crouch", "--steps", "12", "--debug",
+            "d.json", "--replay",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Rollout {
+                clip,
+                steps,
+                debug,
+                replay,
+                ..
+            } => {
+                assert_eq!(clip, rollout::ClipKind::Crouch);
+                assert_eq!(steps, 12);
+                assert_eq!(debug, Some(PathBuf::from("d.json")));
+                assert!(replay);
+            }
+            _ => panic!("expected rollout"),
         }
     }
 

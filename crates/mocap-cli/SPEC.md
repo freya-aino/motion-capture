@@ -2,7 +2,7 @@
 
 Status: implemented · Owner: freya · Last revised: 2026-12-07
 
-Developer CLI over all crates: `train`, `eval`, `export`, `serve`, `record`, `replay`, `bake`, `bench` (including `bench --mode live`, the budget benchmark), `gate`, `check-config`. Subcommands land with their milestones ([roadmap](../../docs/roadmap.md)). No logic beyond argument parsing and wiring; training behaviour is specified in [mocap-train](../mocap-train/SPEC.md) and [mocap-burn](../mocap-burn/SPEC.md), Take handling in [mocap-io](../mocap-io/SPEC.md), session handling in [mocap-daemon](../mocap-daemon/SPEC.md).
+Developer CLI over all crates: `train`, `eval`, `export`, `serve`, `record`, `replay`, `bake`, `rollout`, `bench` (including `bench --mode live`, the budget benchmark), `gate`, `check-config`. Subcommands land with their milestones ([roadmap](../../docs/roadmap.md)). No logic beyond argument parsing and wiring; training behaviour is specified in [mocap-train](../mocap-train/SPEC.md) and [mocap-burn](../mocap-burn/SPEC.md), Take handling in [mocap-io](../mocap-io/SPEC.md), session handling in [mocap-daemon](../mocap-daemon/SPEC.md).
 
 All subcommands are declared from the start, so each one lands by filling in a handler rather than by restructuring argument parsing. A request whose prerequisite has not arrived exits `3` and names the case; today the only such request is an export of a model nothing could fold (see *Export fusion* below).
 
@@ -17,6 +17,7 @@ All subcommands are declared from the start, so each one lands by filling in a h
 | `record` | Records a daemon session to a Take. |
 | `replay` | Replays a Take through the pipeline; with `--out`, records the result. |
 | `bake` | The vertical slice as one command: a Take to a glTF clip on a named target character (see *Baking a Take onto a character* below). |
+| `rollout` | Exports an RL rollout as a Take, with its per-frame debug records, so `bake` can turn it into a glTF (see *Exporting a rollout* below). |
 | `bench` | CPU-side budget benchmark; the GPU figures need a labelled runner (see *What `bench` can measure* below). |
 | `gate` | Assembles the full Live gate from the three metric crates and the budget benchmark. Its verdict is **undecided** and cannot be anything else today (see *The Live gate, assembled* below). |
 
@@ -59,6 +60,18 @@ One wart, and it is `mocap-io`'s rather than this crate's: the glTF writer binds
 **Measured determinism.** Two bakes of one Take are **byte-identical `.glb` files**, asserted. `--style 0` is byte-identical to the same chain with the style stage taken out and nothing else changed, asserted end to end at the command level rather than per crate — which is where this workspace's hardest contract has to hold, since [mocap-style](../mocap-style/SPEC.md) and [mocap-daemon](../mocap-daemon/SPEC.md) assert it per operator and per stage. The written file is checked against `mocap-io`'s own structural rules (aligned chunks, views inside the buffer, a skin over `root` and every bone, every channel targeting a node that exists, one time per frame), and against a **real consumer**: Blender imports the bake and rebuilds the target character's bones and animation, skipping cleanly when Blender is absent (`MOCAP_BLENDER`, as [mocap-io](../mocap-io/SPEC.md)'s `blender_gltf.rs` does).
 
 **What a bake does not prove.** It proves formats, conventions, seams and determinism, and that is all. It proves **nothing about extraction**: there is no model, and no camera has ever fed this workspace. **Nothing about dynamics**: the physics stage is `KinematicBackend`, a behavioural stand-in with no articulated-body inertia and no constraint solver, driven by the oracle action rather than a trained policy. **Nothing about the Live budget**: no GPU figure exists here, so that verdict is *undecided* (see *What `bench` can measure*). **Nothing about motion quality.** A user who runs `mocap bake` has a wired pipeline and a file a consumer accepts, not motion capture — the command says so on every successful run, not only in this spec.
+
+## Exporting a rollout
+
+`mocap rollout --out <path.take> [--clip stand|walk|run|crouch] [--steps <n>] [--debug <path.json>] [--replay]` runs `mocap-rl`'s evaluation harness and writes what the body did as a Take (`RL-7`), so `mocap bake` turns the physics stage's own output into a glTF and a consumer can look at it.
+
+**Why a subcommand rather than a flag on `eval`.** `eval` reports validation metrics for a `mocap-train` *run specification* — a supervised run, a checkpoint, a dataset. An RL rollout shares none of that, and an `--export` on `eval` would have one subcommand mean two unrelated things.
+
+**What is written.** An ordinary Transfer Take: world-space canonical body observations, one subject per environment numbered `env + 1`, one frame per control step, timestamps at the clip's own rate. The frames are `mocap-rl`'s (`mocap_rl::export`), which does not depend on `mocap-io`; this crate owns the writing, as it owns the baking. Every frame also carries the per-frame debug numbers in its metadata under `rl.<env>.<name>` — the reward's nine error terms, the reward, the tracking error, the root drift, the clip frame and, on a step that ended an episode, the reason. `--debug` writes the same records as JSON as well; the metadata copy is the one that cannot come apart from the poses. A step that ended an episode has a record and no subject, because the vectorised environment has already reset past the state that ended it, so the command reports frames and *poses with a body* separately.
+
+**`--steps` and `--replay`.** The default step count is the clip's own length. `--replay` takes the controller-free kinematic path, where the body *is* the clip; it has no step budget of its own, so `--steps` is honoured there by shortening the clip.
+
+**What a rollout export proves.** That the harness's output reaches a file a consumer reads. Nothing else: there is no trained policy in this workspace, so the controller is the **zero action**; the backend is `KinematicBackend`, which has no articulated-body inertia and no constraint solver; and the reference is a procedural clip rather than motion capture. The command prints that on every run, as `bake` does.
 
 ## Where the daemon comes from
 

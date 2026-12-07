@@ -46,7 +46,8 @@ pub const EFFECTOR_BONES: [&str; 7] = [
 ];
 
 /// The nine errors one control step is judged on. Each is zero when perfect.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct RewardTerms {
     /// Confidence-weighted mean rotation error over the actuated joints, radians.
     pub rotation: f32,

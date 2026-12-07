@@ -389,7 +389,7 @@ fn align(frames: &[PoseFrame]) -> Fallible<Vec<PoseFrame>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::target::tests::foreign_toml;
     use mocap_core::math::Quat;
@@ -694,7 +694,10 @@ mod tests {
 
     /// Blender's own binary, or `None` when this test should skip, following the conventions of
     /// `mocap-io`'s `tests/blender_gltf.rs`.
-    fn blender_binary() -> Option<String> {
+    ///
+    /// Shared with `crate::rollout`'s Blender check (`RL-7`), which bakes a rollout and asks
+    /// the same consumer the same question about it.
+    pub(crate) fn blender_binary() -> Option<String> {
         let configured = std::env::var("MOCAP_BLENDER").unwrap_or_default();
         if configured == "skip" {
             eprintln!("SKIP: MOCAP_BLENDER=skip");
