@@ -137,6 +137,16 @@ impl Visibility {
     pub fn is_labelled(self) -> bool {
         self != Visibility::Absent
     }
+
+    /// The same flag as a tensor channel, so that an [`ExampleKeypoints`] row carries the
+    /// three states rather than a boolean: `0`, `1`, `2` exactly as COCO writes them.
+    pub fn code(self) -> f32 {
+        match self {
+            Visibility::Absent => 0.0,
+            Visibility::Occluded => 1.0,
+            Visibility::Visible => 2.0,
+        }
+    }
 }
 
 /// A 2D landmark in the same units as the enclosing [`Sample`]'s boxes (pixels).
@@ -174,11 +184,6 @@ impl Keypoint {
 }
 
 /// A decoded dataset item in its original units (pixel coordinates).
-///
-/// Note that [`Preprocess`](crate::transform::Preprocess) currently carries `boxes` into an
-/// [`Example`] but **not** `keypoints`: normalising landmarks is easy, but flipping them under
-/// `hflip` augmentation needs a per-dataset left/right index map that does not exist yet. Until
-/// then, keypoints are available on the raw sample only.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sample {
     pub id: String,
@@ -189,6 +194,12 @@ pub struct Sample {
     /// Landmarks, one row per entry in `boxes` (empty if the dataset has none). Rows need not
     /// all have the same length when a dataset annotates several landmark sets.
     pub keypoints: Vec<Vec<Keypoint>>,
+    /// Which topology `keypoints` are in, as a `mocap_core::topology` /
+    /// `mocap_core::flip` id (`coco17`, `wflw98`, `mpii16`, ...). A reader that emits
+    /// landmarks **declares** the order they are in, because that order is the only thing a
+    /// horizontal flip can permute by; see [`Preprocess`](crate::transform::Preprocess).
+    /// `None` for a dataset with no landmarks.
+    pub keypoint_topology: Option<&'static str>,
 }
 
 impl Sample {
@@ -200,12 +211,65 @@ impl Sample {
             boxes: Vec::new(),
             box_attrs: BTreeMap::new(),
             keypoints: Vec::new(),
+            keypoint_topology: None,
         }
     }
 }
 
+/// Landmarks on an [`Example`], in the point order of a declared topology.
+///
+/// **The coordinate space**, stated once because a keypoint in the wrong space is the silent
+/// error here: `x` and `y` are normalised to `[0, 1]` of the example's **own** frame, the same
+/// space and the same `xyxy` convention as [`Example::boxes`] — so a horizontal flip is
+/// `x -> 1 - x` for both. They are **not** clamped to `[0, 1]`: a point annotated outside the
+/// image (COCO's `v = 1` allows exactly that) keeps its true position and says so through its
+/// visibility, where a clamp would move it to the border and claim it was seen there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExampleKeypoints {
+    /// The topology whose point order these rows are in, as a `mocap_core::flip` id. This is
+    /// what the flip permutes by, and a topology with no map is refused by name.
+    pub topology: &'static str,
+    /// `[max_boxes, points, 3]`: `(x, y, visibility)` per point, the visibility channel being
+    /// [`Visibility::code`]. A padded box slot is all zeros, which reads back as `points`
+    /// [`Absent`](Visibility::Absent) points — the same "no annotation" that a zero-area box
+    /// slot means.
+    pub points: TensorF32,
+}
+
+impl ExampleKeypoints {
+    /// Box slots, i.e. the leading axis (always [`Preprocess`](crate::transform::Preprocess)'s
+    /// `max_boxes`).
+    pub fn slots(&self) -> usize {
+        self.points.shape()[0]
+    }
+
+    /// Points per box slot.
+    pub fn points_per_slot(&self) -> usize {
+        self.points.shape()[1]
+    }
+
+    /// One point of one slot, decoded back into a [`Keypoint`].
+    pub fn keypoint(&self, slot: usize, index: usize) -> Result<Keypoint, DataError> {
+        if slot >= self.slots() || index >= self.points_per_slot() {
+            return Err(DataError::Shape(format!(
+                "{}: no point {index} of slot {slot} in {:?}",
+                self.topology,
+                self.points.shape()
+            )));
+        }
+        let at = (slot * self.points_per_slot() + index) * 3;
+        let row = &self.points.data()[at..at + 3];
+        Ok(Keypoint::new(
+            row[0],
+            row[1],
+            Visibility::from_coco(row[2])?,
+        ))
+    }
+}
+
 /// A model-ready item: CHW `f32` image in `[0, 1]` and boxes normalised to `[0, 1]` (xyxy),
-/// zero-padded to a fixed slot count. A zero-area slot means "no box".
+/// zero-padded to a fixed slot count. A zero-area slot means "no box". Landmarks ride along in
+/// [`ExampleKeypoints`], in the same normalised space, for a dataset that has them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Example {
     pub id: String,
@@ -213,6 +277,9 @@ pub struct Example {
     pub image: TensorF32,
     /// `[max_boxes, 4]`
     pub boxes: TensorF32,
+    /// `[max_boxes, points, 3]` plus the topology they are ordered by, or `None` for a dataset
+    /// that annotates no landmarks.
+    pub keypoints: Option<ExampleKeypoints>,
 }
 
 #[cfg(test)]

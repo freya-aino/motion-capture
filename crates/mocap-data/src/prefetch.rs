@@ -41,6 +41,13 @@ pub struct PrefetchLoader<D> {
 }
 
 impl<D: Dataset<Item = Example> + 'static> PrefetchLoader<D> {
+    /// As [`DataLoader::checked`](crate::DataLoader::checked): refuses a dataset that declares
+    /// more than one keypoint topology, at the point the loader is built.
+    pub fn checked(dataset: Arc<D>, batch_size: usize) -> Result<PrefetchLoader<D>, DataError> {
+        crate::dataset::one_keypoint_topology(dataset.as_ref())?;
+        Ok(PrefetchLoader::new(dataset, batch_size))
+    }
+
     pub fn new(dataset: Arc<D>, batch_size: usize) -> PrefetchLoader<D> {
         PrefetchLoader {
             dataset,
@@ -263,6 +270,7 @@ mod tests {
                 id: i.to_string(),
                 image: TensorF32::new(vec![3, 2, 2], vec![i as f32; 12])?,
                 boxes: TensorF32::new(vec![1, 4], vec![i as f32; 4])?,
+                keypoints: None,
             })
         }
     }

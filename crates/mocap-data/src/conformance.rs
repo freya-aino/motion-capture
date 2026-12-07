@@ -1,21 +1,21 @@
 //! The [`ObjectStore`] conformance suite: the contract, written as runnable assertions.
 //!
-//! The dataset source is going to be an S3-compatible bucket, but `S3Store` cannot be written
-//! yet (it needs the service's endpoint, addressing style and credentials). What *can* be
-//! written is the suite it will have to satisfy, so that dropping it in later is mechanical:
+//! The dataset source is going to be an S3-compatible bucket. The endpoint, addressing style
+//! and credentials are still unknown, so they are configuration, and the suite is what every
+//! backend has to satisfy before it is believed:
 //!
 //! ```ignore
 //! # use mocap_data::conformance::assert_object_store;
-//! let store = S3Store::from_env()?;
+//! let store = S3Store::new(config, transport, signer)?;
 //! assert_object_store(&store, "scratch/conformance");
 //! ```
 //!
 //! [`check_object_store`] does two things at once. It *asserts* the required behaviour, and it
 //! *records* every observed outcome into a [`Report::transcript`]. Two stores that both pass
 //! produce byte-identical transcripts, so the suite can also be used to assert that two
-//! backends agree — which is how [`LocalStore`](crate::LocalStore) and
-//! [`MemoryStore`](crate::MemoryStore) are tied together in the tests below, and the contract
-//! a future `S3Store` will be held to.
+//! backends agree — which is how [`LocalStore`](crate::LocalStore),
+//! [`MemoryStore`](crate::MemoryStore) and [`S3Store`](crate::S3Store) over its mock transport
+//! are tied together in the tests below.
 //!
 //! Every key the suite touches lives under the caller-supplied `scratch` prefix, so it is safe
 //! to point at a real bucket. The suite writes objects and never deletes them (the trait has
@@ -308,6 +308,7 @@ pub fn check_object_store(store: &dyn ObjectStore, scratch: &str) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::s3::{Addressing, mock};
     use crate::{LocalStore, MemoryStore};
 
     /// A throwaway directory that cleans itself up.
@@ -354,6 +355,58 @@ mod tests {
             assert_eq!(a, b, "LocalStore and MemoryStore disagree");
         }
         assert_eq!(local.transcript().len(), memory.transcript().len());
+    }
+
+    #[test]
+    fn s3_store_over_the_mock_conforms() {
+        // A small page size, so every `list` in the suite goes round the continuation loop.
+        let (_bucket, s3) = mock::store(Addressing::Path, 2);
+        assert_object_store(&s3, "scratch/conformance");
+    }
+
+    /// The same statement as the test above, extended to the backend that will carry the real
+    /// corpus: `S3Store` is indistinguishable from the other two through the trait.
+    ///
+    /// What this proves is about *semantics*: key mapping, URI encoding, error mapping and
+    /// `list` pagination. It is not about a server — the transport here is an in-process mock
+    /// and no S3 service has ever been contacted from this repository.
+    #[test]
+    fn s3_store_produces_the_same_transcript_as_local_and_memory() {
+        let dir = TempDir::new("s3-agree");
+        let (_path_bucket, path_store) = mock::store(Addressing::Path, 2);
+        let (_vhost_bucket, vhost_store) = mock::store(Addressing::VirtualHost, 1000);
+        let reports = [
+            (
+                "LocalStore",
+                check_object_store(&LocalStore::new(&dir.0), "scratch/conformance"),
+            ),
+            (
+                "MemoryStore",
+                check_object_store(&MemoryStore::new(), "scratch/conformance"),
+            ),
+            (
+                "S3Store (path style, 2 keys per page)",
+                check_object_store(&path_store, "scratch/conformance"),
+            ),
+            (
+                "S3Store (virtual-host style)",
+                check_object_store(&vhost_store, "scratch/conformance"),
+            ),
+        ];
+        for (name, report) in &reports {
+            assert!(report.is_ok(), "{name}: {:?}", report.failures);
+        }
+        let (first_name, first) = &reports[0];
+        for (name, report) in &reports[1..] {
+            for (a, b) in first.transcript().iter().zip(report.transcript().iter()) {
+                assert_eq!(a, b, "{first_name} and {name} disagree");
+            }
+            assert_eq!(
+                first.transcript().len(),
+                report.transcript().len(),
+                "{name}"
+            );
+        }
     }
 
     /// The suite must be able to fail: a store that quietly drops empty values is caught.

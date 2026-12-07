@@ -167,6 +167,7 @@ impl Dataset for WiderFace {
             boxes: r.boxes.clone(),
             box_attrs,
             keypoints: Vec::new(), // WIDER Face annotates boxes only
+            keypoint_topology: None,
         })
     }
 }

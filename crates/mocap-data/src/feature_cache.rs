@@ -31,12 +31,44 @@
 //! is not there" ([`FeatureCache::get_or_insert_with`]). Any other failure — a corrupt blob, a
 //! shape disagreement, an unreadable store — is an `Err`, because silently recomputing over a
 //! broken cache would hide the breakage.
+//!
+//! # Store layout
+//!
+//! One cache is one namespace. Inside it are entries, optional [`part`](FeatureCache::part)
+//! sub-namespaces, and exactly one non-entry object, the manifest:
+//!
+//! ```text
+//! <prefix>/<namespace>/manifest.txt              the seal; written last, by put_manifest
+//! <prefix>/<namespace>/<part>/<sample id>.mcfc   an entry of a part
+//! <prefix>/<namespace>/<sample id>.mcfc          an entry of the namespace itself
+//! ```
+//!
+//! The manifest's *contents* are not this crate's business — what makes a cache valid for a
+//! run is a training-loop rule, and `mocap-train`'s `feature_cache` owns it — so it travels
+//! through here as opaque text. The layout is, and it carries one guarantee:
+//!
+//! **A build that is interrupted leaves no manifest.** Entries are written first and the
+//! manifest last, in one `put` of one object, so there is no state in which a cache is sealed
+//! but incomplete *as a result of being cut short*. A reader that finds no manifest knows the
+//! build never finished; a reader that finds one knows every entry the manifest counts was
+//! written before it. [`entry_count`](FeatureCache::entry_count) is the other half: the number
+//! of entries actually in the store, so a builder seals with what it can see rather than with
+//! what it intended, and a cache of the wrong size is detectable without reading every blob.
+//!
+//! What this does *not* cover: a blob whose own `put` was cut short. [`ObjectStore::put`] is
+//! not specified to be atomic ([`crate::LocalStore`] writes in place), so a build killed
+//! mid-`put` can leave a truncated entry behind. It is counted by `entry_count` like any
+//! other, so such a cache can seal — but the truncated entry is then rejected on read by the
+//! header check above, loudly, rather than read as features.
 
 use crate::store::validate_key;
 use crate::{DataError, ObjectStore, TensorF32};
 use std::sync::Arc;
 
 const MAGIC: [u8; 4] = *b"MCFC";
+/// Name of the manifest object: the one object in a cache's namespace that is not an entry.
+/// Entries end in `.mcfc`, so no sample id can collide with it.
+pub const MANIFEST_NAME: &str = "manifest.txt";
 /// Blob format version.
 pub const FORMAT_VERSION: u16 = 1;
 /// The only dtype written so far.
@@ -167,6 +199,20 @@ impl FeatureCache {
         Ok(cache)
     }
 
+    /// Everything this cache owns lives under this key prefix, manifest included.
+    pub fn dir(&self) -> String {
+        if self.prefix.is_empty() {
+            format!("{}/", self.namespace)
+        } else {
+            format!("{}/{}/", self.prefix, self.namespace)
+        }
+    }
+
+    /// What distinguishes this cache from another under the same prefix.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
     /// The object key for a sample id. Sample ids are object keys themselves (they contain
     /// `/`), so the result is validated with the store's own key rules.
     pub fn key(&self, sample_id: &str) -> Result<String, DataError> {
@@ -174,13 +220,67 @@ impl FeatureCache {
         if id.is_empty() {
             return Err(DataError::Store("empty sample id".into()));
         }
-        let key = if self.prefix.is_empty() {
-            format!("{}/{id}.mcfc", self.namespace)
-        } else {
-            format!("{}/{}/{id}.mcfc", self.prefix, self.namespace)
-        };
+        let key = format!("{}{id}.mcfc", self.dir());
         validate_key(&key)?;
         Ok(key)
+    }
+
+    /// A cache in a sub-namespace of this one: one part per cached feature map, say, plus one
+    /// for the targets, so that every part holds exactly one entry per sample and a part that
+    /// is short of the others is visible as such.
+    pub fn part(&self, name: &str) -> Result<FeatureCache, DataError> {
+        let name = name.trim_matches('/');
+        if name.is_empty() {
+            return Err(DataError::Store("empty cache part name".into()));
+        }
+        if name == MANIFEST_NAME {
+            return Err(DataError::Store(format!(
+                "cache part `{name}` collides with the manifest object"
+            )));
+        }
+        FeatureCache::new(
+            self.store.clone(),
+            &self.prefix,
+            &format!("{}/{name}", self.namespace),
+        )
+    }
+
+    /// Where this cache's manifest lives.
+    pub fn manifest_key(&self) -> String {
+        format!("{}{MANIFEST_NAME}", self.dir())
+    }
+
+    /// Seal the cache: write the manifest, which a builder does **last**, once every entry is
+    /// in the store. The text is opaque here — what it has to say is the caller's rule.
+    pub fn put_manifest(&self, text: &str) -> Result<(), DataError> {
+        if text.is_empty() {
+            // An empty seal would have to be read as a corrupt one; refuse to write it.
+            return Err(DataError::Store(format!(
+                "refusing to seal `{}` with an empty manifest",
+                self.manifest_key()
+            )));
+        }
+        self.store.put(&self.manifest_key(), text.as_bytes())
+    }
+
+    /// The manifest text, or `Ok(None)` when the cache was never sealed — which is what an
+    /// interrupted build leaves behind.
+    pub fn manifest(&self) -> Result<Option<String>, DataError> {
+        let key = self.manifest_key();
+        match self.store.get(&key) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| corrupt(&key, "manifest is not UTF-8")),
+            Err(DataError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// How many entries are actually in the store, counting those of every
+    /// [`part`](Self::part). A builder seals with this rather than with the number of samples
+    /// it meant to write, so the count in a manifest is one the store can be held to.
+    pub fn entry_count(&self) -> Result<usize, DataError> {
+        Ok(self.ids()?.len())
     }
 
     pub fn put(&self, sample_id: &str, features: &TensorF32) -> Result<(), DataError> {
@@ -245,13 +345,11 @@ impl FeatureCache {
         Ok(computed)
     }
 
-    /// Sample ids present in the cache, in key order.
+    /// Sample ids present in the cache, in key order. The manifest is not one of them (it
+    /// does not end in `.mcfc`); the entries of a [`part`](Self::part) are, prefixed by the
+    /// part's name.
     pub fn ids(&self) -> Result<Vec<String>, DataError> {
-        let prefix = if self.prefix.is_empty() {
-            format!("{}/", self.namespace)
-        } else {
-            format!("{}/{}/", self.prefix, self.namespace)
-        };
+        let prefix = self.dir();
         Ok(self
             .store
             .list(&prefix)?
@@ -446,6 +544,93 @@ mod tests {
         assert_eq!(c.key("a.jpg").unwrap(), "ns/a.jpg.mcfc");
         c.put("a.jpg", &features(vec![1])).unwrap();
         assert_eq!(c.ids().unwrap(), vec!["a.jpg"]);
+    }
+
+    #[test]
+    fn a_cache_is_sealed_by_a_manifest_written_after_the_entries() {
+        let c = cache();
+        // Mid-build: entries are in the store and nothing is sealed yet.
+        c.put("a.jpg", &features(vec![2])).unwrap();
+        c.put("b.jpg", &features(vec![2])).unwrap();
+        assert_eq!(c.entry_count().unwrap(), 2);
+        assert!(
+            c.manifest().unwrap().is_none(),
+            "an unfinished build must not read as sealed"
+        );
+        // The seal goes in last, carrying the count the store can be held to.
+        c.put_manifest(&format!("entries={}\n", c.entry_count().unwrap()))
+            .unwrap();
+        assert_eq!(c.manifest().unwrap().unwrap(), "entries=2\n");
+        assert_eq!(
+            c.manifest_key(),
+            "cache/convnext_tiny@224/manifest.txt",
+            "the manifest sits beside the entries, not inside them"
+        );
+    }
+
+    #[test]
+    fn the_manifest_is_not_an_entry() {
+        let c = cache();
+        c.put("a.jpg", &features(vec![2])).unwrap();
+        c.put_manifest("entries=1\n").unwrap();
+        assert_eq!(c.ids().unwrap(), vec!["a.jpg"]);
+        assert_eq!(c.entry_count().unwrap(), 1);
+        // And a sample id of that name is still a distinct object.
+        c.put("manifest.txt", &features(vec![2])).unwrap();
+        assert_eq!(c.manifest().unwrap().unwrap(), "entries=1\n");
+        assert_eq!(c.ids().unwrap(), vec!["a.jpg", "manifest.txt"]);
+    }
+
+    #[test]
+    fn an_empty_manifest_is_refused_rather_than_written() {
+        let c = cache();
+        assert!(matches!(c.put_manifest(""), Err(DataError::Store(_))));
+        assert!(c.manifest().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_non_utf8_manifest_is_an_error_rather_than_a_miss() {
+        let store = Arc::new(MemoryStore::new());
+        let c = FeatureCache::new(store.clone(), "cache", "ns").unwrap();
+        store.put(&c.manifest_key(), &[0xff, 0xfe]).unwrap();
+        assert!(c.manifest().is_err());
+    }
+
+    #[test]
+    fn parts_hold_one_entry_each_and_count_up_into_the_cache() {
+        let c = cache();
+        let stage3 = c.part("maps/stage3").unwrap();
+        let targets = c.part("targets").unwrap();
+        stage3.put("a.jpg", &features(vec![2])).unwrap();
+        targets.put("a.jpg", &features(vec![1, 4])).unwrap();
+        targets.put("b.jpg", &features(vec![1, 4])).unwrap();
+
+        assert_eq!(stage3.ids().unwrap(), vec!["a.jpg"]);
+        assert_eq!(targets.ids().unwrap(), vec!["a.jpg", "b.jpg"]);
+        // A part short of the others is visible as such without reading a blob.
+        assert_eq!(stage3.entry_count().unwrap(), 1);
+        assert_eq!(targets.entry_count().unwrap(), 2);
+        // Parts live under the cache, so the cache sees all of it.
+        assert_eq!(c.entry_count().unwrap(), 3);
+        assert!(
+            stage3
+                .key("a.jpg")
+                .unwrap()
+                .starts_with("cache/convnext_tiny@224/maps/stage3/")
+        );
+        // Each part has a manifest key of its own, under the cache's.
+        assert_ne!(stage3.manifest_key(), c.manifest_key());
+        assert!(stage3.manifest_key().starts_with(&c.dir()));
+    }
+
+    #[test]
+    fn unusable_part_names_are_rejected() {
+        let c = cache();
+        assert!(c.part("").is_err());
+        assert!(c.part("/").is_err());
+        assert!(c.part("manifest.txt").is_err());
+        assert!(c.part("..").is_err());
+        assert!(c.part("a//b").is_err());
     }
 
     #[test]

@@ -15,6 +15,45 @@ pub trait Dataset: Send + Sync {
     /// Called by the loader at the start of each epoch so epoch-dependent behaviour (seeded
     /// augmentation) stays reproducible. Default: no-op.
     fn set_epoch(&self, _epoch: u64) {}
+
+    /// The keypoint topologies this dataset can yield, in any order, duplicates allowed.
+    ///
+    /// A *declaration*, available before a single item is read, so that a loader can refuse a
+    /// dataset whose examples could never be collated into one keypoint tensor at the point it
+    /// is built rather than on the first batch (see [`one_keypoint_topology`]).
+    ///
+    /// The default is empty, which means **"says nothing"** and not "yields none": a dataset
+    /// that stays silent is not refused, and [`Batch::collate`](crate::Batch::collate) remains
+    /// the backstop that catches the mixture one batch later. A reader declares the topology it
+    /// really can emit — a detection-only COCO file declares nothing, because the layout it
+    /// carries describes keypoints no annotation in it has.
+    fn keypoint_topologies(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+}
+
+/// The single keypoint topology a dataset declares, or an error naming the ones it mixes.
+///
+/// `Ok(None)` is "nothing declared", which is both "no landmarks anywhere" and "did not say";
+/// the two are indistinguishable here on purpose, because neither is a reason to refuse.
+///
+/// This is the *earliest* reachable refusal of a `Combined` over two landmark topologies: one
+/// batch is one keypoint tensor, so one topology and one point count, and a dataset that
+/// declares two can never satisfy that however it is batched or shuffled.
+pub fn one_keypoint_topology<D: Dataset + ?Sized>(
+    dataset: &D,
+) -> Result<Option<&'static str>, DataError> {
+    let mut ids = dataset.keypoint_topologies();
+    ids.sort_unstable();
+    ids.dedup();
+    match ids.len() {
+        0 => Ok(None),
+        1 => Ok(Some(ids[0])),
+        _ => Err(DataError::Shape(format!(
+            "one batch is one keypoint tensor, so one topology: this dataset declares {}",
+            ids.join(", ")
+        ))),
+    }
 }
 
 /// A view of a dataset restricted to `indices`.
@@ -50,6 +89,12 @@ impl<D: Dataset + ?Sized> Dataset for Subset<'_, D> {
 
     fn set_epoch(&self, epoch: u64) {
         self.dataset.set_epoch(epoch);
+    }
+
+    fn keypoint_topologies(&self) -> Vec<&'static str> {
+        // A subset of a dataset's indices can only narrow what it yields, never add to it, so
+        // the declaration is forwarded unchanged rather than recomputed over `indices`.
+        self.dataset.keypoint_topologies()
     }
 }
 
@@ -112,6 +157,16 @@ impl<T: Send> Dataset for Combined<T> {
 
     fn set_epoch(&self, epoch: u64) {
         self.parts.iter().for_each(|p| p.set_epoch(epoch));
+    }
+
+    fn keypoint_topologies(&self) -> Vec<&'static str> {
+        // The union: this is the declaration that makes a two-topology `Combined` refusable
+        // when a loader is built over it, instead of on whichever batch first straddles the
+        // two members.
+        self.parts
+            .iter()
+            .flat_map(|p| p.keypoint_topologies())
+            .collect()
     }
 }
 
@@ -258,6 +313,137 @@ mod tests {
         assert_eq!((c.get(0).unwrap(), c.get(1).unwrap()), (7, 7));
     }
 
+    /// A dataset of landmarked examples that *declares* its topology, which is what the two
+    /// refusals below are about.
+    struct Landmarked {
+        topology: Option<&'static str>,
+        points: usize,
+        len: usize,
+    }
+
+    impl Dataset for Landmarked {
+        type Item = crate::Example;
+        fn len(&self) -> usize {
+            self.len
+        }
+        fn get(&self, i: usize) -> Result<crate::Example, DataError> {
+            use crate::{Example, ExampleKeypoints, TensorF32};
+            Ok(Example {
+                id: format!("{}-{i}", self.topology.unwrap_or("none")),
+                image: TensorF32::zeros(vec![3, 2, 2]),
+                boxes: TensorF32::zeros(vec![1, 4]),
+                keypoints: self.topology.map(|topology| ExampleKeypoints {
+                    topology,
+                    points: TensorF32::zeros(vec![1, self.points, 3]),
+                }),
+            })
+        }
+        fn keypoint_topologies(&self) -> Vec<&'static str> {
+            self.topology.into_iter().collect()
+        }
+    }
+
+    fn two_topologies() -> Combined<crate::Example> {
+        Combined::new(vec![
+            Box::new(Landmarked {
+                topology: Some(mocap_core::flip::WFLW_98),
+                points: 98,
+                len: 2,
+            }) as Box<dyn Dataset<Item = crate::Example>>,
+            Box::new(Landmarked {
+                topology: Some(mocap_core::flip::MPII_16),
+                points: 16,
+                len: 2,
+            }),
+        ])
+    }
+
+    #[test]
+    fn a_combined_over_two_topologies_is_refused_when_the_loader_is_built() {
+        // The earliest reachable refusal: no item has been read, and the batch size, seed and
+        // epoch that decide *which* batch would straddle the two members do not matter.
+        let both = two_topologies();
+        let err = match crate::DataLoader::checked(&both, 2) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("two topologies cannot be one keypoint tensor"),
+        };
+        assert!(
+            err.contains(mocap_core::flip::MPII_16) && err.contains(mocap_core::flip::WFLW_98),
+            "{err}"
+        );
+        // Through a `Subset` of it as well, which is what a stored split hands a loader.
+        let sub = Subset::new(&both, vec![0, 2]);
+        assert!(crate::one_keypoint_topology(&sub).is_err());
+    }
+
+    #[test]
+    fn one_declared_topology_passes_and_a_silent_dataset_is_not_refused() {
+        let one = Combined::new(vec![
+            Box::new(Landmarked {
+                topology: Some(mocap_core::flip::WFLW_98),
+                points: 98,
+                len: 1,
+            }) as Box<dyn Dataset<Item = crate::Example>>,
+            // A detection corpus: no landmarks, nothing declared.
+            Box::new(Landmarked {
+                topology: None,
+                points: 0,
+                len: 1,
+            }),
+        ]);
+        assert_eq!(
+            crate::one_keypoint_topology(&one).unwrap(),
+            Some(mocap_core::flip::WFLW_98)
+        );
+        let loader = match crate::DataLoader::checked(&one, 2) {
+            Ok(l) => l,
+            Err(e) => panic!("one topology: {e}"),
+        };
+        let batches: Vec<_> = loader.epoch(0).map(Result::unwrap).collect();
+        let kps = batches[0]
+            .keypoints
+            .as_ref()
+            .expect("the landmarks survive");
+        assert_eq!(kps.points.shape(), &[2, 1, 98, 3]);
+    }
+
+    #[test]
+    fn a_dataset_that_declares_nothing_is_still_caught_by_collation() {
+        // `keypoint_topologies` defaults to "says nothing", so the loader cannot refuse this
+        // one; the backstop is the batch. Both refusals exist because the earlier one is only
+        // as good as the declaration.
+        struct Silent;
+        impl Dataset for Silent {
+            type Item = crate::Example;
+            fn len(&self) -> usize {
+                2
+            }
+            fn get(&self, i: usize) -> Result<crate::Example, DataError> {
+                Landmarked {
+                    topology: Some(if i == 0 {
+                        mocap_core::flip::WFLW_98
+                    } else {
+                        mocap_core::flip::MPII_16
+                    }),
+                    points: if i == 0 { 98 } else { 16 },
+                    len: 2,
+                }
+                .get(0)
+            }
+        }
+        let d = Silent;
+        assert_eq!(crate::one_keypoint_topology(&d).unwrap(), None);
+        let loader = match crate::DataLoader::checked(&d, 2) {
+            Ok(l) => l,
+            Err(e) => panic!("nothing declared, nothing refused: {e}"),
+        };
+        let err = loader.epoch(0).next().unwrap().unwrap_err().to_string();
+        assert!(
+            err.contains(mocap_core::flip::MPII_16) && err.contains(mocap_core::flip::WFLW_98),
+            "{err}"
+        );
+    }
+
     #[test]
     fn mismatched_example_shapes_are_rejected_when_a_batch_is_collated() {
         use crate::{Batch, Example, TensorF32};
@@ -274,6 +460,7 @@ mod tests {
                     id: format!("{side}-{i}"),
                     image: TensorF32::new(vec![3, side, side], vec![0.0; 3 * side * side])?,
                     boxes: TensorF32::zeros(vec![1, 4]),
+                    keypoints: None,
                 })
             }
         }

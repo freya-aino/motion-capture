@@ -26,6 +26,9 @@ use std::sync::Arc;
 
 /// Landmarks per face.
 pub const LANDMARKS: usize = 98;
+/// The point order these landmarks are **declared** to be in, which is what a horizontal flip
+/// permutes by (`mocap_core::flip::WFLW_98`; the map is a block table over WFLW's contours).
+pub const TOPOLOGY: &str = mocap_core::flip::WFLW_98;
 /// Fields per annotation line: 196 landmark coordinates, 4 rectangle, 6 attributes, 1 name.
 pub const FIELDS: usize = LANDMARKS * 2 + 4 + 6 + 1;
 
@@ -219,7 +222,13 @@ impl Dataset for Wflw {
             boxes: r.faces.iter().map(|f| f.bbox).collect(),
             box_attrs,
             keypoints: r.faces.iter().map(|f| f.landmarks.clone()).collect(),
+            keypoint_topology: Some(TOPOLOGY),
         })
+    }
+
+    fn keypoint_topologies(&self) -> Vec<&'static str> {
+        // Every WFLW record is 98 landmarks; there is no detection-only row in the format.
+        vec![TOPOLOGY]
     }
 }
 

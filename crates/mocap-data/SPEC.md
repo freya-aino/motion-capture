@@ -1,17 +1,30 @@
 # mocap-data
 
-Status: implemented against fixtures, unvalidated · Owner: freya · Last revised: 2026-12-05
+Status: implemented against fixtures, unvalidated · Owner: freya · Last revised: 2026-12-07
 
 ## Object storage
-Datasets and checkpoints are addressed by string keys through `ObjectStore` (`get`, `put`, `list`). Implemented: `LocalStore`, `MemoryStore`. The planned dataset source is an S3-compatible bucket from a service: an `S3Store` implementing `ObjectStore` is a pending task that needs the service's endpoint, addressing style (path vs virtual-host) and credential mechanism. Training then needs no code change beyond constructing that store.
+Datasets and checkpoints are addressed by string keys through `ObjectStore` (`get`, `put`, `list`). Implemented: `LocalStore`, `MemoryStore`, `S3Store`.
 
-The contract is no longer prose. `conformance::check_object_store` is a runnable suite — `get`/`put`/`list` semantics, overwrite, empty and binary values, missing-key errors, awkward characters in keys, rejected key syntax, `list` ordering and prefix filtering — and it records every outcome, so two backends that pass produce identical transcripts. `LocalStore` and `MemoryStore` are asserted to agree that way, and `S3Store` will be held to the same transcript. `store::validate_key` fixes one key syntax for every backend (the S3/POSIX intersection); three things are left deliberately unspecified and are documented in `conformance`: key case sensitivity, a key that is a path prefix of another, and whether re-putting an identical value is a no-op.
+`S3Store` (`s3.rs`) holds the S3 *semantics* and nothing else: the key-to-URL mapping under both addressing styles, S3's URI encoding of keys and of the canonical query string, `ListObjectsV2` with continuation tokens, and the mapping from HTTP status plus the XML error document onto `DataError` (404 is the same missing-key error `LocalStore` returns; any other non-2xx is a store error naming the status and the service's own `Code`). It is constructed from a typed `S3Config` — `endpoint`, `bucket`, `region`, `Addressing::{Path, VirtualHost}`, a `Credentials` source (`Static`, `Environment`, `Anonymous`) and the `list` page size — which a caller fills from its config file; there are no constants and `S3Store` reads no environment or file by itself. `S3Config::validate` refuses an endpoint with a path or a non-HTTP scheme, an empty bucket or region, a bucket name that is not addressable under the chosen style, and a `max_keys` outside `1..=1000`.
+
+Two things are deliberately *not* in this crate, both behind one-method seams:
+
+- **`Transport`** — take a `Request` (method, scheme, host, encoded path, decoded query pairs, headers, body), return a `Response` (status, headers, body). The only implementation shipped is `UnimplementedTransport`, which fails naming the URL it would have opened. Adding a real HTTP client is a dependency decision that has not been taken, and nothing here requires one to compile or test.
+- **`Signer`** — AWS Signature V4 needs SHA-256 and HMAC-SHA256. This crate has no dependency that provides either, and unvalidated hand-rolled crypto would be worse than an admitted gap, so the only implementation shipped is `UnimplementedSigV4`, which fails saying what it needs. **Signing is unimplemented, and it is the main thing a real transport still needs.** `S3Store` routes every request through the signer, so the seam is exercised rather than assumed.
+
+**What the mock proves.** The test code has an in-process bucket: a `BTreeMap` behind an S3-shaped HTTP surface, which decodes the URI-encoded key out of the request path, answers `GET`/`PUT`/`DELETE`/`ListObjectsV2`, returns `404 NoSuchKey` for a key never written, pages a listing with continuation tokens, refuses a request carrying no `authorization` header with `403 AccessDenied`, and rejects a `Host` header or a `content-length` that disagrees with the request. Against it, with two keys per page so every `list` goes round the continuation loop, `S3Store` produces a conformance transcript *identical* to `LocalStore`'s and `MemoryStore`'s — 59 recorded outcomes, asserted line for line, under both addressing styles. Keys containing spaces, `#`, `?`, `&`, `+`, `%` and non-ASCII round-trip through the encoding, and an invalid key is rejected before any request is built.
+
+**What the mock does not prove.** A mock is not a bucket. **No real S3 service has ever been contacted from this repository**, and no HTTP byte has ever left it. The transcript equality is a statement about this module's semantics, not about any server: it says nothing about authentication (the mock only checks that an `authorization` header is *present*), about SigV4 being correct (it is not implemented), about a service's actual listing order, pagination limits, consistency, multipart thresholds or error codes, or about whether the service is path- or virtual-host-addressed. The mock has no ACLs, no versioning, no multipart upload and no `delimiter`/`CommonPrefixes` support. The XML reader is a tag scanner for the flat `ListObjectsV2`/`Error` shape, not an XML parser, which is why `S3Store` always asks for `encoding-type=url`.
+
+The day a bucket exists, a caller builds an `S3Config` from config, supplies a transport and a signer, and every consumer of `ObjectStore` is unchanged.
+
+The contract is no longer prose. `conformance::check_object_store` is a runnable suite — `get`/`put`/`list` semantics, overwrite, empty and binary values, missing-key errors, awkward characters in keys, rejected key syntax, `list` ordering and prefix filtering — and it records every outcome, so two backends that pass produce identical transcripts. `LocalStore`, `MemoryStore` and `S3Store` over the mock transport are all asserted to agree that way. `store::validate_key` fixes one key syntax for every backend (the S3/POSIX intersection); three things are left deliberately unspecified and are documented in `conformance`: key case sensitivity, a key that is a path prefix of another, and whether re-putting an identical value is a no-op.
 
 ## Data layer
 Rust readers for: WIDER Face, CelebA, WFLW, COCO 2017 (person keypoints, whole-body, panoptic), MPII, HAKE-Large; FreiHAND/COFW as hand/face extras. Requirements:
 - Dataset roots come from config, not constants.
 - Each dataset implements a common `Dataset` trait returning an image tensor and a typed annotation struct; a `Combined` adaptor concatenates datasets (as `CombinedDataset` in the prototype).
-- Image decode and augmentation on CPU worker threads with prefetch; augmentations ported: colour jitter, Gaussian blur, elastic, posterize, sharpness, autocontrast, plus geometric ones with consistent annotation transforms.
+- Image decode and augmentation on CPU worker threads with prefetch; augmentations ported: colour jitter, Gaussian blur, elastic, posterize, sharpness, autocontrast, plus geometric ones with consistent annotation transforms (all seven are implemented: see [Augmentation](#augmentation)).
 - **Feature cache**: optional precomputed backbone features on disk (replaces `dataset_embedding.py`) for head-only training.
 - Train/val split by fixed seed and stored split file to make experiments reproducible.
 
@@ -29,11 +42,11 @@ Rust readers for: WIDER Face, CelebA, WFLW, COCO 2017 (person keypoints, whole-b
 
 `Sample` now carries `keypoints` (one row per box) with a three-state `Visibility`, so landmark datasets fit the common trait. Every reader rejects malformed input with a line number or field path instead of panicking: truncated lines, wrong field counts, non-numeric values, flags outside their domain, inverted boxes, dangling ids and missing files are all covered by tests. JSON is parsed by `serde_json` (already used by `mocap-core`, `mocap-io` and `mocap-rig`); the crate owns no parser. `jsonfield.rs` adds only typed field access, turning a missing member or a type mismatch into a `DataError::Parse` that names the field path, with `serde_json`'s line and column for a malformed document. `serde_json` is built without `unbounded_depth`, so its recursion limit rejects deeply nested input instead of overflowing the stack — a property these readers depend on, and one a test pins down. No `serde_json` type appears in this crate's public API.
 
-**No reader has been validated against real data.** None of these corpora is available in this repository (pending, S3) and they cannot be downloaded, so each reader is tested only against hand-written fixtures that reproduce the documented annotation layout. Three formats where that layout had to be inferred, and so are the likeliest to break first:
+**No reader has been validated against real data.** None of these corpora is available in this repository (pending, S3) and they cannot be downloaded, so each reader is tested only against hand-written fixtures that reproduce the documented annotation layout. Three formats had to have their layout inferred and are the likeliest to break first. `DATA-2` put a guard on each one, which changes only *how they fail*: a wrong file is now refused by name instead of read. **The guards validate no reader** — they make a mis-converted corpus loud on arrival, and each is tested against a hand-written wrong file as well as a right one. All three are always on; none can be disabled.
 
-- **MPII.** The distribution is a MATLAB `.mat` struct, which is not read at all. The module reads the JSON conversion the prototype consumed; a different conversion with different field names will not parse. MPII ships no box, so one is derived from the visible joints.
-- **CelebA.** The header of `list_bbox_celeba.txt` includes the `image_id` column while the landmark and attribute lists leave it out; both are accepted, but the column *count* after the file name is what is validated, not the names. Only the unaligned (`img_celeba`) coordinate convention is assumed.
-- **COCO-WholeBody.** The 133-point order (body 17, foot 6, face 68, left hand 21, right hand 21) is taken as canonical; a file that orders the parts differently will parse and be silently wrong, since nothing in the file states the order.
+- **COCO-WholeBody.** The 133-point order is now **declared** by `coco::WHOLEBODY_LAYOUT` (body 17, foot 6, face 68, left hand 21, right hand 21, with each slice's offset) and **checked** by `Instance::check_wholebody_layout`, which every whole-body read goes through. Nothing in the file states the order, so the check is structural, against the boxes the format does carry. *Checked*: each declared field is present with its declared length — which alone pins four of the five slices, because 17, 6 and 68 are unique and **the only pair a converter can swap without changing an array's length is the two 21-point hands**; every labelled point of a slice that declares a sub-box lies inside that box grown by `BOX_SLACK` (half its longer side) plus 2 px, which is what catches that one swap and a `face_kpts` filled with something that is not a face; and the foot points, which have no box, lie within `ANKLE_SLACK` (a quarter of the instance box's diagonal) of the body ankle they belong to, which is the only check on the body slice's own order. *Not caught, and asserted as not caught by a test*: a permutation **inside** a slice (the 68 face points or either hand in another order stay in the same box); a part whose `*_valid` flag is clear or whose points are all unlabelled, since there is then no box to disagree with; and, generally, **any reordering that preserves every box relationship** — hands swapped together with their boxes is accepted and is undetectable without a real file or the converter's documentation. Cost, measured at 1M iterations in release on an i5-1334U: 0.7–1.2 µs per instance, so the whole of COCO-WholeBody's ~250k person instances costs well under a second once. There is no opt-out and no reason for one.
+- **MPII.** The `.mat` is **refused, not read**: `refuse_unsupported_container` detects both flavours from the bytes (a v5 128-byte header with the `MI`/`IM` indicator, and v7.3's HDF5 signature) regardless of the file's extension, and fails naming the file, the container found and `EXPECTED_CONVERSION` — the field names and shapes of the `trainval.json` this module reads. Reading the `.mat` was considered and declined: MATLAB has compressed v5 data elements with zlib since release 7 and v7.3 is HDF5, so a reader needs inflate or HDF5, neither of which this crate has a dependency for, and the result would be a second never-validated reader in front of the first. A *different* JSON conversion is refused the same way: a top-level object is reported with the keys it has, and a record missing `image`, `joints` or `joints_vis` names every missing field and lists the keys the record does carry. Still **assumed**: that the conversion's `joints` are in `JOINT_NAMES` order, and that a person box may be derived from the visible joints — that box is this reader's invention, is the tight hull of the labelled joints only (so it excludes the head above `head_top`, the hands past the wrists and any occluded limb) and is not a box any MPII result was measured against; `center`/`scale` are carried through for callers that want MPII's own crop.
+- **CelebA.** Column **names** are now checked, not only counted: `BBOX_COLUMNS`, `LANDMARK_COLUMNS` and the forty `ATTRIBUTE_NAMES` are declared, the optional leading `image_id` is accepted on any list, and a header with the right number of wrong names is refused naming the column position, the name found and the name expected. The declared names come from the published headers and have themselves never been compared against a real file — if a real file disagrees, the refusal says exactly where, which is the point. The coordinate frame is a declaration too: `COORDINATES` is `Coordinates::Unaligned`, the aligned list (`ALIGNED_LIST_FILES`) is refused by name rather than used when the unaligned one is absent (a directory holding both, as the real `Anno/` does, is fine), and every image's landmarks are checked to lie inside that image's box from the box list, grown by `LANDMARK_SLACK` (a quarter of the longer side) plus 1 px. *Not caught*: that containment test compares two lists, it does not read either one's frame, so an aligned landmark list **renamed** to the unaligned name is accepted when the face box is much larger than the 178x218 aligned crop (a test asserts this, measuring the 26 px overshoot against the 79 px slack on a real row); the file name and the image size are the only decisive signals there, and only the first is checked.
 
 ### Readers: not implemented
 - **HAKE-Large** — the annotation layout is not documented anywhere in this repository and no sample is available to infer it from. Needs one real annotation file, or the format spec, before a reader can be written.
@@ -43,7 +56,154 @@ Rust readers for: WIDER Face, CelebA, WFLW, COCO 2017 (person keypoints, whole-b
 ### Loading
 - `DataLoader` splits the items of one batch across threads and joins.
 - `prefetch::PrefetchLoader` is the real worker-thread path: `num_workers` long-lived threads build batches ahead of the consumer, bounded by a `prefetch` depth, and the iterator reassembles out-of-order completions. Its output is asserted byte-identical to `DataLoader`'s for the same `(seed, epoch)`, so `num_workers` is a performance knob and nothing else. A panicking worker surfaces an error rather than hanging; dropping an iterator mid-epoch cancels and joins every worker.
-- Augmentations so far: horizontal flip, brightness, contrast. Blur, elastic, posterize, sharpness and autocontrast are still to come, and `Preprocess` does **not** yet carry keypoints into an `Example` — flipping landmarks needs a per-dataset left/right index map that does not exist yet.
+- Augmentation is an ordered `Augmentations` pipeline of `Stage`s, each with its own probability, drawing from the one seeded `Rng` keyed by `(seed, epoch, index)`. See [Augmentation](#augmentation) and [Keypoints through preprocessing](#keypoints-through-preprocessing).
+- `Batch` carries `ids`, `images` `[N, 3, H, W]`, `boxes` `[N, M, 4]` and `keypoints`: an optional `BatchKeypoints { topology, points: [N, M, K, 3] }` in the same normalised space the `Example`s were in, with the same `keypoint(example, slot, index)` accessor `ExampleKeypoints` offers, so a consumer that read landmarks off `Example`s can read them off a batch instead. The collation rule and the two refusals are in [Keypoints through the batch](#keypoints-through-the-batch).
+- `Dataset::keypoint_topologies` is a *declaration*, made before any item is read, which is what lets a loader refuse an uncollatable dataset at construction (`DataLoader::checked`, `PrefetchLoader::checked`) rather than on a batch. `Combined` unions its members', `Subset` and `Preprocessed` forward, and the default is empty, which means "says nothing" and not "yields none".
+
+### Augmentation
+Seven augmentations, the prototype's whole list, as `augment::Stage` variants assembled into an
+ordered `Augmentations` pipeline (`Augment` — flip plus brightness/contrast jitter — expands into
+the first two and is kept because it is what callers configure today). **The classification is a
+statement about the annotations, not about the pixels**, and it is declared in code by
+`Stage::transforms_annotations` so a test can iterate it rather than restate it:
+
+| Stage | Kind | What it does to boxes and keypoints |
+| --- | --- | --- |
+| `HFlip` | geometric | Boxes mirrored (`x -> 1 - x`, padding slots untouched); keypoints **permuted** through `mocap_core::flip` *and* mirrored |
+| `Jitter` (brightness, contrast) | photometric | Nothing |
+| `Blur` (Gaussian, separable, edges clamped) | photometric | Nothing |
+| `Posterize` (`bits` of the 8-bit value) | photometric | Nothing |
+| `Sharpness` (unsharp mask, `factor = 1` the identity) | photometric | Nothing |
+| `AutoContrast` (per channel, a flat channel left alone) | photometric | Nothing |
+| `Elastic` (non-affine, invertible field) | geometric | Boxes grown by the field's bound; keypoints moved by the field's **inverse sampled at the keypoint** |
+
+"Nothing" is asserted, not assumed: one test runs every stage that declares itself photometric
+over an example with boxes and keypoints and requires the annotation tensors to come out
+*bit-identical* while the image does not — a test that only checked pixels would not catch a box
+left behind. The geometric two are asserted per stage on boxes **and** on keypoints.
+
+**Elastic is the awkward one.** It moves pixels non-affinely, so a keypoint's new position exists
+only if the same displacement field is sampled at the keypoint; and because the image is
+resampled the usual way round (destination pixel `q` reads the source at `q + d(q)`), a keypoint
+needs the field's *inverse*. A Gaussian-smoothed random field has no bound that says it has one —
+fold it and two source points land on one destination, which makes a keypoint's new position not
+approximate but undefined. So the field is chosen to be invertible instead: random-phase
+sinusoids whose Jacobian is bounded by `2*pi * amplitude * frequency / min(w, h)`, which is
+therefore a Lipschitz constant for the displacement. `MAX_LIPSCHITZ` holds the configuration to
+`0.5`, half of the 1 that invertibility needs, and a configuration above it is **refused naming
+the numbers** rather than returning stale coordinates; below it, `q <- s - d(q)` converges
+geometrically and keypoints move exactly, to `INVERSE_TOLERANCE` pixels. A test marks a
+keypoint's own pixel, warps, and requires the keypoint to land on the pixel it moved — which a
+stale coordinate fails by the amplitude. Elastic's **boxes are conservative, not tight**: a warped
+box is not a box and the extremes of its image need not be at its corners, but no point moves
+further than `amplitude`, so the box grown by `amplitude` on every side contains the deformed
+content. That is what is applied, it is documented as loose, and a test pins both the growth and
+that a moved keypoint stays inside it.
+
+**Augmentation is never cacheable**, and that is `mocap-train`'s rule, not a note here: a
+`CacheKey` declaring an augmentation is refused outright, because an augmented input changes every
+epoch and its features are not a function of the sample. Nothing above weakens it — the stages add
+configuration, not a cacheable path, and `Stage::name` is only there so a refusal can say which
+one.
+
+### Keypoints through preprocessing
+`Preprocess` carries `Sample::keypoints` into `Example::keypoints` as an `ExampleKeypoints`: a
+`[max_boxes, points, 3]` tensor of `(x, y, visibility)` plus **the topology id the point order is
+declared to be**, which is what the flip permutes by.
+
+**The coordinate space**, stated because a keypoint in the wrong space is the silent error here:
+`x` and `y` are normalised to `[0, 1]` of the example's *own* frame — the same space and
+convention as `Example::boxes`, so a mirror is `x -> 1 - x` for both, and the output size does not
+appear in the numbers. A test pins that by preprocessing one sample at two output sizes and
+requiring the same values. The whole image is resized, so the pixel-to-normalised map is a pure
+scale by the source dimensions; there is **no crop or pad stage** in this crate, and if one lands
+it has to appear in the keypoint path as well as the box path. Unlike boxes, keypoints are **not
+clamped** to `[0, 1]`: COCO's `v = 1` means "annotated but outside the image", and a clamp would
+move such a point to the border and claim it was seen there. The three-state `Visibility` travels
+in the third channel as COCO's own `0/1/2`; a padded box slot and an unannotated point are both
+all-zero, which reads back as `Absent` at the origin — the same "no annotation" a zero-area box
+slot means, and the reason the flip and the elastic field both leave such a point alone instead of
+mirroring `1 - 0` onto the right edge.
+
+Readers now **declare** their order (`wflw::TOPOLOGY`, `mpii::TOPOLOGY`, `celeba::TOPOLOGY`,
+`coco::Layout::topology`), and a test requires every declared id to have a map of exactly the
+reader's own point count. Three things are refused rather than guessed at, each naming the sample:
+landmarks with no declared topology, two non-empty rows of different lengths, and more landmark
+rows than boxes. An *empty* row is not a refusal — COCO's detection-only instances sit beside its
+annotated ones in one image, so an empty row becomes a row of unannotated points, which is what
+it means.
+
+**The flip is two operations and both are asserted.** `mocap_core::flip`'s map permutes the
+indices; this crate mirrors the coordinates. Mirroring without permuting turns a left wrist into a
+right wrist at the same place, which trains a model to be confidently wrong about handedness, so
+the test asserts that a *named* left keypoint lands on the index the topology calls its right
+counterpart — and that the left index no longer holds it, which is the assertion a
+mirror-only implementation fails. An occluded point stays occluded and its index moves with the
+permutation; the whole thing is an involution. One honest detail: the coordinate half is
+`x -> 1 - x`, the convention the boxes already used, while the image half reverses pixel indices
+(`x_px -> w - 1 - x_px`). `x -> 1 - x` is exact for a *pixel-centre* reading of a normalised
+coordinate (`(x_px + 0.5) / w`) and one pixel out for the *corner* reading `x_px / w` that
+`Preprocess` divides by. One pixel of the output frame is below anything asserted here, and it is
+recorded rather than left for a reader to rediscover. A topology with no map is **refused by name**,
+listing the ids that do have one, rather than flipped wrongly; so is a point count the map is not
+over.
+
+The reader cross-check `CORE-9` left in `mocap_vision::flip` now also lives here, where
+`CORE-9` said its home was: `mocap-core`'s `MPII16_NAMES` and `CELEBA5_NAMES` against
+`mpii::JOINT_NAMES` and `celeba::LANDMARK_NAMES`, and `WFLW_98_POINTS` against `wflw::LANDMARKS`,
+in `reader_topology_tests`. It is **copied, not moved**: `DATA-3` may not edit `mocap-vision`, so
+deleting the original is a one-line follow-up for whoever owns that crate. Nothing is weakened by
+the duplication — the check is the same assertion over the same two sides.
+
+**What is still untrue.** **No augmentation has ever run on a real image, and no flip map has ever
+been checked against a real annotation file.** Every pixel these stages have touched came from a
+fixture — a gradient, a flat fill, a single marked pixel — and every landmark from a hand-written
+row. A flip map is correct for a dataset only if that dataset's keypoint order really *is* the
+topology it claims, which is what `DATA-2`'s layout guards check on arrival, and **those guards
+have never seen real data either**. The declared `TOPOLOGY` of each reader is therefore a claim
+about a corpus nobody here has opened: if a real file disagrees, the guard is what should say so,
+and that is an assertion about the guard, not evidence about the file.
+
+### Keypoints through the batch
+`Batch::collate` stacks landmarks as well as images and boxes, into `BatchKeypoints` — one
+`topology` and one point count for the whole batch, which is what a keypoint tensor is. The rule,
+which is the whole of the question `DATA-7` left open:
+
+- **Nothing annotated** anywhere in the batch: `keypoints` is `None`.
+- **Everything that has landmarks agrees** on topology and point count: they stack to `[N, M, K, 3]`.
+- **An example with no landmarks beside ones that have them** contributes a block of `Absent`
+  points. This is not a drop and not an invention: all-zero *is* "no annotation here" in this
+  encoding — it is already what a padded box slot and an unannotated point read as — and a
+  detection corpus combined with a landmark one (COCO `instances_*` plus WFLW, the arrangement
+  the pipeline test builds) is the ordinary case rather than an error. The landmarked examples
+  keep every point they came with, which is the assertion that matters.
+- **Two topologies, or two point counts, in one batch**: refused, naming both examples and both
+  topologies. No tensor holds both, and the alternative — dropping the minority's landmarks —
+  would train a model on boxes while silently discarding annotation. That is the one outcome
+  this crate will not produce.
+
+**What this unblocks.** `mocap-train`'s `TRAIN-2` recorded that `live_pose_gap` reads `Example`s
+directly rather than going through `DataLoader` *because* `Batch` collated images and boxes only.
+That reason is gone: a batch now carries the topology, `[N, M, K, 3]`, the `ids` the metric reports
+against, and the same `keypoint(example, slot, index)` accessor it reads off an `Example`. Two
+differences it would have to accept, neither a loss: an example from a dataset with no landmarks
+arrives as a block of `Absent` points, which its existing unlabelled-point filter already skips;
+and a per-example topology mismatch, which `TRAIN-5` found was **already** a hard refusal rather than something counted and skipped, stays a refusal — at
+collation, or at `DataLoader::checked` if the dataset declares the mixture. Making that change is
+`mocap-train`'s, not this crate's.
+
+**The earlier refusal is the real one.** A `Combined` over two landmark corpora can never be
+collated however it is batched, so waiting for the batch means waiting for whichever batch first
+straddles the two members — which depends on the batch size, the shuffle seed and the epoch, and
+may not be the first batch or any batch of a short run. `Dataset::keypoint_topologies` makes the
+mixture visible *before* anything is read, and `DataLoader::checked` / `PrefetchLoader::checked`
+refuse it there, naming the topologies. `new` stays the unchecked constructor, because a
+declaration is optional: the default is "says nothing", a silent dataset must still load, and
+collation is the backstop that catches it one batch later. A test builds both failures
+deliberately. One honest edge: a reader's declaration is a claim like its `TOPOLOGY`, so `Coco`
+takes it from the records it actually holds (a detection-only file declares nothing) rather than
+from the layout it carries, and a reader that declares wrongly is caught by collation, not by the
+loader.
 
 ### Splits
 `split::Split` stores the split as an artefact (`mocap-split 1` text file with `dataset_len`, `seed`, `fractions` and one line per part) instead of relying on the seed alone. Loading validates that the parts are a true partition of `0..dataset_len`, and `Split::subset` refuses a dataset whose length is not the one the split was computed for. `Split::load_or_derive` is the call a run makes: the first run fixes the split, later runs reuse it.
@@ -51,7 +211,35 @@ Rust readers for: WIDER Face, CelebA, WFLW, COCO 2017 (person keypoints, whole-b
 ### Feature cache
 `feature_cache::FeatureCache` writes `TensorF32` blobs keyed by sample id through an `ObjectStore`, with a self-describing header (magic, version, dtype, shape). It depends on no model: the caller computes the features, which keeps the crate neutral. A miss is `Ok(None)`; a corrupt blob or a shape that disagrees with what the caller asked for is an error, never a silent recompute. A namespace in the key keeps features from different backbones or input sizes apart.
 
+**The layout.** One cache is one namespace, holding entries, `part` sub-namespaces, and exactly one object that is not an entry — the manifest:
+
+```text
+<prefix>/<namespace>/manifest.txt              the seal
+<prefix>/<namespace>/<part>/<sample id>.mcfc   an entry of a part
+<prefix>/<namespace>/<sample id>.mcfc          an entry of the namespace itself
+```
+
+Entries end in `.mcfc`, so no sample id can collide with the manifest, and `ids` skips it without a special case (a test pins both). A `part` is a cache in a sub-namespace, which is how a caller gives each cached feature map and the targets a namespace of their own: every part then holds exactly one entry per sample, so a part short of the others is a *countable* fact rather than one found by reading blobs. `entry_count` is that count, taken from `list` over the namespace and its parts. The manifest's *contents* are not this crate's business — what makes a cache valid for a run is a training-loop rule, and `mocap-train` owns it — so it travels through `put_manifest`/`manifest` as opaque text. An empty manifest is refused on write, since it could only read as a corrupt seal, and a non-UTF-8 one is an error rather than a miss.
+
+**The interrupted-build guarantee.** A build writes every entry first and the manifest **last**, in one `put` of one object, and `manifest` is `Ok(None)` until that put happens. So a build that is cut short leaves entries and no seal: there is no state in which a cache is sealed but incomplete *because it was interrupted*. The other half is that a builder seals with `entry_count` — what the store holds — rather than with the number of samples it meant to write, so the count a reader checks against its dataset is one the store can be held to. `mocap-train`'s `status` reads an unsealed cache as `Missing` and a cache sealed over fewer samples as `Stale`; its tests build both failures deliberately.
+
+What the layout does **not** cover: a blob whose own `put` was cut short. `ObjectStore::put` is not specified to be atomic (`LocalStore` writes in place), so a build killed mid-`put` can leave a truncated entry, which `entry_count` counts like any other and which such a cache can therefore seal over. The truncated entry is then rejected on read by the blob header above — loudly, and never as features.
+
+**What no cache has ever been.** Every cache written here was written by a test, from a stub: **no cache has ever been built from a real dataset or a real backbone**, so the features in one are whatever the stub produced and the storage has never held a real feature map. Until a corpus exists, the cache's value is the refusal, not the speed-up.
+
+## Missing work
+
+Ordering, dependencies and gates: [integration plan](../../docs/integration-plan.md). An item is done when its acceptance
+criterion is asserted by a test, not when the code exists.
+
+| Id | What is missing | Acceptance criterion | Depends on | Phase |
+| --- | --- | --- | --- | --- |
+| `DATA-4` | **HAKE-Large, FreiHAND and COFW readers.** Each needs one real annotation file to write against; COFW additionally needs an HDF5 reader this crate does not have. | Written against a real file when one exists, or the corpus is dropped from the list with the reason. COFW's `.mat` is converted on the way into the bucket instead of adding a dependency. | corpus | P4 |
+| `DATA-6` | **An S3 transport and SigV4 signing.** The remainder of `DATA-1`, whose mock-conformance criterion is met: `S3Store` and its mock landed, and what is missing is the two seams it is built around. No HTTP client exists here, and signing needs SHA-256 and HMAC-SHA256, which this crate has no dependency for. Nothing in this repository has contacted an S3 service. | A `Transport` and a `Signer` against the real bucket: one `get` of a known object returns its bytes, and the conformance suite passes against a throwaway prefix in that bucket with the same transcript the mock produces. Unblocked by a decision on an HTTP and crypto dependency (or a vendored SigV4), plus the service's endpoint and credentials. | decision + bucket | P4 |
+| `DATA-8` | **An augmentation run on a real image.** The other half of what `DATA-7` tracked: keypoints now collate through `Batch` (see [Keypoints through the batch](#keypoints-through-the-batch)), but **no augmentation has ever run on a photograph and no flip map has ever been checked against a real annotation file** (see [Augmentation](#augmentation)). | One real image through the pipeline with the output inspected, and one real annotation file through the layout guards. | corpus | P4 |
+| — | **Dataset licences.** | Several corpora carry research or non-commercial terms against a GPL-3.0 repo; the audit is recorded in [open-questions](../../docs/open-questions.md) and gates use, not reading. | decision | P4 |
+
 ## Open questions
 - Which dataset licences allow the intended use (see [open questions](../../docs/open-questions.md))?
-- `S3Store` itself: endpoint, addressing style and credentials. The conformance suite is ready for it.
-- Whether the keypoint-flip index maps belong here (per dataset) or in `mocap-vision` with the topologies.
+- The bucket's endpoint, addressing style and credentials: all three are `S3Config` fields with no defaults, and nothing can be checked against the service until they exist.
+- Whether to take an HTTP-client and a SHA-256/HMAC dependency for the S3 transport and SigV4, or to vendor a signer (`DATA-6`).

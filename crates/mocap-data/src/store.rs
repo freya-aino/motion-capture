@@ -2,8 +2,10 @@
 //! (`datasets/WIDER-Face/train/images/…`) so the same code runs against a local directory,
 //! memory (tests) or an S3-compatible bucket.
 //!
-//! An S3 implementation is intentionally not included yet: it needs the service's endpoint,
-//! addressing style and credential scheme. It plugs in by implementing [`ObjectStore`].
+//! [`crate::s3::S3Store`] is the S3-compatible backend. Its endpoint, addressing style and
+//! credential source are configuration; its HTTP transport and its request signing are seams
+//! with no implementation in this crate, so it is held to the conformance transcript against an
+//! in-process mock and has never spoken to a server.
 
 use crate::DataError;
 use std::collections::BTreeMap;

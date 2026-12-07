@@ -17,6 +17,7 @@ mod jsonfield;
 pub mod mpii;
 pub mod prefetch;
 pub mod rng;
+pub mod s3;
 pub mod sample;
 pub mod split;
 pub mod store;
@@ -26,12 +27,13 @@ pub mod weights;
 pub mod wflw;
 pub mod wider_face;
 
-pub use batch::{Batch, DataLoader};
-pub use dataset::{Combined, Dataset, Subset};
+pub use batch::{Batch, BatchKeypoints, DataLoader};
+pub use dataset::{Combined, Dataset, Subset, one_keypoint_topology};
 pub use error::DataError;
 pub use feature_cache::FeatureCache;
 pub use prefetch::PrefetchLoader;
-pub use sample::{BBox, Example, ImageBuf, Keypoint, Sample, Visibility};
+pub use s3::{Addressing, Credentials, S3Config, S3Store, Signer, Transport};
+pub use sample::{BBox, Example, ExampleKeypoints, ImageBuf, Keypoint, Sample, Visibility};
 pub use split::Split;
 pub use store::{LocalStore, MemoryStore, ObjectStore};
 pub use tensor::TensorF32;
@@ -134,6 +136,27 @@ mod pipeline_tests {
         assert_eq!(prefetched, plain);
         assert_eq!(prefetched[0].images.shape(), &[2, 3, 8, 8]);
 
+        // Keypoints through the whole of it (`DATA-7`): the WFLW sample's 98 landmarks reach
+        // the batch, and the two COCO samples — a detection-only file, no landmarks — ride
+        // along as unannotated points rather than making the batch unbuildable or costing
+        // WFLW its annotation. One of the batches holds the face sample; find it.
+        let landmarked = prefetched
+            .iter()
+            .find(|b| b.ids.iter().any(|id| id.contains("c.jpg")))
+            .expect("the WFLW sample is in some batch");
+        let kps = landmarked
+            .keypoints
+            .as_ref()
+            .expect("a batch holding the face sample carries its landmarks");
+        assert_eq!(kps.topology, wflw::TOPOLOGY);
+        assert_eq!(
+            kps.points.shape(),
+            &[landmarked.len(), 2, wflw::LANDMARKS, 3]
+        );
+        // And the detection corpus declares no topology, so the loader over both is buildable:
+        // the earlier refusal fires on a mix of *landmark* topologies, not on this.
+        assert!(DataLoader::checked(prepared.as_ref(), 2).is_ok());
+
         // Features keyed by the ids the batches carry, cached and read back.
         let cache = FeatureCache::new(shared, "cache", "fake_backbone@8").unwrap();
         for batch in &prefetched {
@@ -162,5 +185,53 @@ mod pipeline_tests {
                 assert!(cache.get_shaped(id, &[4]).unwrap().is_some());
             }
         }
+    }
+}
+
+/// What this crate's readers declare about their landmark order, checked against the maps
+/// `mocap-core` derives — the two halves of one claim, as `mocap-core`'s SPEC puts it.
+///
+/// `mocap-core` depends on no other workspace crate, so the name lists for the three
+/// topologies it does not register are declared there as copies of what these readers
+/// publish; a copy can drift. The cross-check used to live in `mocap_vision::flip`'s tests,
+/// which could name both sides, and `CORE-9` recorded that its home is here once this crate
+/// consumes the maps — which `DATA-3` is.
+#[cfg(test)]
+mod reader_topology_tests {
+    use crate::{celeba, coco, mpii, wflw};
+    use mocap_core::flip::{self, CELEBA_5, MPII_16, WFLW_98, WFLW_98_POINTS};
+
+    #[test]
+    fn declared_name_lists_agree_with_these_readers() {
+        assert_eq!(flip::declared_names(MPII_16), Some(&mpii::JOINT_NAMES[..]));
+        assert_eq!(
+            flip::declared_names(CELEBA_5),
+            Some(&celeba::LANDMARK_NAMES[..])
+        );
+        assert_eq!(WFLW_98_POINTS, wflw::LANDMARKS);
+    }
+
+    #[test]
+    fn every_readers_declared_topology_has_a_map_of_its_own_length() {
+        // The one check that connects a reader to the flip it will undergo: the topology it
+        // names must exist and must be over exactly as many points as the reader emits.
+        for (topology, points) in [
+            (wflw::TOPOLOGY, wflw::LANDMARKS),
+            (mpii::TOPOLOGY, mpii::JOINTS),
+            (celeba::TOPOLOGY, celeba::LANDMARK_NAMES.len()),
+            (coco::Layout::Body.topology(), 17),
+            (coco::Layout::WholeBody.topology(), coco::WHOLEBODY_POINTS),
+        ] {
+            let map = flip::flip_map(topology).unwrap_or_else(|| panic!("{topology}: no map"));
+            assert_eq!(map.len(), points, "{topology}");
+        }
+    }
+
+    #[test]
+    fn wflws_map_is_not_the_identity_it_would_derive_to() {
+        // WFLW's landmarks are bare contour positions, so a name-derived map would be the
+        // identity and silently wrong; `mocap-core` declares a block table instead. This
+        // reader is the consumer, so it is worth pinning here that what it gets moves points.
+        assert!(!flip::flip_map(WFLW_98).expect("wflw98").is_identity());
     }
 }
