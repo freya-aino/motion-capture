@@ -512,9 +512,13 @@ and for two of them the daemon half has now landed while the client half has not
   the real `mocap serve` rather than a mock, and `ADD-9` made the addon's bone matching follow a
   described rig's joints instead of its own name list. The description now also carries the rest
   **geometry** (`CORE-12`), so a proportion fit is computable from the reply alone and is
-  computed over a socket here; what has not happened is a fit against a real armature in
-  Blender, which is `ADD-2`'s half. The addon's *UI* still maps bones against the canonical list
-  rather than the session's rig.
+  computed over a socket here — and `ADD-2`'s half has since landed too: the addon fits a real
+  Mixamo armature to a described rig, sends the result as `SessionOptions::target`, and
+  `test_a_fit_the_addon_computed_is_applied_by_the_real_daemon` recovers **1.25x legs** from the
+  daemon's *second* description, on a character that renamed every bone. The addon's *UI* still
+  maps bones against the canonical list rather than the session's rig (`ADD-10`), which is why a
+  session whose character renamed its joints reports those groups **not fitted** rather than
+  fitted against the wrong bones.
 - **`CORE-10`**: a session can be given a character and its poses are that character's
   (`DMN-12`), but no imported character has ever been driven **by a session** — the characters a
   session can be handed are the canonical bone list renamed and reproportioned, because this

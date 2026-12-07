@@ -556,13 +556,18 @@ one), or when the geometry it carries is not a view. A fabricated default camera
 stage the shot against a view nobody asked for.
 
 ### What this does not establish
-**The Blender addon still cannot ask for this today, and the reason has moved.** The daemon now
-accepts geometry (`DMN-14`), but the addon's style panel holds a pointer to a scene camera and
-sends that object's *name* (`ui/operators.py`), converting nothing — so the daemon abstains,
-correctly and inertly, and the remaining work is the addon's (`ADD-2`). It has no UI for
-`PushCalibration` either (`ADD-5`), so it cannot populate the camera table. The clients that can
-stage today are one whose camera is a capture camera pushed as a calibration, and one that fills
-`Style::view` itself; neither is the shipped addon.
+**The Blender addon now asks for this, and the shipped client is one of the two that can stage.**
+`ADD-11` converts the scene camera's position, look-at and lens and sends them as `Style::view`,
+so the daemon's preference for geometry (`DMN-14`) is reachable from the shipped addon rather
+than only from a hand-written client.
+`test_a_session_staged_by_the_scene_camera_differs_from_one_staged_by_the_calibration` drives
+three sessions through a real `mocap serve` with the same eight pushed frames and asserts all
+three differ: geometry against calibration by **0.3465** rad per component at worst, geometry
+against unstaged by 0.1870, calibration against unstaged by 0.3034 — the third arm proving the
+calibration route was live, so the comparison is between two staged sessions and not against a
+dead one. A calibration camera name still wins and travels alone, because sending both would
+stage for the scene camera instead of the camera the user picked. The addon still has no UI for
+`PushCalibration` (`ADD-5`), so it cannot populate the camera table itself.
 
 **No camera-staged output has been looked at by anyone.** What is asserted is that the operator
 fires, abstains when it should, and leaves `s = 0` alone. `mocap-style`'s silhouette metric is a
@@ -659,9 +664,14 @@ layout of the character it configured" does not mean an imported character has b
 a session, let alone driven by one. `a_client_that_supplied_a_character_reads_back_its_joints_and_groups`
 is the assertion, over a real socket, including the 53-joint toe-less case and its rest
 geometry; a daemon-wide character (`DaemonConfig::retarget_onto`) still describes as the
-canonical rig. **A fit has been computed over a socket and never in Blender**: the proportion
-test above measures two descriptions this daemon produced, which is the protocol half of
-`CORE-12`; fitting a real armature to one is `ADD-2`'s half and has not happened.
+canonical rig. **A fit has now been computed in Blender as well as over a socket.** The
+proportion test above measures two descriptions this daemon produced, which is the protocol half
+of `CORE-12`; `ADD-2`'s half landed with it, and the addon's
+`test_a_fit_the_addon_computed_is_applied_by_the_real_daemon` fits a real Mixamo armature, sends
+it as `SessionOptions::target` and recovers 1.25x legs from this daemon's second description with
+the arms unchanged. What a fit still does **not** carry is the root's rest offset, which is the
+one quantity only `TargetProportions::scale` holds and which that fit deliberately leaves at the
+identity.
 
 ### What the 2026-12-07 changes leave untrue
 
@@ -955,7 +965,6 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `DMN-6` | **No client-supplied render camera reaches a session from the shipped client.** The daemon half landed (`DMN-14`: it prefers `Style::view`'s geometry over the calibration lookup), so what remains is the *client* sending geometry — the addon still sends a scene camera's name only, which no capture calibration holds. The camera the staging operator is *meant* for is the client's scene camera (Blender's active camera), which is in no calibration, so a session told only its *name* still abstains — correctly, and inertly. | The addon converts its camera pointer's position, look-at and lens into `Style::view` and sends it (`ADD-2`). The protocol addition this row proposed, `CORE-6`, is in, and so is the daemon side: geometry **alongside** the name in `Style` — `Option<CameraView { position: Vec3, target: Vec3, focal_length_mm: f32, sensor_width_mm: f32 }>`, `#[serde(default)]`, in mocap-core conventions (Y-up, metres), the client converting from its own axes. One optional field rather than a camera-registry command: no new daemon state, no lifetime or invalidation question, and the style pass stays a pure function of the `Style` message. The daemon side was one change at `camera::CameraTable::resolve`'s call site — prefer the message's geometry, fall back to the calibration — and is done; until the addon sends what its camera pointer already knows, nothing in the product stages. | `ADD-2` | P3 |
 | `DMN-15` | **Whether Live takes the IK re-apply, now that neither figure that excluded it survives.** Both halves are re-measured in release (*The post-processing pass* above): the step costs **4.52 ms/frame p50** (not 415 ms) and removes **35.7 mm → 4.0 mm** of skate on a moving subject (not ~1e-5 m), and back-pressure at the source's own rate is **unchanged** — 30 frames in, 30 out, 0 dropped, the same 59 engine samples (not zero). The reason not to ship it was `DMN-17`, a solve with no divergence guard; that has landed (*A solve that cannot reach its tasks is refused* above), so what is left is the rate: 4.52 ms of a 33.3 ms budget at 30 Hz against an **18.0 ms p95** that does not fit 60 Hz. | `session_post_options` carries the step for a source at or below 30 Hz, the existing bitwise and causality assertions still hold, and this SPEC records the 60 Hz p95 overrun as the stated limit — or records the measured reason Live still cannot. | — | P3 |
 | `DMN-3` | **The process model and runtime decided.** One process versus separate extraction and mapper processes, and threads versus an async runtime, are both still open while the implementation has already chosen. | Recorded as decided (recommendation: one process, threads plus bounded channels, matching what landed), with the condition that would reopen it — the shared GPU submission queue. | DEC-9 | P3 |
 | — | **Remote daemon support** and its security implications. | Out of scope until asked for; non-loopback addresses stay refused. | decision | P4 |
