@@ -14,8 +14,9 @@ side needs the same framework for its policy networks and may not depend on an e
 so the shared parts moved there and `tools/check_deps.py` enforces that only `mocap-nn` and
 `mocap-burn` name `burn` directly. `mocap-nn` owns `backend` (the one place `Device::flex()` and
 `autodiff()` are called), `convert`, the generic `blocks` (`ConvBlock`, `BottleneckBlock`, `C2f`,
-`Sppf`, `AttentionBlock`, `constant_table`), `sam`, `optim`, `mlp`, `norm`, `policy`, `ppo` and
-`checkpoint`. `mocap-burn` keeps what names a `mocap-vision` or `mocap-train` type: `backbone`,
+`Sppf`, `AttentionBlock`, `constant_table`), `sam`, `optim`, `mlp`, `norm`, `policy`, `ppo`,
+`checkpoint` and `quant` (the activation-quantisation hook, which is there because the blocks
+that call it are). `mocap-burn` keeps what names a `mocap-vision` or `mocap-train` type: `backbone`,
 `convnext`, `distill`, `head`, `iou`, `model`, `trainer`, and a `layers` holding `PyramidTransformer` and
 `LlLmAttention`. `layers` re-exports the moved blocks and `lib.rs` re-exports
 `mocap_nn::{convert, sam}`, so the paths this spec used before still resolve.
@@ -110,45 +111,128 @@ removed, because `ConvBlock` builds its convolution with `bias = false` and live
 there is no bias parameter to write to. The artefact holds one weight and one bias per folded
 layer, which is what an engine would emit as a single convolution; the extra per-channel
 constants are what lets the same bytes load back into the training module to be checked.
+A calibrated int8 artefact carries one more thing beside those tensors: an `ActivationScale` per
+activation site, which is a tensor the artefact does not hold and so has a site name rather than
+a module path.
 
 **Framing.** `mocap_nn::checkpoint`'s `pack`/`unpack`, two sections, no second format invented:
-a text manifest then the payload. Line one is `folded-weights <version> <tensor count>`; every
-line after it is `<role> <dtype> <scale> <shape,comma,separated> <path>`, path last because it is
-the only field that could grow a separator. The manifest is text for the reason `mocap-train`'s
-export header is — an artefact outlives the build that wrote it. The payload is the tensors back
-to back in manifest order, little-endian in the stored dtype. 555,639 bytes for the detector's
-133,294 f32 values. A truncated or foreign buffer is an error, not a panic.
+a text manifest then the payload. Line one is
+`folded-weights <version> <tensor count> <activation count>`; the next `<tensor count>` lines are
+`<role> <dtype> <scale> <shape,comma,separated> <path>`, path last because it is the only field
+that could grow a separator; the `<activation count>` lines after those are
+`activation <dtype> <scale> <site>`, with no shape and no payload bytes. The manifest is text for
+the reason `mocap-train`'s export header is — an artefact outlives the build that wrote it. The
+payload is the tensors back to back in manifest order, little-endian in the stored dtype. 555,641
+bytes for the detector's 133,294 f32 values. A truncated or foreign buffer is an error, not a
+panic. The manifest version is **2**: version 1 had no activation section, and an artefact
+without one cannot be told apart from a calibrated one by its tensors, so the version refuses it
+rather than reading it as a model whose activations are f32 on purpose.
 
 **Measured.** On a detector three steps into training, over all four refinement stages of a
 fixed input whose outputs peak at 0.978:
 
-| | worst absolute deviation from the unfolded f32 model |
+| | worst absolute deviation |
 | --- | --- |
 | folded, f32 | **1.1920929e-7** — one ULP of an output of order one. Tightening the asserted bound to 1e-7 fails; it is asserted at 2e-7. |
-| folded, f16 (weights) | **2.2989511e-4** (289,051 payload bytes) |
-| folded, int8 (weights) | **8.848846e-3** (159,603 payload bytes) |
+| folded, f16 (weights) | **2.2989511e-4** (289,053 payload bytes) |
+| folded, int8 (weights) | **8.848846e-3** (159,605 payload bytes) |
+| folded, int8 (weights **and activations**) | **8.122176e-3** (161,774 payload bytes, 59 activation scales) |
+
+The first row is measured against the *unfolded* f32 model, the three quantised rows against the
+*folded* f32 one: what a quantisation costs is a question about the artefact folding produced.
 
 The f32 artefact round-trips bit-exactly: fold, serialise, deserialise, run, and the outputs
-agree to 0.0, because an f32 payload is raw little-endian bits.
+agree to 0.0, because an f32 payload is raw little-endian bits. So does a calibrated int8
+artefact: its activation scales are written as their own decimals and read back identically, and
+the quantised run before and after the round trip agrees to 0.0
+(`a_calibrated_int8_artefact_round_trips_through_bytes`).
 
-**Quantisation is weight-only.** f16 rounds each value elementwise. int8 is per-tensor symmetric
-with a min/max calibration over the tensor's own values (`scale = max|w| / 127`,
-`q = round(w / scale)` clamped to `[-127, 127]`), which needs no data *because* activations stay
-f32 — there is no activation range to calibrate. Activation quantisation, which would need a
-calibration pass over a batch and would change the arithmetic the model runs in, is **not
-implemented**; `Missing work` keeps a row for it. Neither quantisation is shipped as a default:
-what is shipped is the measured deviation above.
+**One int8 convention, two places the range comes from.** f16 rounds each value elementwise.
+int8 is per-tensor symmetric everywhere — `scale = peak / 127`, `q = round(x / scale)` clamped to
+`[-127, 127]` — for weights and for activations alike, so an int8 artefact has one convention
+rather than two. What differs is where the peak comes from. A weight's range is in the weight, so
+quantising weights needs no data. An activation's range exists only in a forward pass, so it
+needs a calibration pass over a batch — which is the half `BURN-1` was, and which has landed.
+Neither quantisation is shipped as a default: what is shipped is the measured deviation above.
+
+**The calibration pass.** `BurnTrainer::calibrate(&images)` runs one forward pass of the
+**folded f32** model over a fixed, seeded batch (the two-image batch the test's detector trained
+on) and returns a `Calibration`: every activation site with every value it saw. The folded model
+rather than the training module, because the folded model is what an int8 artefact runs;
+calibrating the one that is not shipped would be measuring the wrong thing on purpose. The pass
+keeps the observed values rather than a summary, so one pass can answer for more than one
+statistic — which is what lets the statistics below be compared on identical data — and it is one
+pass, because a site is named by call order within the pass. It is deterministic on a fixed batch
+(`the_calibration_pass_is_deterministic_on_a_fixed_batch` calibrates twice and compares).
+
+**Where the sites are.** The hook is `mocap_nn::quant::act`, which [mocap-nn](../mocap-nn/SPEC.md)
+owns because `ConvBlock` and `AttentionBlock` live there; outside a calibrating or quantising
+context it returns its argument, so training and f32 inference are untouched. A site is where a
+tensor **leaves a block**: the detector's input image, the output of every `ConvBlock`, the output
+of every `AttentionBlock`, and the backbone's three feature maps. In the face detector that is
+**59 sites** — 1 + 47 + 8 + 3 — covering every tensor that crosses from one block to another, and
+397,344 activation values on a batch of two 160x160 images. The elementwise intermediates
+*inside* a block are deliberately not sites: the pre-activation convolution output is the int32
+accumulator an int8 kernel never stores, and a concatenation (`C2f`, `Sppf`), a pooling or an
+upsample is a view or a mean of values that are already quantised. A site the artefact has no
+range for, or a range no site asked for, is an error naming the sites rather than a pass that
+quietly runs part of the model in f32.
+
+**The statistic, which is the whole design.** The scheme is fixed, so all that is left to choose
+is where the top of each range goes, and that trades clipping against resolution. `ActStat::Peak`
+is the largest magnitude seen anywhere in the batch: nothing is clipped, and one outlier sets the
+resolution for everything else. `ActStat::Quantile(p)` clips the top `1 - p` in exchange for a
+finer scale below it. Measured, same pass, same weights, same fixed input as every figure above:
+
+| activation range | worst deviation from the f32 folded model |
+| --- | --- |
+| peak (the default) | **8.122176e-3** |
+| 99th percentile | **8.122176e-3** |
+| 90th percentile | **2.588734e-2** |
+| median | **1.4437097e-1** |
+
+**The default is the peak**, for the reason the table gives rather than by analogy with the
+weight path: a percentile bought nothing measurable here and costs a parameter that cannot be
+tuned without data. The 99th percentile is not a no-op — it lowers 49 of the 59 scales, the most
+by a factor of 0.65, and its outputs differ from the peak-calibrated ones by 1.5324354e-4 — but
+not at the element that deviates worst, which is set by the weights. Clipping beyond that costs
+what the table says, monotonically, and the test asserts the ordering as well as the four
+figures. On a model with heavier-tailed activations the answer could differ, which is why the
+statistic is an argument and not a constant.
+
+**8.122176e-3 is lower than the weight-only 8.848846e-3, and that does not mean activation
+quantisation improved the model.** The two roundings are independent and at the worst-deviating
+output they partly cancel. Measured on its own — the same int8 weights either way — quantising
+the activations moves the int8 model by **1.3319254e-3**, which is the activations' own
+contribution; it is asserted to be non-zero, since every one of the 59 sites running in int8 is
+the point.
+
+**What runs in int8, and what still does not.** Between the blocks the tensor really is int8:
+Burn's own per-tensor symmetric `Q8S`, one `i8` per value plus the scale, which
+`mocap_nn::quant`'s unit tests read back as `i8` values. It is dequantised for the next kernel,
+because **this crate has no int8 convolution**: `flex` computes in f32, so what is measured above
+is int8 storage with f32 arithmetic over int8-representable values. A true int8 kernel differs
+from that only in accumulation precision, but *how much* it differs, and the speed and memory a
+Live tier would gain from it, are unmeasured and need a GPU or an engine — `BURN-7` holds that,
+and no number is invented for it here. Nothing else about the Live tier changes: `mocap export`
+still writes an int8 artefact without calibrating it, so the artefact the CLI emits today has f32
+activations; wiring the pass into the exporter, which needs a batch from the run's own data, is
+`BURN-8`.
 
 **What this did not unblock on its own, and what has since closed.** This payload alone did not
 close D11. `Export::validate` accepts a Live artefact built from it
 (`the_live_export_envelope_accepts_the_folded_payload` builds one for each of the three
-precisions), and `TRAIN-3` and `CLI-1` have since landed on the other side, so
+precisions, and one more from a calibrated int8 payload, whose longer manifest the envelope
+carries as opaquely as the rest), and `TRAIN-3` and `CLI-1` have since landed on the other side, so
 `mocap export --mode live` now writes a `fused` artefact at all three precisions — with `fused`
 derived from this fold rather than from the requested mode. **D11 is closed.**
 And every number above was measured on `flex`, on a detector three steps into training against
 itself: **no Live artefact has ever been run on a GPU or in an engine**, nothing here says a
 folded model is accurate, and the f16/int8 deviations are deviations from this crate's own f32
-output, not a quality result.
+output, not a quality result. The int8 activation figures carry one more caveat of their own: the
+calibration batch is seeded noise at a brightness of 2.0 to 2.5, so the input site's range is
+80% empty for a symmetric scheme and the picture would change with images normalised the way a
+real preprocessing step normalises them.
 
 ## Known legacy quirks found while porting
 - The sinusoidal tables of `PyramidTransformer`/`LL_LM_Attention` are built with `d_model = length` and the sinusoid running over channels (argument order swapped). Ported faithfully (`mocap_vision::posenc::pyramid_positional_table`); whether to fix it is a modelling decision.
@@ -286,8 +370,16 @@ because most of them need a device and a trained-for-a-few-steps model:
 - `checkpoint.rs` — the BatchNorm round trip and its failure mode.
 - `convnext.rs` — the weight loader and the parity harness (parity itself skips).
 - `fold.rs` — which blocks fold and which are copied, that a folded detector reproduces the
-  unfolded one, the byte round trip, the f16/int8 deviations, and that folding the training
-  module bakes different numbers. Around a second and a half.
+  unfolded one, the byte round trip, the f16/int8 deviations, that folding the training
+  module bakes different numbers, and activation quantisation: that the calibration pass visits
+  all 59 sites once, that it is deterministic on a fixed batch, the four statistics' deviations
+  and their ordering, the calibrated byte round trip, and that an artefact and a model which
+  disagree on the sites are refused. Around ten seconds, up from a second and a half: the
+  calibration passes and the int8 runs are the rest of it, and the activation hook copies every
+  activation to a `Vec<f32>`.
+  `mocap_nn::quant`'s own tests cover the mechanism: site naming, that a site outside a context
+  is the identity, that a panicking pass leaves no context installed, and that a quantised
+  activation reads back as `i8` values and one scale.
 
 No proptest; fixed seeds through `mocap_data::rng::Rng`. Burn's RNG seed is global to the device,
 so every file that seeds keeps a `static SERIAL: Mutex<()>` and holds it for the duration of such
@@ -300,7 +392,8 @@ criterion is asserted by a test, not when the code exists.
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `BURN-1` | **int8 activation quantisation.** Folding, `FoldedWeights` and f16/int8 **weight** quantisation landed (see `Inference`). What is left is quantising the *activations*, which is the half that needs a calibration pass over a batch and would change the arithmetic the model runs in; today an int8 artefact's activations are still f32. | A calibration pass produces per-activation ranges on a fixed batch and the int8 model's deviation from the f32 folded model is measured and recorded, as the weight-only number already is. | — | P3 |
+| `BURN-9` | **`FoldedWeights::dtype()` answers from the first tensor only, and a consumer uses it as a verification.** `mocap-cli`'s `payload()` (`crates/mocap-cli/src/train.rs`) calls it to check an artefact's precision by reading the bytes back rather than trusting the header — but a manifest whose first line says `int8` and whose remaining 370 tensors say `f32` passes that check and is labelled int8. Not reachable from this crate's writers, which set one dtype for every tensor, so the check is weaker than its comment claims rather than wrong today. Found by `BURN-1`. | `dtype()` either answers for the whole artefact — every tensor agreeing, or an error naming the first that does not — or it is renamed to say it reports one tensor's and `payload()` stops treating it as a verification. A mixed-dtype manifest, hand-written in the test, is asserted to be refused. | — | P3 |
+| `BURN-7` | **A real int8 kernel.** Activation ranges are applied as int8 storage with f32 arithmetic, because `flex` has no int8 convolution: the deviation of a true int8 kernel (which differs only in accumulation precision) and the speed and memory a Live tier would gain are unmeasured. | An int8 convolution path runs the folded model on `wgpu` or in an engine, and its deviation from the f32 folded model and its footprint are measured beside the figures `Inference` records. | GPU / engine | P4 |
 | `BURN-5` | **The heads M2 needs**: RTMDet-Ins-style segmentation, RTMW-style keypoint (coordinate classification) and Multi-HMR-style SMPL-X. Only the face-box detector exists. | Each head's shapes match the `mocap-vision` config that declares it and the `mocap-core` topology it claims to emit; each overfits a synthetic batch, which is the only correctness claim available without data. | — | P3/P4 |
 | `BURN-4` | **ViT support**: attention over large token counts, positional embeddings, the inference path the DINOv3 candidates need. | A ViT block runs on `flex` with shapes matching the candidate config; measurement waits on a GPU. | GPU (for measurement) | P4 |
 | `BURN-3` | **Golden-tensor parity against PyTorch.** The harness exists and skips: no PyTorch environment, no network for weights. | Goldens produced by `tools/export_timm.py` are committed as test assets and the harness stops skipping; until then it stays self-consistent and says so. | PyTorch env | P4 |

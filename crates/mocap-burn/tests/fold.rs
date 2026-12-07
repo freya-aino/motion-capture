@@ -2,18 +2,30 @@
 //! costs.
 //!
 //! The measured numbers these tests print are the deliverable, and the SPEC records them beside
-//! what produced them. Every bound asserted below was found by tightening it until it failed,
-//! so none of them is a round number nobody measured.
+//! what produced them. Every bound asserted below is the smallest round figure above a number
+//! that was measured — none of them is a round number nobody measured — and the older ones were
+//! found by tightening until they failed.
+//!
+//! Quantisation comes in two halves and both are here: the **weights**, which need no data, and
+//! the **activations**, which need a calibration pass over a fixed batch. The activation tests
+//! assert that the pass visits every site exactly once, that it is deterministic, what each
+//! candidate statistic costs, that a calibrated artefact survives the byte round trip exactly,
+//! and that an artefact whose sites do not match the model is refused rather than run half in
+//! f32.
 //!
 //! The BatchNorm-sync quirk from `tests/checkpoint.rs` reappears here for the same reason:
 //! folding reads the running statistics, so folding a module whose statistics are still pending
-//! bakes the wrong numbers with nothing to catch it. The last test but two pins that.
+//! bakes the wrong numbers with nothing to catch it.
+//! `folding_the_training_module_bakes_different_numbers` pins that.
 
 use burn::module::Module;
 use burn::nn::BatchNormConfig;
 use burn::prelude::*;
 use mocap_burn::convnext::{ConvNextConfig, ConvNextV2};
-use mocap_burn::fold::{BN_EPS, FoldError, FoldedWeights, Role, WeightDtype};
+use mocap_burn::fold::{
+    ActStat, ActivationRanges, BN_EPS, Calibration, FoldError, FoldedWeights, Role, WeightDtype,
+};
+use mocap_burn::head::Detection;
 use mocap_burn::model::{BackboneSpec, BoxParam, Detector};
 use mocap_burn::trainer::{BurnTrainer, TrainerConfig};
 use mocap_data::rng::Rng;
@@ -125,6 +137,31 @@ fn run_folded(w: &FoldedWeights, device: &Device) -> Vec<f32> {
         .apply(detector(device))
         .expect("folded weights matching the detector");
     outputs(&m.valid(), fixed_input(device))
+}
+
+/// The fixed, seeded batch every activation range below is calibrated on: the batch
+/// [`trained`] trained on, which is what a calibration pass at export would have to hand.
+fn calibration_images() -> TensorF32 {
+    images(2, 5)
+}
+
+/// Loads `w` onto a fresh detector and runs it with `w`'s activation ranges installed, so every
+/// tensor between the blocks is int8.
+fn run_int8(w: &FoldedWeights, device: &Device) -> Vec<f32> {
+    let m = w
+        .apply(detector(device))
+        .expect("folded weights matching the detector")
+        .valid();
+    w.run_quantised(|| outputs(&m, fixed_input(device)))
+        .expect("the artefact's ranges to cover the model's sites")
+}
+
+/// The int8 artefact of `t`, with activation ranges calibrated under `stat`.
+fn calibrated(t: &BurnTrainer, ranges: &ActivationRanges) -> FoldedWeights {
+    t.export_weights()
+        .quantise(WeightDtype::Int8)
+        .with_activations(ranges)
+        .expect("an int8 artefact takes activation ranges")
 }
 
 fn worst(a: &[f32], b: &[f32]) -> f32 {
@@ -295,6 +332,235 @@ fn f16_and_int8_report_their_deviation_from_the_folded_model() {
 }
 
 #[test]
+fn the_calibration_pass_visits_every_activation_site_once() {
+    let _g = serial();
+    let t = trained();
+    let cal = t.calibrate(&calibration_images()).expect("a folded model");
+    let names = cal.names();
+    // One site per tensor that crosses from one block to another: the input image, the output of
+    // every `ConvBlock` (the 47 folded convolutions), the output of every `AttentionBlock` (two
+    // in the pyramid transformers, two in each of the three `LlLmAttention`s) and the
+    // backbone's three feature maps.
+    assert_eq!(names.iter().filter(|n| n.starts_with("input#")).count(), 1);
+    assert_eq!(names.iter().filter(|n| n.starts_with("conv#")).count(), 47);
+    assert_eq!(names.iter().filter(|n| n.starts_with("attn#")).count(), 8);
+    assert_eq!(names.iter().filter(|n| n.starts_with("map#")).count(), 3);
+    assert_eq!(cal.sites(), 59);
+    // Named by call order, and each name is visited exactly once.
+    assert_eq!(names[0], "input#0");
+    let unique: std::collections::BTreeSet<&str> = names.iter().copied().collect();
+    assert_eq!(unique.len(), names.len());
+    // One scale per site, whichever statistic is asked for.
+    assert_eq!(cal.ranges(ActStat::Peak).scales().len(), 59);
+    eprintln!(
+        "calibration: {} sites, {} activation values",
+        cal.sites(),
+        cal.values()
+    );
+    // What a quantile does to the scales, which is the only thing the statistic chooses.
+    let mut lowered_at = Vec::new();
+    for p in [0.99f32, 0.9, 0.5] {
+        let (peaks, qs) = (cal.ranges(ActStat::Peak), cal.ranges(ActStat::Quantile(p)));
+        let ratios: Vec<f32> = peaks
+            .scales()
+            .iter()
+            .zip(qs.scales())
+            .map(|(a, b)| b.scale / a.scale)
+            .collect();
+        let lowest = ratios.iter().fold(1f32, |m, r| m.min(*r));
+        let lowered = ratios.iter().filter(|r| **r < 1.0).count();
+        eprintln!(
+            "the {p} quantile lowers {lowered} of {} scales, the most by a factor of {lowest}",
+            ratios.len()
+        );
+        lowered_at.push((lowered, lowest));
+    }
+    // The SPEC quotes these in explaining why the 99th percentile deviates no more than the
+    // peak although it is far from a no-op: measured 49 of 59 scales lowered, the most to
+    // 0.6511591 of its peak value.
+    assert_eq!(lowered_at[0].0, 49);
+    assert!(
+        (0.65..0.66).contains(&lowered_at[0].1),
+        "the 99th percentile's lowest scale ratio is {}",
+        lowered_at[0].1
+    );
+    // And a coarser quantile lowers every scale, by more.
+    assert_eq!(lowered_at[1].0, 59);
+    assert_eq!(lowered_at[2].0, 59);
+    assert!(lowered_at[2].1 < lowered_at[1].1 && lowered_at[1].1 < lowered_at[0].1);
+}
+
+#[test]
+fn the_calibration_pass_is_deterministic_on_a_fixed_batch() {
+    let _g = serial();
+    let t = trained();
+    let batch = calibration_images();
+    let first = t.calibrate(&batch).expect("a folded model");
+    let second = t.calibrate(&batch).expect("a folded model");
+    for stat in [ActStat::Peak, ActStat::Quantile(0.99)] {
+        assert_eq!(
+            first.ranges(stat),
+            second.ranges(stat),
+            "the same seeded batch through the same folded model must give the same ranges"
+        );
+    }
+    // And the comparison is not vacuous: a different statistic of the same pass is a
+    // different set of scales.
+    assert_ne!(
+        first.ranges(ActStat::Peak),
+        first.ranges(ActStat::Quantile(0.9))
+    );
+}
+
+#[test]
+fn int8_activations_report_their_deviation_from_the_folded_model() {
+    let _g = serial();
+    let t = trained();
+    let device = cpu();
+    let w = t.export_weights();
+    let reference = run_folded(&w, &device);
+    // The same weights in both runs below, so the difference between them is the activations'
+    // own contribution rather than a difference of two totals.
+    let weights_only_out = run_folded(&w.quantise(WeightDtype::Int8), &device);
+    let weights_only = worst(&weights_only_out, &reference);
+    let cal = t.calibrate(&calibration_images()).expect("a folded model");
+
+    // The SPEC calls the peak the default; this is where that is true.
+    assert_eq!(ActStat::default(), ActStat::Peak);
+    let mut measured = Vec::new();
+    let mut outs: Vec<Vec<f32>> = Vec::new();
+    for stat in [
+        ActStat::Peak,
+        ActStat::Quantile(0.99),
+        ActStat::Quantile(0.9),
+        ActStat::Quantile(0.5),
+    ] {
+        let q = calibrated(&t, &cal.ranges(stat));
+        let out = run_int8(&q, &device);
+        let d = worst(&out, &reference);
+        let moved = worst(&out, &weights_only_out);
+        eprintln!(
+            "int8 weights and activations ({stat:?}): {d:e} from the f32 folded model on \
+             outputs peaking at {:e}; the activations alone moved the int8 model by {moved:e}; \
+             weights only: {weights_only:e}",
+            peak(&reference)
+        );
+        // `run_quantised` refuses a site it has no range for and a range no site asked for, so
+        // all 59 sites ran in int8; this says the rounding actually changed the answer.
+        assert!(moved > 0.0, "{stat:?} activations changed nothing");
+        outs.push(out);
+        measured.push(d);
+    }
+    // Measured, and recorded in the SPEC. Clipping the top 1% of every activation is free at
+    // this precision — the peak and the 99th percentile agree to every digit printed — and
+    // clipping more costs what the bounds say: the measured figures are 8.122176e-3 for both,
+    // 2.588734e-2 at the 90th percentile and 1.4437097e-1 at the median, against 8.848846e-3
+    // for the weights alone. Each bound is the smallest round figure above what was measured.
+    let [at_peak, at_99, at_90, at_50] = measured[..] else {
+        unreachable!("four statistics were measured")
+    };
+    assert!(at_peak < 8.2e-3, "peak-calibrated: {at_peak:e}");
+    assert!(at_99 < 8.2e-3, "99th-percentile-calibrated: {at_99:e}");
+    assert!(at_90 < 2.6e-2, "90th-percentile-calibrated: {at_90:e}");
+    assert!(at_50 < 1.5e-1, "median-calibrated: {at_50:e}");
+    // The trade the statistic makes: clipping more of the range costs more than it buys back in
+    // resolution, monotonically, which is why the default keeps the whole range.
+    assert!(
+        at_peak <= at_99 && at_99 < at_90 && at_90 < at_50,
+        "clipping more was expected to deviate more: {at_peak:e}, {at_99:e}, {at_90:e}, {at_50:e}"
+    );
+    assert!(weights_only < 1e-2, "weights only: {weights_only:e}");
+    // The first two figures being equal is not the two runs being equal: the 99th percentile
+    // lowers 49 of the 59 scales, the most by a factor of 0.65, and the outputs differ by
+    // 1.5324354e-4 — just not at the element that deviates worst, which is set by the weights.
+    let between = worst(&outs[0], &outs[1]);
+    eprintln!("peak-calibrated vs 99th-percentile-calibrated: {between:e}");
+    assert!(
+        between > 0.0 && between < 2e-4,
+        "the two statistics gave outputs {between:e} apart"
+    );
+}
+
+#[test]
+fn a_calibrated_int8_artefact_round_trips_through_bytes() {
+    let _g = serial();
+    let t = trained();
+    let device = cpu();
+    let cal = t.calibrate(&calibration_images()).expect("a folded model");
+    let q = calibrated(&t, &cal.ranges(ActStat::Peak));
+    assert_eq!(q.activations().len(), 59);
+
+    let bytes = q.into_bytes();
+    let read = FoldedWeights::from_bytes(&bytes).expect("readable folded weights");
+    assert_eq!(
+        read.activations(),
+        q.activations(),
+        "the manifest must carry every activation scale"
+    );
+    assert_eq!(read, q, "and the tensors with them");
+    assert_eq!(
+        worst(&run_int8(&read, &device), &run_int8(&q, &device)),
+        0.0,
+        "an activation scale is written as its own decimal, so the round trip is exact"
+    );
+    eprintln!(
+        "calibrated int8 payload: {} bytes, {} tensors, {} activation sites",
+        bytes.len(),
+        q.tensors().len(),
+        q.activations().len()
+    );
+}
+
+#[test]
+fn an_artefact_and_a_model_that_disagree_on_the_sites_are_refused() {
+    let _g = serial();
+    let t = trained();
+    let device = cpu();
+    let cal = t.calibrate(&calibration_images()).expect("a folded model");
+    let ranges = cal.ranges(ActStat::Peak);
+
+    // No ranges at all: an int8 artefact that was never calibrated runs its activations in f32,
+    // and asking it to run them in int8 is an error rather than a silent f32 pass.
+    let plain = t.export_weights().quantise(WeightDtype::Int8);
+    assert!(plain.activations().is_empty());
+    assert!(matches!(
+        plain.run_quantised(|| ()).expect_err("no ranges"),
+        FoldError::Activations(_)
+    ));
+
+    // Ranges beside f32 or f16 weights would describe arithmetic the artefact does not run in.
+    for dtype in [WeightDtype::F32, WeightDtype::F16] {
+        assert!(matches!(
+            t.export_weights()
+                .quantise(dtype)
+                .with_activations(&ranges)
+                .expect_err("only an int8 artefact takes activation ranges"),
+            FoldError::Activations(_)
+        ));
+    }
+
+    // Ranges calibrated on another model name some of this model's sites and not others, so
+    // most of the pass would run in f32. It is refused instead, by site name.
+    let other = Calibration::observe(|| {
+        let feature = Tensor::zeros([1, 32, 5, 5], &device);
+        Detection::new(32, 3, 1, &device).forward(feature);
+    });
+    let q = calibrated(&t, &other.ranges(ActStat::Peak));
+    let e = run_int8_err(&q, &device);
+    assert!(matches!(e, FoldError::Activations(_)), "{e}");
+}
+
+/// The error [`run_int8`] would have panicked on, for the cases that must fail.
+fn run_int8_err(w: &FoldedWeights, device: &Device) -> FoldError {
+    let m = w
+        .apply(detector(device))
+        .expect("folded weights matching the detector")
+        .valid();
+    w.run_quantised(|| outputs(&m, fixed_input(device)))
+        .expect_err("ranges that do not fit this model")
+}
+
+#[test]
 fn a_truncated_or_foreign_payload_is_an_error_and_not_a_panic() {
     let _g = serial();
     let bytes = FoldedWeights::fold(&detector(&cpu())).into_bytes();
@@ -345,4 +611,19 @@ fn the_live_export_envelope_accepts_the_folded_payload() {
         let bytes = w.quantise(dtype).into_bytes();
         Export::new(meta(precision), bytes).expect("a valid Live artefact");
     }
+    // And an int8 payload carrying calibrated activation ranges, which is the same envelope
+    // with a longer manifest: the payload is opaque to `Export`, ranges and all.
+    let device = cpu();
+    let m = w
+        .apply(detector(&device))
+        .expect("folded weights matching the detector");
+    let cal = Calibration::observe(|| {
+        m.forward(fixed_input(&device));
+    });
+    let bytes = w
+        .quantise(WeightDtype::Int8)
+        .with_activations(&cal.ranges(ActStat::Peak))
+        .expect("an int8 artefact takes activation ranges")
+        .into_bytes();
+    Export::new(meta(Precision::Int8), bytes).expect("a valid Live artefact");
 }

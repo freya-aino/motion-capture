@@ -25,6 +25,19 @@ that no other crate depends on `burn` directly.
 - **Generic blocks** (`blocks`): convolution blocks (`ConvBlock`, `BottleneckBlock`, `C2f`,
   `Sppf`), `AttentionBlock`, and `constant_table` for non-trainable tables. Blocks that name a
   `mocap-vision` or `mocap-train` type stay in `mocap-burn`.
+- **Activation-quantisation sites** (`quant`): the hook `act(label, x)` that `ConvBlock` and
+  `AttentionBlock` call on their output, and the per-thread context that decides what happens
+  there — record the values (`observe`, a calibration pass) or round them to int8 at a given
+  scale and back (`apply`). It is the seam and nothing else: which statistic of an observation
+  becomes a scale, and where the scales are stored, belong to the crate that owns the artefact
+  ([mocap-burn](../mocap-burn/SPEC.md)'s `fold`), because an activation range is a property of a
+  model and a batch rather than of a block. Weight quantisation needs no such hook — a weight's
+  range is in the weight — which is why this is the one piece of quantisation that reaches into
+  a forward pass. Outside a context `act` is one `Option` check and returns its argument, so
+  training and f32 inference are unchanged; `observe` and `apply` are the only ways to install
+  one, both take a closure, and a context cannot outlive the pass that asked for it even when
+  that pass panics. Sites are named `<label>#<n>` by call order within the pass, which is a
+  property of a fixed graph rather than of the data.
 - **Optimisation** (`sam`, `optim`): Sharpness-Aware Minimisation perturb/restore around any
   Burn optimiser step, and `optim::step`, which runs one optimiser step with that double pass
   optional. `OptimSpec` describes SGD or Adam framework-free, so a recipe can be serialised.

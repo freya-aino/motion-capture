@@ -115,7 +115,10 @@ impl Detector {
     /// the backbone — which is what freezing it means.
     pub fn forward_with_features(&self, images: Tensor<4>) -> ([Tensor<3>; 4], [Tensor<4>; 3]) {
         let p = self.param;
-        let mut features = self.backbone.forward(images);
+        // The input image is an activation-quantisation site (`input`): an engine running this
+        // model in int8 quantises what it is handed. Outside a quantisation context this is the
+        // identity (`mocap_nn::quant`).
+        let mut features = self.backbone.forward(mocap_nn::quant::act("input", images));
         if self.frozen {
             features = features.map(|f| f.detach());
         }

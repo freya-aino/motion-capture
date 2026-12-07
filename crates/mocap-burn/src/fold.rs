@@ -41,11 +41,20 @@
 //! `mocap-nn`: there is no bias parameter to write to. The *artefact* holds one weight and one
 //! bias per folded layer, which is what an engine would emit as a single convolution; the extra
 //! per-channel constants are what lets the same bytes load into the training module.
+//!
+//! **Activations.** Weight quantisation is a transformation of these tensors and needs no data.
+//! Activation quantisation needs the range of every tensor flowing between the blocks, so it
+//! needs a forward pass over data: [`Calibration::observe`] runs one, every site of
+//! [`mocap_nn::quant`] records what it saw, [`Calibration::ranges`] turns that into one int8
+//! scale per site with the statistic the caller chooses ([`ActStat`]), and
+//! [`FoldedWeights::with_activations`] stores them in the artefact beside the weight scales.
+//! [`FoldedWeights::run_quantised`] is the inference path that uses them.
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
 use burn::prelude::*;
 use burn::tensor::f16;
 use mocap_nn::checkpoint::{pack, unpack};
+use mocap_nn::quant;
 use std::collections::HashMap;
 
 /// `BatchNormConfig`'s default epsilon, which every BatchNorm in this crate is built with.
@@ -65,6 +74,11 @@ pub enum FoldError {
     Format(String),
     #[error("folded weights do not match the module: {0}")]
     Mismatch(String),
+    /// The artefact's activation ranges and the model's activation sites disagree, or there are
+    /// no ranges to run with. Separate from [`FoldError::Mismatch`] because it is about the
+    /// forward pass rather than about the parameters.
+    #[error("activation quantisation: {0}")]
+    Activations(String),
 }
 
 /// Numeric format a tensor is stored in. `f32` is the reference; the two others are the
@@ -164,16 +178,175 @@ pub struct FoldedTensor {
     pub data: Vec<f32>,
 }
 
+/// One activation site's int8 scale: `value = q * scale`, `q` in `[-127, 127]`, exactly the
+/// convention [`WeightDtype::Int8`] uses for a weight tensor.
+///
+/// `site` is the name [`mocap_nn::quant`] gives the site, which is `<label>#<n>` in forward-pass
+/// order rather than a module path: an activation is a tensor between two modules and has no
+/// parameter to be named after.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivationScale {
+    pub site: String,
+    pub scale: f32,
+}
+
+/// Which statistic of an observed activation becomes its int8 scale.
+///
+/// This is the whole of activation quantisation's design: the scheme is fixed (per-tensor
+/// symmetric int8, as for weights), so all that is left to choose is where the top of the range
+/// goes. The trade is clipping against resolution — every value above the range is clamped, and
+/// every value below it shares `scale = range / 127`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ActStat {
+    /// The largest magnitude seen anywhere in the calibration batch: nothing is clipped, and one
+    /// outlier sets the resolution for every other value. The same min/max rule the weight path
+    /// uses, over a batch instead of over one tensor. Identical to `Quantile(1.0)`.
+    ///
+    /// The default, because on the one model there is a percentile bought nothing measurable
+    /// and costs a parameter that cannot be tuned without data; the SPEC's `Inference` section
+    /// records what each statistic measured.
+    #[default]
+    Peak,
+    /// The smallest magnitude covering `p` of the observed values, so the top `1 - p` is clipped
+    /// in exchange for a finer scale everywhere else.
+    Quantile(f32),
+}
+
+/// What one calibration pass saw at every activation site of a model.
+///
+/// Holds the observed values rather than a summary, so one pass can answer for more than one
+/// [`ActStat`] — which is what lets the two be compared on identical data.
+#[derive(Clone, Debug)]
+pub struct Calibration {
+    sites: Vec<SiteObservation>,
+}
+
+#[derive(Clone, Debug)]
+struct SiteObservation {
+    site: String,
+    /// Magnitudes, ascending: a symmetric scheme only ever asks about `|x|`.
+    magnitudes: Vec<f32>,
+}
+
+impl Calibration {
+    /// Observes every activation site while `run` performs **one** forward pass of a model.
+    ///
+    /// One pass, because sites are named by call order within the pass: two passes inside one
+    /// `run` name the second pass's sites as if they were further sites of the first, and the
+    /// resulting artefact then fails to apply rather than quietly mixing two batches. Calibrating
+    /// over more images means a larger batch, which is one pass.
+    pub fn observe(run: impl FnOnce()) -> Calibration {
+        let (observed, ()) = quant::observe(|| {
+            run();
+        });
+        Calibration {
+            sites: observed
+                .into_iter()
+                .map(|o| {
+                    let mut magnitudes: Vec<f32> = o.values.iter().map(|v| v.abs()).collect();
+                    magnitudes.sort_by(f32::total_cmp);
+                    SiteObservation {
+                        site: o.site,
+                        magnitudes,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// How many activation sites the pass visited.
+    pub fn sites(&self) -> usize {
+        self.sites.len()
+    }
+
+    /// The site names, in the order the forward pass visited them.
+    pub fn names(&self) -> Vec<&str> {
+        self.sites.iter().map(|s| s.site.as_str()).collect()
+    }
+
+    /// How many activation values were observed in total, for a report.
+    pub fn values(&self) -> usize {
+        self.sites.iter().map(|s| s.magnitudes.len()).sum()
+    }
+
+    /// One int8 scale per site, under `stat`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a quantile outside `(0, 1]`, which would name no observed value.
+    pub fn ranges(&self, stat: ActStat) -> ActivationRanges {
+        if let ActStat::Quantile(p) = stat {
+            assert!(
+                p > 0.0 && p <= 1.0,
+                "a calibration quantile must be in (0, 1], got {p}"
+            );
+        }
+        ActivationRanges {
+            scales: self
+                .sites
+                .iter()
+                .map(|s| {
+                    let top = match stat {
+                        ActStat::Peak => s.magnitudes.last().copied().unwrap_or(0.0),
+                        ActStat::Quantile(p) => {
+                            if s.magnitudes.is_empty() {
+                                0.0
+                            } else {
+                                let last = s.magnitudes.len() - 1;
+                                s.magnitudes[((last as f32) * p).ceil() as usize]
+                            }
+                        }
+                    };
+                    // An activation that is everywhere zero has no range to calibrate; any scale
+                    // reproduces it exactly, so keep 1.0 — the rule an all-zero weight tensor
+                    // already gets. A non-finite observation (`total_cmp` sorts NaN to the top)
+                    // takes the same way out rather than writing a scale into the manifest that
+                    // means nothing: a model producing one is broken upstream of quantisation.
+                    let scale = if top > 0.0 && top.is_finite() {
+                        top / quant::LEVELS
+                    } else {
+                        1.0
+                    };
+                    ActivationScale {
+                        site: s.site.clone(),
+                        scale,
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// One int8 scale per activation site: what a calibration pass is for, and what an int8 artefact
+/// carries beside its weight scales.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivationRanges {
+    scales: Vec<ActivationScale>,
+}
+
+impl ActivationRanges {
+    pub fn scales(&self) -> &[ActivationScale] {
+        &self.scales
+    }
+}
+
 /// The folded, inference-only parameters of a model, plus enough description to load them back
-/// and run them: layer identity (the module path), shape, dtype and what folding did.
+/// and run them: layer identity (the module path), shape, dtype and what folding did — and, for
+/// an int8 artefact that has been calibrated, one activation scale per site.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoldedWeights {
     tensors: Vec<FoldedTensor>,
+    activations: Vec<ActivationScale>,
 }
 
 /// Magic and version of the manifest's first line. Bumped if the layout changes.
 const MANIFEST_TAG: &str = "folded-weights";
-const MANIFEST_VERSION: u32 = 1;
+/// Version 2 added the activation-scale section; a version 1 artefact had none and cannot be
+/// told apart from a calibrated one by its tensors alone, so the version refuses it rather than
+/// reading it as an uncalibrated model.
+const MANIFEST_VERSION: u32 = 2;
+/// First field of an activation line, where a tensor line carries a [`Role`].
+const ACTIVATION_ROLE: &str = "activation";
 
 impl FoldedWeights {
     /// Folds `module` into its inference parameters.
@@ -195,6 +368,11 @@ impl FoldedWeights {
 
     pub fn tensors(&self) -> &[FoldedTensor] {
         &self.tensors
+    }
+
+    /// The calibrated activation scales, empty until [`Self::with_activations`] attaches some.
+    pub fn activations(&self) -> &[ActivationScale] {
+        &self.activations
     }
 
     /// How many tensors carry each role, for a report or an assertion.
@@ -219,10 +397,12 @@ impl FoldedWeights {
     ///
     /// `f16` rounds elementwise and keeps no scale. `int8` is per-tensor symmetric with a
     /// min/max calibration over the tensor's own values — `scale = max|w| / 127`, `q =
-    /// round(w / scale)` clamped to `[-127, 127]` — which needs no data because it quantises
-    /// **weights only**: activations stay f32, so there is no activation range to calibrate.
-    /// Activation quantisation, which would need a calibration pass over a batch, is not here;
-    /// the SPEC's `Missing work` names it.
+    /// round(w / scale)` clamped to `[-127, 127]` — which needs no data, because the range of a
+    /// weight is in the weight. The *activations* need a batch; they are
+    /// [`Self::with_activations`], and an int8 artefact without them runs its activations in f32.
+    ///
+    /// Any activation scales already attached are carried through: they describe the model, not
+    /// the weights' dtype.
     pub fn quantise(&self, dtype: WeightDtype) -> FoldedWeights {
         FoldedWeights {
             tensors: self
@@ -238,7 +418,86 @@ impl FoldedWeights {
                     }
                 })
                 .collect(),
+            activations: self.activations.clone(),
         }
+    }
+
+    /// Attaches calibrated activation ranges, making this the int8 artefact
+    /// [`Self::run_quantised`] can run with int8 activations.
+    ///
+    /// Refuses anything but an int8 artefact: an activation scale is the int8 convention
+    /// `value = q * scale`, and carrying one beside f32 or f16 weights would describe
+    /// arithmetic the artefact does not run in.
+    pub fn with_activations(&self, ranges: &ActivationRanges) -> Result<FoldedWeights, FoldError> {
+        if self.dtype() != WeightDtype::Int8 {
+            return Err(FoldError::Activations(format!(
+                "activation ranges belong to an int8 artefact, and this one is {}",
+                self.dtype().as_str()
+            )));
+        }
+        if ranges.scales.is_empty() {
+            return Err(FoldError::Activations(
+                "the calibration pass found no activation sites".into(),
+            ));
+        }
+        Ok(FoldedWeights {
+            tensors: self.tensors.clone(),
+            activations: ranges.scales.clone(),
+        })
+    }
+
+    /// Runs `run` — one forward pass of the model these weights were loaded onto — with every
+    /// activation site quantised to int8 at its calibrated scale.
+    ///
+    /// This is the int8 inference path: between the blocks the tensor really is int8 (Burn's own
+    /// per-tensor symmetric `Q8S`, one `i8` per value plus the scale), dequantised for the next
+    /// kernel because this crate has no int8 kernel of its own — see the SPEC's `Inference`
+    /// section on what that does and does not measure.
+    ///
+    /// Errors rather than running part of the model in f32: an artefact with no ranges, a site
+    /// the ranges do not name, or a range no site asked for is named.
+    pub fn run_quantised<R>(&self, run: impl FnOnce() -> R) -> Result<R, FoldError> {
+        if self.activations.is_empty() {
+            return Err(FoldError::Activations(
+                "this artefact carries no activation ranges: calibrate it with \
+                 `Calibration::observe` and `with_activations`, or run it unquantised"
+                    .into(),
+            ));
+        }
+        let unique: std::collections::BTreeSet<&str> =
+            self.activations.iter().map(|a| a.site.as_str()).collect();
+        if unique.len() != self.activations.len() {
+            return Err(FoldError::Activations(
+                "two activation ranges claim the same site".into(),
+            ));
+        }
+        let scales: Vec<(&str, f32)> = self
+            .activations
+            .iter()
+            .map(|a| (a.site.as_str(), a.scale))
+            .collect();
+        let (applied, out) = quant::apply(&scales, run);
+        let complain = |what: &str, mut names: Vec<String>| -> Result<(), FoldError> {
+            if names.is_empty() {
+                return Ok(());
+            }
+            names.sort();
+            let total = names.len();
+            names.truncate(4);
+            Err(FoldError::Activations(format!(
+                "{what} ({total}): {}",
+                names.join(", ")
+            )))
+        };
+        complain(
+            "the artefact has no range for the activation site",
+            applied.unexpected,
+        )?;
+        complain(
+            "the model never visited the activation site",
+            applied.unused,
+        )?;
+        Ok(out)
     }
 
     /// Writes the tensors onto `module` by path, returning the inference model.
@@ -288,12 +547,19 @@ impl FoldedWeights {
     ///
     /// The manifest is text for the same reason `mocap-train`'s export header is: an artefact
     /// outlives the build that wrote it and must be inspectable without this crate. Its first
-    /// line is `folded-weights <version> <tensor count>`; every line after it is
-    /// `<role> <dtype> <scale> <shape,comma,separated> <path>`, path last because it is the
-    /// only field that could grow a separator. The payload is the tensors back to back in
-    /// manifest order, little-endian in the stored dtype.
+    /// line is `folded-weights <version> <tensor count> <activation count>`; the next
+    /// `<tensor count>` lines are `<role> <dtype> <scale> <shape,comma,separated> <path>`, path
+    /// last because it is the only field that could grow a separator; the
+    /// `<activation count>` lines after those are
+    /// `activation <dtype> <scale> <site>`, carrying no shape and no payload because an
+    /// activation scale describes a tensor the artefact does not hold. The payload is the
+    /// tensors back to back in manifest order, little-endian in the stored dtype.
     pub fn into_bytes(&self) -> Vec<u8> {
-        let mut manifest = format!("{MANIFEST_TAG} {MANIFEST_VERSION} {}\n", self.tensors.len());
+        let mut manifest = format!(
+            "{MANIFEST_TAG} {MANIFEST_VERSION} {} {}\n",
+            self.tensors.len(),
+            self.activations.len()
+        );
         let mut payload = Vec::with_capacity(
             self.tensors
                 .iter()
@@ -311,6 +577,14 @@ impl FoldedWeights {
                 t.path
             );
             write_values(&mut payload, t);
+        }
+        for a in &self.activations {
+            manifest += &format!(
+                "{ACTIVATION_ROLE} {} {} {}\n",
+                WeightDtype::Int8.as_str(),
+                a.scale,
+                a.site
+            );
         }
         pack(&[manifest.as_bytes(), &payload])
     }
@@ -340,10 +614,14 @@ impl FoldedWeights {
             .next()
             .and_then(|v| v.parse::<usize>().ok())
             .ok_or_else(|| bad("unreadable tensor count".into()))?;
+        let act_count = head
+            .next()
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or_else(|| bad("unreadable activation count".into()))?;
 
         let mut tensors = Vec::with_capacity(count);
         let mut at = 0usize;
-        for line in lines {
+        for line in lines.by_ref().take(count) {
             let mut f = line.splitn(5, ' ');
             let mut next = |what: &str| {
                 f.next()
@@ -400,7 +678,43 @@ impl FoldedWeights {
                 payload.len() - at
             )));
         }
-        Ok(FoldedWeights { tensors })
+
+        let mut activations = Vec::with_capacity(act_count);
+        for line in lines {
+            let mut f = line.splitn(4, ' ');
+            let mut next = |what: &str| {
+                f.next()
+                    .ok_or_else(|| bad(format!("an activation line is missing its {what}")))
+            };
+            if next("role")? != ACTIVATION_ROLE {
+                return Err(bad(format!("`{line}` is not an activation line")));
+            }
+            let dtype = WeightDtype::parse(next("dtype")?)
+                .ok_or_else(|| bad(format!("unknown dtype in `{line}`")))?;
+            if dtype != WeightDtype::Int8 {
+                return Err(bad(format!(
+                    "activations are quantised to int8, and `{line}` says {}",
+                    dtype.as_str()
+                )));
+            }
+            let scale: f32 = next("scale")?
+                .parse()
+                .map_err(|_| bad(format!("unreadable scale in `{line}`")))?;
+            activations.push(ActivationScale {
+                site: next("site")?.to_string(),
+                scale,
+            });
+        }
+        if activations.len() != act_count {
+            return Err(bad(format!(
+                "the manifest declares {act_count} activation sites and lists {}",
+                activations.len()
+            )));
+        }
+        Ok(FoldedWeights {
+            tensors,
+            activations,
+        })
     }
 }
 
@@ -666,7 +980,11 @@ fn fold_collected(collected: Vec<Named>) -> FoldedWeights {
 
         push(Role::AsTrained, n.data.clone(), n.shape.clone());
     }
-    FoldedWeights { tensors: out }
+    FoldedWeights {
+        tensors: out,
+        // Folding reads parameters; an activation range can only come from a forward pass.
+        activations: Vec::new(),
+    }
 }
 
 /// Writes folded tensors onto a module by path.

@@ -44,8 +44,11 @@ impl ConvBlock {
         }
     }
 
+    /// The output is an activation-quantisation site (`conv`): it is where the block's tensor
+    /// leaves it, and in a folded model the convolution and the BatchNorm above are one
+    /// convolution, so this is the output of a single int8 kernel. See [`crate::quant`].
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        silu(self.bn.forward(self.conv.forward(x)))
+        crate::quant::act("conv", silu(self.bn.forward(self.conv.forward(x))))
     }
 }
 
@@ -172,10 +175,14 @@ impl AttentionBlock {
         }
     }
 
+    /// The output is an activation-quantisation site (`attn`); see [`crate::quant`].
     pub fn forward(&self, q: Tensor<3>, k: Tensor<3>, v: Tensor<3>) -> Tensor<3> {
         let z = self.mha.forward(MhaInput::new(q.clone(), k, v)).context;
         let z = self.norm1.forward(z + q);
-        self.norm2.forward(silu(self.ff.forward(z.clone())) + z)
+        crate::quant::act(
+            "attn",
+            self.norm2.forward(silu(self.ff.forward(z.clone())) + z),
+        )
     }
 }
 

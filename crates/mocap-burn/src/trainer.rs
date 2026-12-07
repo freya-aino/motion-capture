@@ -12,7 +12,7 @@
 //! * Shapes stay static (masking instead of boolean indexing), which suits GPU backends.
 
 use crate::convert::{from_burn, to_burn};
-use crate::fold::FoldedWeights;
+use crate::fold::{Calibration, FoldedWeights};
 use crate::iou::iou_loss;
 use crate::model::{BackboneSpec, BoxParam, Detector};
 use crate::sam;
@@ -206,6 +206,28 @@ impl BurnTrainer {
     /// `folding_the_training_module_bakes_different_numbers` in `tests/fold.rs` pins.
     pub fn export_weights(&self) -> FoldedWeights {
         FoldedWeights::fold(&self.model().valid())
+    }
+
+    /// One calibration pass for activation quantisation: `images` through the **folded f32**
+    /// model, with every activation site recording what it saw.
+    ///
+    /// The folded model rather than the training module, because the folded model is what an
+    /// int8 artefact runs: its activations are the ones whose ranges the artefact will carry.
+    /// (The two agree to one ULP — `a_folded_detector_reproduces_the_unfolded_one` — but
+    /// calibrating the model that is not shipped would be measuring the wrong thing on purpose.)
+    ///
+    /// Which statistic of the pass becomes a scale is [`Calibration::ranges`]'s argument, and
+    /// [`FoldedWeights::with_activations`] is what puts the result in the artefact.
+    pub fn calibrate(&self, images: &TensorF32) -> Result<Calibration, BurnError> {
+        let device = self.device.clone().inner();
+        let folded = self
+            .export_weights()
+            .apply(self.model().valid())
+            .map_err(|e| BurnError::State(e.to_string()))?;
+        let x = to_burn::<4>(images, &device);
+        Ok(Calibration::observe(|| {
+            folded.forward(x);
+        }))
     }
 
     /// This trainer's contribution as a *teacher*: the final-stage boxes [`Self::predict`]

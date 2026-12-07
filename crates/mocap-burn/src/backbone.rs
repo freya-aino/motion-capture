@@ -88,10 +88,13 @@ impl YoloBackbone {
         let x1 = run(&self.stage1, x);
         let x2 = run(&self.stage2, x1.clone());
         let x3 = run(&self.stage3, x2.clone());
+        // Each map is an activation-quantisation site (`map`): it leaves the backbone for the
+        // head, and the BatchNorm it comes out of is the per-channel affine folding leaves
+        // behind. Outside a quantisation context `act` is the identity (`mocap_nn::quant`).
         [
-            self.bn1.forward(x1),
-            self.bn2.forward(x2),
-            self.bn3.forward(x3),
+            mocap_nn::quant::act("map", self.bn1.forward(x1)),
+            mocap_nn::quant::act("map", self.bn2.forward(x2)),
+            mocap_nn::quant::act("map", self.bn3.forward(x3)),
         ]
     }
 }

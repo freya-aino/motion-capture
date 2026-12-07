@@ -19,6 +19,7 @@ pub mod norm;
 pub mod optim;
 pub mod policy;
 pub mod ppo;
+pub mod quant;
 pub mod sam;
 pub mod smoke;
 pub mod vqvae;
