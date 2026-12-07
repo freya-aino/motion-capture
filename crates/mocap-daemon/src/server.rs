@@ -44,7 +44,7 @@ pub const DEFAULT_TCP_PORT: u16 = 9510;
 /// implemented command may not be left unadvertised — a correctly written client would never
 /// send it. `the_additive_commands_are_advertised_exactly_when_they_are_implemented` holds both
 /// directions.
-pub const CAPABILITIES: [&str; 10] = [
+pub const CAPABILITIES: [&str; 11] = [
     "frames",
     "poses",
     "engine",
@@ -56,6 +56,12 @@ pub const CAPABILITIES: [&str; 10] = [
     "accepts_3d_only",
     // `DMN-13`: answered from `DaemonConfig::rig` below.
     mocap_core::protocol::capability::DESCRIBE_RIG,
+    // `ADD-3`: `Command::Bake`'s `reduce` is honoured by `jobs::keys`, which sends
+    // `Event::BakeKeys` before the pose stream. Advertising it is additive in the only sense
+    // that matters here -- it adds an answer, it does not withdraw one: a client that asks for
+    // no reduction gets the same dense stream it always got, and the poses stay dense even for
+    // one that does ask, so the capability buys the key set rather than changing the bake.
+    mocap_core::protocol::capability::BAKE_REDUCE,
 ];
 
 pub struct DaemonConfig {
@@ -591,11 +597,7 @@ fn handle(
             start,
             end,
             step,
-            // `Command::Bake::reduce` and the `bake_reduce` capability are a mocap-core addition
-            // landing beside this change; the daemon does not advertise that capability, so a
-            // request carrying it is baked unreduced rather than half-honoured. Wiring it is the
-            // item that added the field, not this one.
-            reduce: _,
+            reduce,
         } => Ok(start_job(
             inner,
             outbox,
@@ -604,6 +606,10 @@ fn handle(
                 start,
                 end,
                 step,
+                // `ADD-3`: honoured by the job, which answers it with `Event::BakeKeys` before
+                // its first pose. `None` -- which is also every client predating the field --
+                // is the dense stream, and is not an error.
+                reduce,
             },
         )),
         Command::DescribeRig {
@@ -1020,6 +1026,7 @@ mod tests {
             start: None,
             end: None,
             step: 1,
+            reduce: None,
         };
         let Reply::JobStarted { job: first } = start_job(&inner, &outbox, missing_take()) else {
             panic!("started")
@@ -1060,6 +1067,7 @@ mod tests {
                 start: None,
                 end: None,
                 step: 1,
+                reduce: None,
             },
         );
         shutdown(&inner);
@@ -1159,25 +1167,31 @@ mod tests {
             "an advertised capability must be implemented: {answered:?}"
         );
 
-        // `bake_reduce`: not advertised, so a bake that carries a reduction is baked unreduced
-        // rather than half-honoured. That is ignorable in the direction that matters — the
-        // poses are dense either way, so an unreduced bake is still a correct take.
-        assert!(!CAPABILITIES.contains(&capability::BAKE_REDUCE));
-        assert!(matches!(
-            handle(
-                &inner,
-                1,
-                &outbox,
-                Command::Bake {
-                    take: "/nonexistent.take".into(),
-                    start: None,
-                    end: None,
-                    step: 1,
-                    reduce: Some(Default::default()),
-                },
-            ),
-            Ok(Reply::JobStarted { .. })
-        ));
+        // `bake_reduce`: advertised since `ADD-3`, and honoured by the job the request starts.
+        // What this half can assert is that the command is accepted — the reduction itself is a
+        // property of the job, so it is asserted where the job's events are visible:
+        // `jobs::tests::a_reduced_bake_sends_the_key_set_the_retargeter_resolved_before_its_poses`
+        // off the socket, and `a_reduced_bake_sends_its_key_set_over_the_socket` in
+        // `tests/protocol.rs` on it. Advertising it took the `reduce` field from "decodable and
+        // dropped" to "answered"; the dense bake a client that does not ask for one still gets
+        // is `a_bake_that_asked_for_no_reduction_sends_no_key_set`.
+        assert!(CAPABILITIES.contains(&capability::BAKE_REDUCE));
+        let accepted = handle(
+            &inner,
+            1,
+            &outbox,
+            Command::Bake {
+                take: "/nonexistent.take".into(),
+                start: None,
+                end: None,
+                step: 1,
+                reduce: Some(Default::default()),
+            },
+        );
+        assert!(
+            matches!(accepted, Ok(Reply::JobStarted { .. })),
+            "an advertised capability must be implemented: {accepted:?}"
+        );
 
         // And nothing else is advertised unimplemented: every additive name is one of those two.
         for additive in capability::ADDITIVE {

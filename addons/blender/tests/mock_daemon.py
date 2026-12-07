@@ -32,6 +32,11 @@ CAPABILITIES = [
     # `DMN-13`'s additive command, which the real daemon advertises and the addon now sends
     # (`ADD-8`). `test_daemon_launch.py` holds this list to the real `CAPABILITIES`.
     "describe_rig",
+    # `ADD-3`: the daemon honours `Command::Bake`'s `reduce` and sends `Event::BakeKeys` before
+    # the pose stream. A mock advertising it must answer for it -- the handlers in
+    # `test_headless_blender.py` send a key set, and a `capabilities=` list without this name
+    # is how a test stands in for a daemon that bakes dense.
+    "bake_reduce",
 ]
 
 

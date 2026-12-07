@@ -9,7 +9,7 @@ import re
 import unittest
 from pathlib import Path
 
-from mocap_blender import protocol, wire
+from mocap_blender import clip, protocol, wire
 
 #: `RefusalKind`'s own list of wire names, read rather than copied (see `RefusalCauses`).
 PROTOCOL_RS = (
@@ -114,6 +114,9 @@ class ExternallyTagged(unittest.TestCase):
         self.assertIsNone(options["engine_rate_hz"])
         bake = protocol.Commands.bake("a.take")["Bake"]
         self.assertEqual((bake["start"], bake["end"], bake["step"]), (None, None, 1))
+        # `reduce` has `#[serde(default)]`, so it is the one optional field the key *could* be
+        # dropped for; it is sent as null anyway, so there is one spelling to tie to `ciborium`.
+        self.assertIsNone(bake["reduce"])
 
     def test_style_defaults_match_the_rust_default(self):
         self.assertEqual(
@@ -380,14 +383,54 @@ class CiboriumGoldenBytes(unittest.TestCase):
                 }
             },
         ),
+        # `ADD-3` added `reduce`, so the dense bake now carries a fifth field spelled as the
+        # null every other optional field here is sent as.
         "bake": (
-            "a16752657175657374a26269640967636f6d6d616e64a16442616b65a46474616b6566612e74616b65"
-            "6573746172740463656e6414647374657004",
+            "a16752657175657374a26269640967636f6d6d616e64a16442616b65a56474616b6566612e74616b"
+            "656573746172740463656e641464737465700466726564756365f6",
             {
                 "Request": {
                     "id": 9,
                     "command": {
-                        "Bake": {"take": "a.take", "start": 4, "end": 20, "step": 4}
+                        "Bake": {
+                            "take": "a.take",
+                            "start": 4,
+                            "end": 20,
+                            "step": 4,
+                            "reduce": None,
+                        }
+                    },
+                }
+            },
+        ),
+        # The same bake asking for a reduction. The tolerances are powers of two rather than
+        # the house default of 1e-3, for a reason worth keeping: `ReduceOptions`' fields are
+        # `f32`, 1e-3 is not exactly representable in one, and `ciborium` writes the narrowest
+        # lossless width -- so a golden carrying 1e-3 would decode to 0.0010000000474974513 and
+        # could not be compared with the value the builder was given. These three decode
+        # exactly, and at half precision (`f93800` is 0.5), while this package's encoder writes
+        # 8 bytes: the same width-only difference `set_style` has, which is why this vector is
+        # in the float set below rather than the byte-equal one. That the *default* is 1e-3 is
+        # `test_clip.py`'s assertion, against `ReduceOptions::default()`.
+        "bake_reduced": (
+            "a16752657175657374a26269640967636f6d6d616e64a16442616b65a56474616b6566612e74616b"
+            "656573746172740463656e641464737465700466726564756365a368706f736974696f6ef9380068"
+            "726f746174696f6ef9340066776569676874f93000",
+            {
+                "Request": {
+                    "id": 9,
+                    "command": {
+                        "Bake": {
+                            "take": "a.take",
+                            "start": 4,
+                            "end": 20,
+                            "step": 4,
+                            "reduce": {
+                                "position": 0.5,
+                                "rotation": 0.25,
+                                "weight": 0.125,
+                            },
+                        }
                     },
                 }
             },
@@ -494,6 +537,12 @@ class CiboriumGoldenBytes(unittest.TestCase):
                 8, protocol.Commands.retarget("a.take", "o.glb")
             ),
             "bake": protocol.request(9, protocol.Commands.bake("a.take", 4, 20, 4)),
+            "bake_reduced": protocol.request(
+                9,
+                protocol.Commands.bake(
+                    "a.take", 4, 20, 4, reduce=clip.reduce_options(0.5, 0.25, 0.125)
+                ),
+            ),
             "cancel_job": protocol.request(10, protocol.Commands.cancel_job(3)),
             "shutdown": protocol.request(11, protocol.Commands.shutdown()),
         }
@@ -504,7 +553,11 @@ class CiboriumGoldenBytes(unittest.TestCase):
     def test_byte_equality_holds_wherever_no_float_is_involved(self):
         from mocap_blender import cbor
 
-        float_free = set(self.GOLDEN) - {"create_session_push_live", "set_style"}
+        float_free = set(self.GOLDEN) - {
+            "create_session_push_live",
+            "set_style",
+            "bake_reduced",
+        }
         for name in sorted(float_free):
             encoded, expected = self.GOLDEN[name]
             with self.subTest(name=name):
@@ -513,7 +566,7 @@ class CiboriumGoldenBytes(unittest.TestCase):
     def test_floats_differ_only_in_width(self):
         from mocap_blender import cbor
 
-        for name in ("create_session_push_live", "set_style"):
+        for name in ("create_session_push_live", "set_style", "bake_reduced"):
             encoded, expected = self.GOLDEN[name]
             with self.subTest(name=name):
                 self.assertNotEqual(cbor.dumps(expected).hex(), encoded)

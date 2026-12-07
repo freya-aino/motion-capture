@@ -36,13 +36,33 @@ Confidence is deliberately *not* one of the four layers: `Clip::curves` has no c
 and putting it in `body` would make this writer's partition differ from `mocap-retarget`'s. It
 gets a fifth Action and a fifth track, `mocap:confidence`.
 
-What this does not do
----------------------
-It does not reduce. `mocap-retarget`'s `reduce` owns that algorithm and is a fixed point; the
-protocol's `Command::Bake` answers with a dense `Event::Pose` stream and carries no reduced key
-set, so the writer keys every frame it is given and `addons/blender/SPEC.md` records the
-protocol field that would change that. `step` decimates in the Blender sense -- fewer keys, same
-timing -- which is a decimation, not a reduction.
+Reduced keys, and what this still does not do
+---------------------------------------------
+It does not reduce: `mocap-retarget`'s `reduce` owns that algorithm, it is a fixed point, and a
+second implementation here would be a second answer. What the writer does is *honour* the key
+set the daemon resolved to -- `Event::BakeKeys`, in answer to a `Command::Bake` carrying
+`reduce` -- which `adopt_keys` installs and `wants` consults per curve and frame. The poses
+still arrive dense, so the applier writes every frame to the scene as before; only the *keys*
+are fewer.
+
+Three cases, and they are different on purpose:
+
+* **no key set at all** -- no reduction was asked for, or this daemon does not advertise
+  `bake_reduce`: every curve is keyed on every delivered frame, as it always was;
+* **a key set with no entry for a curve** -- `Event::BakeKeys` defines that as "not reduced", so
+  that curve is keyed on every frame. Reading it as "no keys" would silently drop a curve;
+* **a key set with an entry** -- that curve is keyed on exactly those frames.
+
+Confidence is **not** reduced, and stays one key per frame. `Clip::curves` has no confidence
+curve, so the daemon's key set says nothing about it, and inventing a key set for it here (the
+union of the others', say, or a local reduction) would be exactly the second answer this writer
+refuses to give. It is also the channel an animator reads to find the passages not to trust, and
+a dropped key there is a dip that disappears. Measured in `test_headless_blender.py`: it leaves
+`joints + 1` dense curves, which is most of a reduced bake's remaining keys.
+
+`step` is still a decimation and not a reduction -- fewer keys, same timing, decided locally by
+frame index -- and the two compose: `step` chooses which frames are delivered, the key set
+chooses which of those each curve is keyed on.
 
 Where the layer of a bone comes from
 ------------------------------------
@@ -204,6 +224,9 @@ class BakeWriter:
         #: not advertise `describe_rig` -- and then every bone keys into `body`, which is what
         #: `clip.layer_of` answers for a joint whose group is unknown.
         self.groups = tuple(groups)
+        #: The reduced key set, as `clip.bake_keys` decoded it: `{curve: {frame_index, ...}}`,
+        #: or `None` for a dense bake. `adopt_keys` is the only writer.
+        self.keys: dict[tuple, frozenset] | None = None
         #: Layer name -> Action, for the layers that turned out to carry a curve.
         self.actions: dict[str, object] = {}
         #: Frames offered, frames kept, and the Blender frames the kept ones landed on.
@@ -215,6 +238,35 @@ class BakeWriter:
         self._layers: dict[str, _LayerAction] = {}
         self._shape_map = None
         self._shape_names: tuple[str, ...] = ()
+
+    # -- the reduced key set -----------------------------------------------------------
+
+    def adopt_keys(self, keys) -> None:
+        """Install the key set from `Event::BakeKeys` (`clip.bake_keys`'s shape).
+
+        Ignored once the first frame has been keyed: the event is defined to arrive *before* the
+        first `Event::Pose`, so a later one would mean the keys and the frames already written
+        disagree, and a bake that silently changed its mind halfway is worse than a dense one.
+        """
+        if self.finished or self.frames:
+            return
+        self.keys = dict(keys)
+
+    def wants(self, curve: tuple, frame_index: int) -> bool:
+        """Whether `curve` is keyed on the take's `frame_index`.
+
+        `True` for every frame when no key set arrived, and for a curve the key set does not
+        mention -- `Event::BakeKeys`' own rule for an entry it does not carry.
+        """
+        if self.keys is None:
+            return True
+        keys = self.keys.get(curve)
+        return True if keys is None else frame_index in keys
+
+    @property
+    def reduced(self) -> bool:
+        """Whether this bake is keying a reduced key set rather than every frame."""
+        return self.keys is not None
 
     # -- frame selection ---------------------------------------------------------------
 
@@ -262,9 +314,11 @@ class BakeWriter:
         self.last_frame = frame if self.last_frame is None else max(self.last_frame, frame)
 
         pose = pose_frame.get("pose") or {}
-        self._key_bones(pose, frame)
-        self._key_face(pose, frame)
-        self._key_channels(pose, frame)
+        # Both frame numbers travel: `frame` is where a key lands in Blender, `index` is the
+        # take's own `frame_index`, which is the numbering the daemon's key set names.
+        self._key_bones(pose, frame, index)
+        self._key_face(pose, frame, index)
+        self._key_channels(pose, frame, index)
         if self.confidence:
             self._key_confidence(pose_frame, frame)
         return True
@@ -283,11 +337,11 @@ class BakeWriter:
         name = self.bone_names[index]
         return bones.get(name) if name else None
 
-    def _key_bones(self, pose, frame: int) -> None:
+    def _key_bones(self, pose, frame: int, index: int) -> None:
         """`Curve::Root` and every `Curve::Bone`, read back off the pose the applier wrote."""
         owner = self.armature.name
         root = self.bone(0)
-        if root is not None:
+        if root is not None and self.wants((clip.ROOT,), index):
             path = f'pose.bones["{root.name}"].location'
             layer = self._layer(clip.layer_of((clip.ROOT,)))
             for axis in range(3):
@@ -296,11 +350,11 @@ class BakeWriter:
                     root.location[axis], self.interpolation,
                 )
         rotations = pose.get("rotations") or ()
-        for index in range(len(rotations)):
-            bone = self.bone(index)
-            if bone is None:
+        for joint in range(len(rotations)):
+            bone = self.bone(joint)
+            if bone is None or not self.wants((clip.BONE, joint), index):
                 continue
-            layer = self._layer(clip.layer_of((clip.BONE, index), self.groups))
+            layer = self._layer(clip.layer_of((clip.BONE, joint), self.groups))
             path = f'pose.bones["{bone.name}"].rotation_quaternion'
             for axis in range(4):
                 layer.key(
@@ -308,22 +362,24 @@ class BakeWriter:
                     bone.rotation_quaternion[axis], self.interpolation,
                 )
 
-    def _key_face(self, pose, frame: int) -> None:
+    def _key_face(self, pose, frame: int, index: int) -> None:
         """Every `Curve::Face`: one shape-key weight per mapped ARKit-52 name."""
         weights = pose.get("face") or ()
         keys = _shape_keys(self.face_mesh)
         if keys is None or not weights:
             return
         layer = self._layer(clip.FACE)
-        for index, key_name in enumerate(self._mapping(keys).by_index):
-            if key_name is None or index >= len(weights):
+        for weight, key_name in enumerate(self._mapping(keys).by_index):
+            if key_name is None or weight >= len(weights):
+                continue
+            if not self.wants((clip.WEIGHT, weight), index):
                 continue
             layer.key(
                 _ID_KEY, keys.name, f'key_blocks["{key_name}"].value', 0, frame,
                 keys.key_blocks[key_name].value, self.interpolation,
             )
 
-    def _key_channels(self, pose, frame: int) -> None:
+    def _key_channels(self, pose, frame: int, index: int) -> None:
         """Every `Curve::Channel`, on the target `resolve_channel` picked."""
         channels = pose.get("channels") or {}
         if not channels:
@@ -331,6 +387,8 @@ class BakeWriter:
         keys = _shape_keys(self.face_mesh)
         layer = self._layer(clip.DEFORMATION)
         for name in sorted(channels):
+            if not self.wants((clip.CHANNEL, name), index):
+                continue
             kind, target = resolve_channel(self.face_mesh, name)
             if kind == "key" and keys is not None:
                 layer.key(
@@ -348,6 +406,9 @@ class BakeWriter:
 
         `PoseFrame.confidence` is per-joint and an empty list means "all 1", so an empty list
         keys nothing -- a flat 1.0 curve would claim a measurement the daemon did not make.
+
+        Dense even on a reduced bake, and takes no `index` for that reason: confidence is not a
+        `Clip::curves` curve, so no key set covers it (see the module docstring).
         """
         values = pose_frame.get("confidence") or ()
         if not values:
@@ -417,4 +478,7 @@ class BakeWriter:
             if name in self._layers
         )
         span = f"{self.first_frame}-{self.last_frame}" if self.frames else "-"
-        return f"{self.frames} frame(s) on {span}, {self.keyframes} keys ({parts})"
+        # "reduced" names where the key set came from, not how good it is: the panel's reader
+        # needs to know whether the keys are the daemon's reduction or one per frame.
+        how = "reduced" if self.reduced else "dense"
+        return f"{self.frames} frame(s) on {span}, {self.keyframes} {how} keys ({parts})"

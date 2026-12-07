@@ -1,4 +1,7 @@
-"""The curve set of a clip and its split into layers, mirroring `mocap-retarget`'s `clip.rs`.
+"""The curve set of a clip, its split into layers, and the reduced key set a bake can ask for.
+
+Mirrors `crates/mocap-core/src/clip.rs` (the `Curve` and `ReduceOptions` *vocabulary*, which is
+where the protocol can name it) and `crates/mocap-retarget/src/clip.rs` (the layer rule).
 
 `mocap-retarget` owns this partition: `Clip::curves` enumerates a clip's animatable curves and
 `Clip::layers` assigns each to exactly one of four layers, and it is the *partition* property --
@@ -27,6 +30,17 @@ which does not advertise `describe_rig`, and every bone then reads as `body`. It
 answer Rust gives a joint index its rig does not have (`_ => Layer::Body` for `None`), so the
 partition stays total and the bake still lands -- as one body layer, with no hands/face split.
 `runtime.rig_line` is where that is said out loud rather than left to be noticed.
+
+The reduced key set (`ADD-3`)
+-----------------------------
+`reduce` itself is **not here and never will be**. It is `mocap-retarget`'s, it is a fixed
+point, and a second implementation in Python would be a second answer: the addon *asks* for a
+reduction (`Command::Bake`'s `reduce`, built by `reduce_options`) and *reads* the answer
+(`Event::BakeKeys`, decoded by `bake_keys`). What this module adds is the two halves of that
+vocabulary the wire needs: `ReduceOptions`' per-kind tolerances, whose defaults mirror
+`ReduceOptions::default()`, and `Curve`'s wire spelling, which decodes into the same
+`(kind, key)` tuples `curves` already produces -- so a key set indexes straight into the layer
+partition with nothing to translate twice.
 """
 
 from __future__ import annotations
@@ -47,6 +61,12 @@ __all__ = [
     "layer_of",
     "layers",
     "components",
+    "REDUCE_POSITION",
+    "REDUCE_ROTATION",
+    "REDUCE_WEIGHT",
+    "reduce_options",
+    "curve_from_wire",
+    "bake_keys",
 ]
 
 BODY = "body"
@@ -130,3 +150,79 @@ def layers(
 def components(curve: tuple) -> int:
     """How many Blender f-curves `curve` becomes: 3 for the root, 4 for a rotation, else 1."""
     return _COMPONENTS[curve[0]]
+
+
+# --------------------------------------------------------------------------------------
+# The reduced key set (`ADD-3`)
+# --------------------------------------------------------------------------------------
+
+#: `ReduceOptions::default()`, the house tolerance: 1 mm of root translation, 1 mrad of bone
+#: rotation, and 1/1000 of a weight's 0..1 range. Mirrored rather than chosen here -- the
+#: tolerance a reduction is measured against is `mocap-core`'s constant, and the Rust default is
+#: documented as what an animator gets when nothing asks for anything else.
+REDUCE_POSITION = 1e-3
+REDUCE_ROTATION = 1e-3
+REDUCE_WEIGHT = 1e-3
+
+
+def reduce_options(
+    position: float = REDUCE_POSITION,
+    rotation: float = REDUCE_ROTATION,
+    weight: float = REDUCE_WEIGHT,
+) -> dict:
+    """`protocol::ReduceOptions`: the per-kind tolerance a `Command::Bake` asks for.
+
+    A curve may drop a frame the player reconstructs this closely, and *the player* is the
+    definition the daemon measures against (lerp for positions and weights, slerp for
+    rotations), which is why these are tolerances in metres/radians/weight rather than a key
+    count or a percentage: an animator's constraint is "no visible change", not "fewer keys".
+    """
+    return {
+        "position": float(position),
+        "rotation": float(rotation),
+        "weight": float(weight),
+    }
+
+
+def curve_from_wire(value) -> tuple:
+    """One `Curve` off the wire as this module's `(kind, key)` tuple.
+
+    `Curve` is an externally tagged Rust enum, so `Curve::Root` arrives as the bare string
+    ``"Root"`` and the rest as one-entry maps: ``{"Bone": 3}``, ``{"Face": 17}``,
+    ``{"Channel": "squash"}``. `Curve::Face` becomes this module's `WEIGHT`, the same rename
+    `curves` uses so the face *layer* and a face *weight* cannot be confused.
+
+    Raises `ValueError` for anything else, which is the honest answer: an unknown curve kind is
+    a curve this addon cannot place in a layer or key, so reading it as "no entry" would key it
+    densely while reporting a reduction.
+    """
+    if value == "Root":
+        return (ROOT,)
+    if isinstance(value, dict) and len(value) == 1:
+        name, key = next(iter(value.items()))
+        if name == "Bone":
+            return (BONE, int(key))
+        if name == "Face":
+            return (WEIGHT, int(key))
+        if name == "Channel":
+            return (CHANNEL, str(key))
+    raise ValueError(f"not a Curve: {value!r}")
+
+
+def bake_keys(payload) -> dict[tuple, frozenset]:
+    """Decode `Event::BakeKeys`' payload into ``{curve: {frame_index, ...}}``.
+
+    The frames are the take's own `frame_index` values -- the numbering `PoseFrame` carries --
+    so the writer can test an arriving frame against them without knowing how many frames it
+    will be sent or which of them the daemon dropped. A set, not a list, because that is the
+    only question asked of it: *is this frame a key for this curve*.
+
+    `keys` is a list of `(Curve, [frame, ...])` pairs, which is serde's encoding of a Rust
+    `Vec<(Curve, Vec<u64>)>`: a two-element array per entry, not a map, because `Curve` is not a
+    string and CBOR map keys here would have to be.
+    """
+    out: dict[tuple, frozenset] = {}
+    for entry in payload.get("keys") or ():
+        curve, frames = entry[0], entry[1]
+        out[curve_from_wire(curve)] = frozenset(int(f) for f in frames)
+    return out

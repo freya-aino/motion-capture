@@ -19,14 +19,14 @@ shortcut around the protocol: the mock frames and encodes with this package's ow
 `cbor`, byte-for-byte as `mocap-core/src/wire.rs` does, and the golden vectors in
 `test_protocol.py` are what tie those bytes to `ciborium`. What it is *not* is the real daemon,
 and it stays the mock on purpose even though `CLI-5` landed one (`ADD-7`): the session's whole
-subject is a take replayed frame by frame with known expected values, and **no recorded `.take`
-file exists in this workspace**, so a real `mocap serve` has nothing to replay here -- its
-`CreateSession` with that source succeeds and the job then fails on the missing file. The real
-daemon's handshake, capability list and session flow are covered where they can be, outside
-Blender, in `test_daemon_launch.py`'s `RealDaemon`. So nothing here covers the daemon's own
-replay or its own bake job: the take is the fixture below, replayed as `Event::Pose`, and what
-the session proves is that the addon writes correct Blender data from correct protocol
-messages -- nothing end to end.
+subject is a take replayed frame by frame with **known expected values**, and the only take this
+workspace can produce is a `mocap rollout` one, whose poses are a procedural clip through the
+solver and so are not values this module could state expectations for. (It can be baked: the
+daemon's own bake job, and its reduction, are asserted against it in `test_daemon_launch.py`,
+outside Blender.) The real daemon's handshake, capability list and session flow are covered
+there too. So nothing *here* covers the daemon's own replay, its bake job or its reduction: the
+take is the fixture below, replayed as `Event::Pose`, and what the session proves is that the
+addon writes correct Blender data from correct protocol messages -- nothing end to end.
 
 `MOCAP_OT_stream` cannot be exercised: it is a modal operator and `blender -b` has no window,
 so the test calls `runtime.drain` with the same applier the operator uses. Panel `draw` methods
@@ -34,12 +34,25 @@ are registered but never drawn.
 
 The bake
 --------
-`mocap.bake` is run twice against the same replay, and the mock deliberately streams **every**
-frame both times, ignoring the range and step it was sent: that is the honest case (a daemon
-need not honour them) and it makes the addon's own range and step the thing under test. The
-expected layer partition is computed in this module straight out of
+`mocap.bake` is run three times against the same replay, and the mock deliberately streams
+**every** frame every time, ignoring the range and step it was sent: that is the honest case (a
+daemon need not honour them) and it makes the addon's own range and step the thing under test.
+The expected layer partition is computed in this module straight out of
 `crates/mocap-rig/data/canonical_rig.toml` by `clip.rs`'s rule, not by calling
 `mocap_blender.clip`, so the session is not checked against the module it is checking.
+
+The third bake is the reduced one (`ADD-3`): the mock answers `Command::Bake`'s `reduce` with an
+`Event::BakeKeys` before the poses, and the session asserts the f-curves carry **only** those
+keys. The key set is this module's fixture, not a reduction of these frames -- `reduce` is
+`mocap-retarget`'s, it is a fixed point, and the addon neither has it nor may have it. That the
+*daemon's* key set is `reduce`'s own output, and is sparser than dense on real motion, is
+`test_daemon_launch.py`'s `test_the_real_daemon_reduces_a_bake_and_sends_the_key_set_before_the_poses`
+(measured there: 1338 keys against 3920 on a 70-frame rollout). The split is deliberate: the
+daemon side needs a real daemon and no Blender, this side needs real Blender and no daemon.
+
+The first two bakes ask for no reduction, and are made to by narrowing the `Welcome`'s
+capability list rather than by changing the daemon: the Bake operator consults nothing else, so
+that is both the smallest lie and the real case -- a daemon that predates `bake_reduce`.
 """
 
 from __future__ import annotations
@@ -81,6 +94,21 @@ DIP_VALUE = 0.2
 
 #: Interpolation the bake is asked for, so the default (BEZIER) cannot pass by accident.
 INTERPOLATION = "LINEAR"
+
+#: The reduced key set the third bake is answered with (`ADD-3`), as `frame_index` values into
+#: the seven-frame fixture: a different answer per curve kind, so a writer that applied one
+#: curve's keys to another would fail rather than pass by symmetry. The ends are keys, as
+#: `reduce`'s always are.
+ROOT_KEYS = [0, 6]
+BONE_KEYS = [0, 3, 6]
+WEIGHT_KEYS = [0, 6]
+CHANNEL_KEYS = [0, 2, 4, 6]
+
+#: The one joint the key set deliberately carries no entry for. `Event::BakeKeys` defines that
+#: as "this curve was not reduced", so it must come back keyed on every frame -- the case that
+#: tells a writer which reads a missing entry as "no keys" from one that reads it correctly,
+#: and the only one where the difference is a silently dropped curve rather than extra keys.
+UNREDUCED_JOINT = 2
 
 #: The second bake's range and step: frame indices 1, 3, 5 of the seven.
 STEPPED = {"start": 1, "end": 6, "step": 2}
@@ -137,6 +165,55 @@ def partition(groups: list[str], face_len: int, channels) -> dict[str, list]:
     for kind, key in curves:
         out[layer_of(kind, key, groups)].append([kind, key])
     return out
+
+
+def reduced_key_set(joints: int, face_len: int, channels) -> list:
+    """`Event::BakeKeys`' `keys`, over every curve the fixture carries but one.
+
+    Wire shape: a list of `(Curve, [frame_index, ...])` pairs, `Curve` externally tagged, which
+    is what serde makes of `Vec<(Curve, Vec<u64>)>`. Built here rather than by calling
+    `mocap_blender.clip`, like every other expectation in this module.
+    """
+    entries: list = [["Root", list(ROOT_KEYS)]]
+    entries += [
+        [{"Bone": i}, list(BONE_KEYS)] for i in range(joints) if i != UNREDUCED_JOINT
+    ]
+    entries += [[{"Face": k}, list(WEIGHT_KEYS)] for k in range(face_len)]
+    entries += [[{"Channel": name}, list(CHANNEL_KEYS)] for name in sorted(channels)]
+    return entries
+
+
+def reduced_expectations(joints: int, face_len: int, channels) -> dict:
+    """What the reduced bake must leave in Blender: frames per curve, and the total.
+
+    `frame_of(i) = 1 + i` for a bake starting at 0, so every key set above shifts by one. The
+    total is stated exactly, because every term of it is a decision: a reduced curve's keys
+    times its component count, the unmentioned joint's dense four, and confidence, which is not
+    a `Clip::curves` curve and so is dense by definition rather than by omission.
+    """
+    frames = [i + 1 for i in range(FRAMES)]
+    shift = lambda keys: [i + 1 for i in keys]  # noqa: E731
+    return {
+        "keys": reduced_key_set(joints, face_len, channels),
+        # `(kind, key, frames)`; "confidence" is the fifth Action, keyed on every frame.
+        "expect": [
+            ["root", None, shift(ROOT_KEYS)],
+            ["bone", ROTATED[0], shift(BONE_KEYS)],
+            ["bone", DIP_JOINT, shift(BONE_KEYS)],
+            ["bone", UNREDUCED_JOINT, frames],
+            ["weight", FACE_INDEX, shift(WEIGHT_KEYS)],
+            ["channel", CHANNEL_KEY, shift(CHANNEL_KEYS)],
+            ["channel", CHANNEL_PROP, shift(CHANNEL_KEYS)],
+            ["confidence", None, frames],
+        ],
+        "keyframes": (
+            3 * len(ROOT_KEYS)
+            + 4 * (len(BONE_KEYS) * (joints - 1) + FRAMES)
+            + len(WEIGHT_KEYS) * face_len
+            + len(CHANNEL_KEYS) * len(channels)
+            + (joints + 1) * FRAMES
+        ),
+    }
 
 
 def _quat_mul(a, b):
@@ -269,6 +346,8 @@ def take_fixture() -> dict:
                     STEPPED,
                     frames=[1 + f["frame_index"] - STEPPED["start"] for f in kept],
                 ),
+                # `ADD-3`: the key set the third bake is answered with, and what it must leave.
+                "reduced": reduced_expectations(joints, 52, (CHANNEL_KEY, CHANNEL_PROP)),
             },
         },
     }
@@ -333,9 +412,17 @@ def replay(daemon, message):
         )
         return
     if command == "Bake":
+        asked = protocol.variant_payload(body["command"])
         daemon.respond(body["id"], {"JobStarted": {"job": JOB}})
+        # `ADD-3`: a bake that asked for a reduction is answered with the key set *before* the
+        # poses, which is where the protocol puts it -- a client allocates its curves from it.
+        # The tolerances are echoed back in the assertions rather than used: reducing is
+        # `mocap-retarget`'s, and this mock has no retargeter.
+        if asked.get("reduce") is not None:
+            daemon.event({"BakeKeys": {"job": JOB, "keys": baked["reduced"]["keys"]}})
         # Every frame, whatever range and step were asked for: the range and step the addon
-        # honours locally are what this test is about.
+        # honours locally are what this test is about. Dense even for a reduced bake, because
+        # the key set says which frames to *key*, not which to send.
         for frame in frames:
             daemon.event({"Pose": {"source": JOB, "frame": frame}})
         daemon.event(
@@ -521,6 +608,17 @@ try:
         assert got == [float(f) for f in want_frames], f"{fcurve.data_path}: {got}"
         return [point.co[1] for point in fcurve.keyframe_points]
 
+    # The first two bakes are a daemon with no reduction to offer, which is what makes their
+    # dense expectations honest: the Bake operator consults the `Welcome`'s capability list and
+    # nothing else, so the name is taken out of it rather than the mock being changed. Put back
+    # for the third bake below.
+    welcome = runtime.client.welcome
+    advertised = welcome.capabilities
+    assert protocol.CAPABILITY_BAKE_REDUCE in advertised, advertised
+    welcome.capabilities = tuple(
+        c for c in advertised if c != protocol.CAPABILITY_BAKE_REDUCE
+    )
+
     def run_bake(start, end, step):
         previous = runtime.last_bake
         settings.bake_start = start
@@ -667,6 +765,67 @@ try:
     assert options["start"] == stepped["start"], options
     assert options["end"] == stepped["end"], options
     assert options["step"] == stepped["step"], options
+    # Neither of those two asked for a reduction, because this daemon did not advertise one.
+    for sent in sent_bakes:
+        assert protocol.variant_payload(sent)["reduce"] is None, sent
+    for w in (writer, writer2):
+        assert not w.reduced, w.summary()
+
+    # -- a third bake, with the daemon's reduced key set (`ADD-3`) ------------------------
+    welcome.capabilities = advertised
+    reduced = baked["reduced"]
+    # The take's own frame numbering for the root's keys, which `full[...]` is indexed by.
+    root_keys = [f - 1 for f in reduced["expect"][0][2]]
+    writer3 = run_bake(0, 0, 1)
+    # Asked for, because the handshake advertised it, and asked for at the house tolerance --
+    # there is no panel setting, so this is the figure an animator gets.
+    sent = protocol.variant_payload([c for c in
+                                     [protocol.variant_payload(m)["command"]
+                                      for m in daemon.received]
+                                     if protocol.variant_name(c) == "Bake"][-1])
+    assert sent["reduce"] == {"position": 1e-3, "rotation": 1e-3, "weight": 1e-3}, sent
+    assert writer3.reduced, writer3.summary()
+    # Every frame still arrived and was applied to the scene: it is the keys that are fewer.
+    assert writer3.frames == len(want_frames), writer3.summary()
+    assert writer3.offered == len(frames), writer3.summary()
+
+    # One handle may be in one layer only, so a flat view over every layer is unambiguous --
+    # the partition itself was asserted on the first bake.
+    reduced_curves = {}
+    for action in writer3.actions.values():
+        for handle, fcurves in action_curves(action).items():
+            assert handle not in reduced_curves, handle
+            reduced_curves[handle] = fcurves
+
+    def reduced_handle(kind, key):
+        if kind == "confidence":
+            return ("OBJECT", '["%s"]' % baked["confidence_prop"], 1)
+        return curve_handle(kind, key)
+
+    for kind, key, want in reduced["expect"]:
+        id_type, path, components = reduced_handle(kind, key)
+        fcurves = reduced_curves[(id_type, path)]
+        assert len(fcurves) == components, (kind, key, len(fcurves))
+        for fcurve in fcurves:
+            # `values_at` asserts the exact frames the curve is keyed on, which is the whole
+            # claim: only the key set's frames, and all of them.
+            values_at(fcurve, want)
+
+    # Keyed from the same arriving poses, so a kept key carries the value a dense bake gave it:
+    # a reduction drops keys, it does not resample.
+    root_handle = reduced_handle("root", None)[:2]
+    for axis in range(3):
+        values = values_at(only(reduced_curves, root_handle, axis), reduced["expect"][0][2])
+        for n, index in enumerate(root_keys):
+            close(values[n], full["root"][index][axis],
+                  "reduced root axis %d frame %d" % (axis, index))
+
+    assert writer3.keyframes == reduced["keyframes"], (
+        writer3.keyframes, reduced["keyframes"], writer3.summary()
+    )
+    assert writer3.keyframes < writer.keyframes, (writer3.summary(), writer.summary())
+    assert "reduced keys" in writer3.summary(), writer3.summary()
+    assert "dense keys" in writer.summary(), writer.summary()
 finally:
     daemon.stop()
     mocap_blender.unregister()

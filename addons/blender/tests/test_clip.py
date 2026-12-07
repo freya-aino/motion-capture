@@ -166,5 +166,83 @@ class ThePartition(unittest.TestCase):
             clip.layer_of(("contacts", 0))
 
 
+class ReducedKeys(unittest.TestCase):
+    """`ReduceOptions` and `Curve` off the wire (`ADD-3`).
+
+    The *algorithm* is not here and is not mirrored: these are the two ends of asking for it --
+    the tolerances a `Command::Bake` carries and the key set `Event::BakeKeys` answers with.
+    """
+
+    def test_the_default_tolerance_is_the_rust_default(self):
+        """`ReduceOptions::default()`: 1 mm, 1 mrad, 1/1000 of a weight (`mocap-core`'s
+        `clip.rs`). Spelled out here because it is the figure an animator actually gets -- the
+        Bake panel offers no tolerance of its own."""
+        self.assertEqual(
+            clip.reduce_options(),
+            {"position": 1e-3, "rotation": 1e-3, "weight": 1e-3},
+        )
+        self.assertEqual(
+            (clip.REDUCE_POSITION, clip.REDUCE_ROTATION, clip.REDUCE_WEIGHT),
+            (1e-3, 1e-3, 1e-3),
+        )
+        # Floats on the wire, whatever they are given: `ReduceOptions`' fields are `f32`, and
+        # an int would decode as one on the Rust side and refuse the message.
+        for value in clip.reduce_options(1, 2, 3).values():
+            self.assertIsInstance(value, float)
+
+    def test_every_curve_variant_decodes_into_the_tuple_the_partition_uses(self):
+        """Externally tagged, as every other protocol enum is: `Curve::Root` is the bare name.
+
+        `Curve::Face` becomes `WEIGHT`, which is the one rename in this module, so the decode
+        has to perform it or a face weight would land in a layer named after it by accident.
+        """
+        self.assertEqual(clip.curve_from_wire("Root"), (clip.ROOT,))
+        self.assertEqual(clip.curve_from_wire({"Bone": 3}), (clip.BONE, 3))
+        self.assertEqual(clip.curve_from_wire({"Face": 17}), (clip.WEIGHT, 17))
+        self.assertEqual(
+            clip.curve_from_wire({"Channel": "squash"}), (clip.CHANNEL, "squash")
+        )
+        # And each decoded curve is one the partition can place, which is the point of sharing
+        # the vocabulary rather than keeping a second one for the wire.
+        groups = described_rig().groups
+        for value in ("Root", {"Bone": 3}, {"Face": 17}, {"Channel": "squash"}):
+            self.assertIn(clip.layer_of(clip.curve_from_wire(value), groups), clip.LAYERS)
+
+    def test_a_curve_this_addon_cannot_place_is_refused_rather_than_read_as_dense(self):
+        """A kind added to `Curve` in a later minor version would arrive here. Refusing is the
+        honest answer: read as "no entry", it would be keyed on every frame while the bake
+        reported itself reduced."""
+        for value in ({"Contact": 0}, "Contacts", 7, {"Bone": 1, "Face": 2}):
+            with self.assertRaises((ValueError, TypeError)):
+                clip.curve_from_wire(value)
+
+    def test_a_key_set_decodes_to_the_frames_each_curve_is_keyed_on(self):
+        """`Vec<(Curve, Vec<u64>)>` is a list of two-element arrays, not a map: `Curve` is not a
+        string, and CBOR map keys here would have to be."""
+        keys = clip.bake_keys(
+            {
+                "job": 7,
+                "keys": [
+                    ["Root", [4, 19]],
+                    [{"Bone": 1}, [4, 9, 19]],
+                    [{"Face": 17}, []],
+                ],
+            }
+        )
+        self.assertEqual(keys[(clip.ROOT,)], frozenset({4, 19}))
+        self.assertEqual(keys[(clip.BONE, 1)], frozenset({4, 9, 19}))
+        # An entry with no frames is not the same as no entry: this curve is keyed nowhere,
+        # which is what a daemon says for a curve the delivered range did not contain.
+        self.assertEqual(keys[(clip.WEIGHT, 17)], frozenset())
+        self.assertNotIn((clip.BONE, 2), keys)
+        # The frames are the take's own `frame_index`, so they are whatever the daemon sent and
+        # not a range starting at zero: nothing here renumbers them.
+        self.assertEqual(min(keys[(clip.ROOT,)]), 4)
+
+    def test_an_absent_key_set_is_not_an_empty_one(self):
+        self.assertEqual(clip.bake_keys({"job": 7}), {})
+        self.assertEqual(clip.bake_keys({"job": 7, "keys": []}), {})
+
+
 if __name__ == "__main__":
     unittest.main()

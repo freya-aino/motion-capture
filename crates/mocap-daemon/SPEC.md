@@ -587,8 +587,9 @@ to be each other's inverse here, because this is the crate that depends on both.
 `CAPABILITIES` now. The pairing is a contract in both directions — a capability may not be
 advertised while the command behind it is unimplemented, and an implemented command may not go
 unadvertised, since a correctly written client would never send it — and
-`the_additive_commands_are_advertised_exactly_when_they_are_implemented` holds both. `bake_reduce`
-stays unadvertised, which is why a `Bake` carrying `reduce` is still baked dense (`CORE-7`).
+`the_additive_commands_are_advertised_exactly_when_they_are_implemented` holds both. Since
+`ADD-3`, `bake_reduce` is advertised too, and the same test holds it to the same contract —
+*Reduced keys on a bake* below.
 
 **The command names a session (`CORE-11`).** `Command::DescribeRig` carries
 `session: Option<SessionId>`; with `Some`, the skeleton described is that session's own character
@@ -622,10 +623,12 @@ what it gets by what it sent. **The length is not a constant**: `RIG-5`'s toe-le
 names a count.
 
 ### What this does not establish
-**No client has read a rig description.** The addon still carries its mirror of the Canonical
-Rig's grouping and has not been changed to ask (`ADD-2`); what is asserted here is the answer,
-not that anything consumes it — and that is as true of the session-named character as of the
-daemon's rig. The character a session can be given is still a renamed, reproportioned Canonical
+**A client has read a rig description, and this is no longer the gap it was.** `ADD-8` changed
+the addon to ask, deleting its mirror of the Canonical Rig's grouping, and asserted it against
+the real `mocap serve` — including the 53-joint toe-less answer reached through the protocol
+rather than simulated; `ADD-9` then made bone matching follow a described rig's joints. What is
+still unconsumed is narrower: the addon's own UI maps bones against the canonical name list, so
+a connected session's rig is not yet what the panel, the applier or the bake writer index by. The character a session can be given is still a renamed, reproportioned Canonical
 Rig, because **nothing in the workspace imports an armature** (`IO-6`), so "a client reads back
 the layout of the character it configured" does not mean an imported character has been
 described, let alone driven. `a_client_that_supplied_a_character_reads_back_its_joints_and_groups`
@@ -648,8 +651,10 @@ them:
   are excluded for a cost now measured at **4.52 ms a frame** in release (`DMN-15`; the 415 ms
   that originally excluded them was a debug figure), and there is no physics alignment for any of
   it to follow — *The post-processing pass* above.
-- **No client has read a rig description**, session-named or not: the Blender addon still carries
-  its own mirror of the joint grouping (`ADD-2`).
+- **No client's UI follows the rig it has read.** The reading itself landed (`ADD-8`, `ADD-9`,
+  above), session-named included; what is left is that the addon's Character setup still matches
+  bones against the canonical name list, which is honest while nothing is connected and stale
+  once something is.
 - **No engine has consumed the feed.** No engine has been chosen, there is no engine-side plugin,
   and nothing outside this repository has read the stream or a recorded clip.
 - **No real device has ever been probed**: the GPU probe is the null one, so every GPU figure is
@@ -660,6 +665,55 @@ them:
   measurement (`DMN-15`: 4.52 ms p50, 18.0 ms p95 for the step it excluded) rather than the debug
   415 ms, but a CPU figure on this machine is still not a budget verdict while the GPU side is
   unmeasured.
+
+## Reduced keys on a bake (`ADD-3`)
+
+`Command::Bake`'s `reduce: Option<ReduceOptions>` is honoured. `None` — and every client that
+predates the field — is the dense stream this daemon has always sent. `Some` makes the job send
+one `Event::BakeKeys { job, keys }` **before its first `Event::Pose`**, carrying the frames each
+curve has to be keyed on, and then stream the poses exactly as before.
+
+**The algorithm is not here.** `jobs::keys` calls `mocap_retarget::clip::reduce` and translates
+its answer into the protocol's numbering; that is all it does. `reduce` is a fixed point, so a
+second implementation — in this crate, or in a client — would be a second answer to a question
+that has one. `mocap-daemon` already depends on `mocap-retarget`, so this took **no new
+dependency** (`tools/check_deps.py` is unchanged and passes).
+
+Two decisions worth stating, because both could have gone the other way:
+
+- **The key set is computed over the frames the bake will deliver**, range and step already
+  applied, not over the whole take. A key naming a frame the client is never sent is a key it
+  cannot place; and reducing over undelivered frames would measure motion the client cannot see,
+  so the keys it *did* get would not reconstruct what it was given.
+- **The indices are the take's own `frame_index`**, not the clip's `0..n`. That is the only
+  numbering both sides can name a frame in — it is what `PoseFrame` carries — and it is why
+  `a_reduced_bake_sends_the_key_set_the_retargeter_resolved_before_its_poses` bakes the range
+  `4..20`: the two numberings are then disjoint, so a missing translation cannot pass.
+
+**The poses stay dense**, which is what makes the capability additive in the only sense that
+matters: advertising it adds an answer and withdraws none. A client that ignores
+`Event::BakeKeys` receives the same correct take it would have received before, and the key set
+is an instruction about *keys*, not a decimation of the stream. That is also why the
+cancellation check runs before the reduction and not only per pose: the reduction is
+`O(frames × curves)` work between the last progress report and the first pose, and a client that
+cancelled during the solve would otherwise wait it out.
+
+Measured, so the item's premise is on the record rather than assumed:
+
+| Fixture | Frames | Keys | Dense keys | Where |
+| --- | --- | --- | --- | --- |
+| One pose held, 24 frames, range `4..20` | 16 | 112 (2 per curve) | 896 | `jobs.rs` |
+| One joint turning at a constant rate (`write_take`) | 30 | 168 | 1680 | `tests/protocol.rs` |
+| `mocap rollout --clip walk`, through a real `mocap serve` | 70 | **1338 (34.1%)** | 3920 | `addons/blender/tests/test_daemon_launch.py` |
+
+The first two are constructions whose reduction is known in advance — a constant curve and a
+constant-rate rotation are exactly what a chord reproduces, so `reduce` has to answer two keys —
+and they are there to tell a working reduction from a dropped field, which random per-frame
+poses cannot: at a 1 mrad tolerance a reduction of noise drops nothing, so the dense and the
+reduced answer would be the same. The third is the only figure with real motion behind it, and it is the one to
+quote. `a_lossless_reduction_keys_every_delivered_frame` is the other end: at
+`ReduceOptions::lossless` every delivered frame is a key, so the tolerance is honoured rather
+than a key count being aimed at.
 
 ## Tests that cannot flake on the scheduler (`DMN-18`)
 The worker-thread tests used to report a thread that had not been scheduled in the same words as
@@ -841,6 +895,17 @@ with `Daemon::wait`, which is both deadline-free and the stronger assertion.
   an `Err` naming it rather than the canonical rig under another name; the capability is asserted
   present in a real handshake and the command answered over the socket; and the two group
   conversions are each other's inverse for every group the rig has.
+- **The reduced bake** (`ADD-3`): off the socket, in `src/jobs.rs`, the key set arrives before
+  the first pose (asserted on the event *sequence*, not by timing anything), its indices are the
+  take's numbering over a range chosen so the clip's own numbering is disjoint from it, the pose
+  stream is still dense, a bake that asked for no reduction sends no key set at all, and a
+  lossless tolerance keys every delivered frame. Over the socket,
+  `a_reduced_bake_sends_its_key_set_over_the_socket` asserts the capability in a real handshake
+  and the ordering as the client *reads* it — a pose before the key set fails — plus that every
+  key names a frame that was actually delivered. The end-to-end figure, with the addon as the
+  consumer and a take the `mocap` binary wrote itself, is
+  `test_the_real_daemon_reduces_a_bake_and_sends_the_key_set_before_the_poses` in
+  `addons/blender/tests/test_daemon_launch.py`.
 - **Protocol**: `tests/protocol.rs` over real sockets; the handshake, version negotiation in both directions and the request/event interleaving also have unit coverage against a scripted peer.
 - **Refusals**: all three refusal paths — an incompatible protocol major, a first message that is
   not `Hello`, and a message that does not decode — are exercised over a real socket and asserted

@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+from . import clip as clip_mod
 from . import client as client_mod
 from . import daemon as daemon_mod
 from . import protocol
@@ -36,7 +37,8 @@ class Runtime:
         self.session: int | None = None
         self.job: int | None = None
         self.cancel: client_mod.CancelToken | None = None
-        #: The bake in flight, if any: an opaque writer with `.key(frame)` and `.finish()`.
+        #: The bake in flight, if any: an opaque writer with `.key(frame)`, `.adopt_keys(keys)`
+        #: and `.finish()`.
         #: Opaque exactly as `apply_pose` is, so this module stays importable without `bpy`.
         self.bake: Any = None
         #: The last finished writer, for the Bake panel's report and the bake test.
@@ -283,6 +285,15 @@ class Runtime:
             self.governor = body.get("status")
         elif name == "Progress":
             self.progress = (body.get("done", 0), body.get("total", 0))
+        elif name == "BakeKeys":
+            # `ADD-3`: the key set the daemon's reduction resolved to, which arrives before the
+            # job's first pose. Handed to the writer in flight and nowhere else -- a key set for
+            # a job that is not this bake would reduce the wrong curves, and one that arrives
+            # with no bake running has nothing to key. Both are dropped silently: the writer
+            # keys every frame without one, which is a dense bake and not a wrong one.
+            writer = self.bake
+            if writer is not None and body.get("job") == self.job:
+                writer.adopt_keys(clip_mod.bake_keys(body))
         elif name in ("Pose", "Engine") and apply_pose is not None:
             source = body.get("source", body.get("session"))
             apply_pose(source, body.get("frame"))

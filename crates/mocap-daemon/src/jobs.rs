@@ -1,10 +1,15 @@
 //! Transfer jobs: process a Take with the non-causal canonical solve, with progress events and
 //! cancellation. `Retarget` writes a glTF clip; `Bake` streams the poses to the requesting client.
+//!
+//! A `Bake` may also ask for *reduced keys* (`ADD-3`): see [`keys`], which is the one place this
+//! crate answers "which frames does a curve have to be keyed on", and answers it by calling
+//! `mocap_retarget::clip::reduce` rather than by having an opinion of its own.
 
 use crate::queue::Policy;
 use crate::session::Outbox;
 use mocap_core::protocol::{Event, JobId, JobOutcome, ServerMessage};
 use mocap_io::take::TakeReader;
+use mocap_retarget::clip::{Clip, Curve, ReduceOptions};
 use mocap_rig::Rig;
 use mocap_rig::canonical::{CanonicalOptions, solve_clip_with};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +27,9 @@ pub enum JobKind {
         start: Option<u64>,
         end: Option<u64>,
         step: u64,
+        /// `Command::Bake`'s own field: `None` is the dense stream, `Some` asks for the key set
+        /// (gated on `capability::BAKE_REDUCE`, which this daemon advertises).
+        reduce: Option<ReduceOptions>,
     },
 }
 
@@ -137,15 +145,36 @@ fn run(
             Ok(Some((poses.len() as u64, Some(output))))
         }
         JobKind::Bake {
-            start, end, step, ..
+            start,
+            end,
+            step,
+            reduce,
+            ..
         } => {
             let (s, e) = (start.unwrap_or(0), end.unwrap_or(u64::MAX));
+            // The frames this bake will deliver, decided before anything is sent: the key set
+            // has to be computed over exactly these and has to arrive before the first of them.
+            let clip = Clip::new(
+                poses
+                    .into_iter()
+                    .filter(|p| p.frame_index >= s && p.frame_index < e)
+                    .step_by(step.max(1) as usize)
+                    .collect(),
+            );
+            if let Some(opts) = reduce {
+                // Checked here and not only per pose: the reduction is `O(frames * curves)`
+                // work between the last progress report and the first pose, so a client that
+                // cancelled during the solve would otherwise wait it out.
+                if cancel.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                send(Event::BakeKeys {
+                    job: id,
+                    keys: keys(&clip, rig, &opts),
+                });
+            }
             let mut n = 0;
-            for p in poses
-                .into_iter()
-                .filter(|p| p.frame_index >= s && p.frame_index < e)
-                .step_by(step.max(1) as usize)
-            {
+            for p in clip.frames {
                 if cancel.load(Ordering::SeqCst) {
                     return Ok(None);
                 }
@@ -158,6 +187,36 @@ fn run(
             Ok(Some((n, None)))
         }
     }
+}
+
+/// The key set a reduced bake resolved to, in the shape [`Event::BakeKeys`] carries.
+///
+/// The algorithm is `mocap_retarget::clip::reduce`'s and stays there: this is a translation of
+/// its answer into the protocol's numbering, and nothing else. A second reduction in the daemon
+/// — or in a client — would be a second answer to a question that has a fixed point.
+///
+/// `clip` holds exactly the frames the bake will deliver, range and step already applied. Two
+/// reasons, and they point the same way: a key set naming a frame the client is never sent is a
+/// key it cannot place, and reducing over the undelivered frames would measure motion the client
+/// cannot see, so the keys it did get would not reconstruct what it was given.
+///
+/// The indices are translated out of the clip's own `0..n` into the take's `frame_index`, which
+/// is what `PoseFrame` carries and therefore the only numbering both sides can name a frame in.
+/// `reduce` returns an entry per curve, so the "a curve with no entry is keyed on every frame"
+/// case `Event::BakeKeys` documents is a client-side allowance, not something this sends.
+fn keys(clip: &Clip, rig: &Rig, opts: &ReduceOptions) -> Vec<(Curve, Vec<u64>)> {
+    let reduced = mocap_retarget::clip::reduce(clip, rig, opts);
+    reduced
+        .curves()
+        .map(|c| {
+            let frames = reduced
+                .keys_of(c)
+                .iter()
+                .map(|i| clip.frames[*i].frame_index)
+                .collect();
+            (c.clone(), frames)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -190,6 +249,29 @@ mod tests {
             let mut f = Frame::new("jobs", i, i as f64 / 30.0);
             let mut s = Subject::new(1);
             s.body = Some(mocap_rig::canonical::observe(&rig, &p, true));
+            f.subjects.push(s);
+            w.push(f).expect("push");
+        }
+        w.finish().expect("finish");
+        Arc::new(rig)
+    }
+
+    /// A Take that holds one pose for every frame: the fixture a reduction can be measured on.
+    ///
+    /// `take` above draws an independent random pose per frame, which is noise rather than
+    /// motion -- at a 1 mrad tolerance a reduction of it drops nothing, so it cannot show a
+    /// reduction working. A hold can: every curve is constant, and a constant curve's reduction
+    /// is exactly its two ends.
+    fn held_take(path: &Path, frames: u64) -> Arc<Rig> {
+        let rig = Rig::canonical();
+        let p = random_pose(&rig, &mut Lcg(0x5711), 0.4);
+        let body = mocap_rig::canonical::observe(&rig, &p, true);
+        let mut w =
+            TakeWriter::create(path, TakeHeader::new("held", Mode::Transfer)).expect("create");
+        for i in 0..frames {
+            let mut f = Frame::new("held", i, i as f64 / 30.0);
+            let mut s = Subject::new(1);
+            s.body = Some(body.clone());
             f.subjects.push(s);
             w.push(f).expect("push");
         }
@@ -246,12 +328,60 @@ mod tests {
             .collect()
     }
 
+    /// A dense bake: `Command::Bake` with no `reduce`, which is every older client's bake.
     fn bake(take: &Path, start: Option<u64>, end: Option<u64>, step: u64) -> JobKind {
         JobKind::Bake {
             take: take.display().to_string(),
             start,
             end,
             step,
+            reduce: None,
+        }
+    }
+
+    /// The same bake asking for reduced keys at `opts`.
+    fn reduced(take: &Path, step: u64, opts: ReduceOptions) -> JobKind {
+        JobKind::Bake {
+            take: take.display().to_string(),
+            start: None,
+            end: None,
+            step,
+            reduce: Some(opts),
+        }
+    }
+
+    /// The key set of a reduced bake, and the poses that followed it.
+    ///
+    /// The ordering is the assertion that cannot be made later: a client allocates its curves
+    /// from this event, so a key set arriving after the first pose is a key set that arrived
+    /// too late. Asserted on the event *sequence* rather than by timing anything.
+    fn bake_keys(events: &[Event], job: JobId) -> Vec<(Curve, Vec<u64>)> {
+        let first_pose = events
+            .iter()
+            .position(|e| matches!(e, Event::Pose { .. }))
+            .expect("a completed bake sent poses");
+        let position = events
+            .iter()
+            .position(|e| matches!(e, Event::BakeKeys { .. }))
+            .expect("a reduced bake sends its key set");
+        assert!(
+            position < first_pose,
+            "the key set must arrive before the first pose"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::BakeKeys { .. }))
+                .count(),
+            1,
+            "one key set per job"
+        );
+        match &events[position] {
+            Event::BakeKeys { job: j, keys } => {
+                assert_eq!(*j, job, "the key set names the job it belongs to");
+                keys.clone()
+            }
+            other => panic!("{other:?}"),
         }
     }
 
@@ -269,6 +399,111 @@ mod tests {
                 output: None
             }
         );
+    }
+
+    /// A reduced bake, and the three things that can only be wrong together (`ADD-3`).
+    ///
+    /// The fixture **holds one pose** for every frame, which is the cheapest motion with a
+    /// known reduction: a constant curve is reconstructed exactly by the chord over its ends,
+    /// so `reduce` has to answer two keys per curve whatever the frame count — the ends, which
+    /// it always keeps. Random per-frame poses, which the other tests here use, keep every
+    /// frame at a 1 mrad tolerance (noise is not smooth), so they could not tell a working
+    /// reduction from one that dropped the field.
+    ///
+    /// What is asserted: the key set arrives before the first pose (`bake_keys`); its indices
+    /// are the take's `frame_index`, not the clip's `0..n` — the range starts at 4, so the two
+    /// are disjoint and a missing translation cannot pass; and the pose stream stays dense, so
+    /// a client that ignores the key set still receives the take it asked for.
+    #[test]
+    fn a_reduced_bake_sends_the_key_set_the_retargeter_resolved_before_its_poses() {
+        let path = tmp("reduced.take");
+        let rig = held_take(&path, 24);
+        let (outcome, events) = run_job(
+            21,
+            JobKind::Bake {
+                take: path.display().to_string(),
+                start: Some(4),
+                end: Some(20),
+                step: 1,
+                reduce: Some(ReduceOptions::default()),
+            },
+            &rig,
+        );
+        let keys = bake_keys(&events, 21);
+        let delivered: Vec<u64> = poses(events, 21).iter().map(|p| p.frame_index).collect();
+        assert_eq!(
+            delivered,
+            (4..20).collect::<Vec<u64>>(),
+            "the stream is dense"
+        );
+        assert_eq!(
+            outcome,
+            JobOutcome::Completed {
+                frames: 16,
+                output: None
+            }
+        );
+        // One entry per curve of the clip: the root, every joint of the rig, and nothing else
+        // (this fixture carries no face weights and no deformation channels).
+        assert_eq!(keys.len(), 1 + rig.len());
+        assert!(keys.iter().any(|(c, _)| *c == Curve::Root));
+        assert!(
+            keys.iter()
+                .all(|(c, _)| matches!(c, Curve::Root | Curve::Bone(_)))
+        );
+        for (curve, frames) in &keys {
+            assert_eq!(
+                frames,
+                &vec![4, 19],
+                "{curve:?} holds still, so its keys are the ends of the delivered range"
+            );
+        }
+        // The measurement the item exists for: 112 keys where a dense bake writes 896, an
+        // eighth, which for a hold is `2 / frames` by construction.
+        let total: usize = keys.iter().map(|(_, f)| f.len()).sum();
+        let dense = (1 + rig.len()) * delivered.len();
+        assert_eq!((total, dense), (112, 896));
+        assert_eq!(total * 8, dense);
+    }
+
+    /// The tolerance is honoured, not approximated: at `ReduceOptions::lossless` every
+    /// delivered frame is a key, so the key set is the dense stream spelled out.
+    ///
+    /// Measured on *moving* frames, because a lossless reduction of a held pose is still two
+    /// keys — a chord through identical values has zero error at any tolerance. So this takes
+    /// the random fixture, and asserts a joint that demonstrably moves rather than the total,
+    /// which a constant curve would flatter.
+    #[test]
+    fn a_lossless_reduction_keys_every_delivered_frame() {
+        let path = tmp("lossless.take");
+        let rig = take(&path, 12);
+        let (outcome, events) = run_job(22, reduced(&path, 1, ReduceOptions::lossless()), &rig);
+        assert!(matches!(outcome, JobOutcome::Completed { frames: 12, .. }));
+        let keys = bake_keys(&events, 22);
+        let dense: Vec<u64> = (0..12).collect();
+        let moving = keys
+            .iter()
+            .find(|(c, _)| *c == Curve::Bone(1))
+            .expect("the rig has a joint 1");
+        assert_eq!(moving.1, dense, "nothing may be dropped at tolerance 0");
+        // And the fixture really does move, or the assertion above would hold vacuously.
+        let poses = poses(events, 22);
+        assert!(
+            poses
+                .iter()
+                .any(|p| p.pose.rotations[1] != poses[0].pose.rotations[1])
+        );
+    }
+
+    /// A dense bake sends no key set at all, so an older daemon's answer and this one's are the
+    /// same bytes for a client that did not ask: the capability buys the field, nothing else.
+    #[test]
+    fn a_bake_that_asked_for_no_reduction_sends_no_key_set() {
+        let path = tmp("dense.take");
+        let rig = take(&path, 8);
+        let (_, events) = run_job(23, bake(&path, None, None, 1), &rig);
+        assert!(!events.iter().any(|e| matches!(e, Event::BakeKeys { .. })));
+        assert_eq!(poses(events, 23).len(), 8);
     }
 
     /// Cancellation mid-job, deterministically: the cancel flag is set from inside the first

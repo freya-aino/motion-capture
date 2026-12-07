@@ -48,9 +48,75 @@ class FakeClient:
         self.closed = True
 
 
+class FakeWriter:
+    """Stands in for `ui.bake.BakeWriter`, which needs real `bpy` data to write anything.
+
+    `Runtime` holds the writer opaquely -- that is how the module stays importable without
+    `bpy` -- so what it owes the writer is exactly this surface: `adopt_keys`, `key`, `finish`.
+    """
+
+    def __init__(self):
+        self.keys = None
+        self.finished = False
+
+    def adopt_keys(self, keys):
+        self.keys = keys
+
+    def key(self, pose_frame):
+        return True
+
+    def finish(self):
+        self.finished = True
+
+
 class Dispatch(unittest.TestCase):
     def setUp(self):
         self.runtime = Runtime()
+
+    def test_a_key_set_reaches_the_bake_in_flight(self):
+        """`ADD-3`: `Event::BakeKeys` is the daemon's reduction, and the writer is the only
+        thing that can use it. Decoded on the way through, so the writer is handed curves in
+        the vocabulary it keys by rather than the wire's."""
+        self.runtime.job = 7
+        writer = self.runtime.bake = FakeWriter()
+        self.runtime.client = FakeClient(
+            [
+                {
+                    "Event": {
+                        "BakeKeys": {
+                            "job": 7,
+                            "keys": [["Root", [4, 19]], [{"Bone": 1}, [4, 9, 19]]],
+                        }
+                    }
+                }
+            ]
+        )
+        self.runtime.drain()
+        self.assertEqual(
+            writer.keys,
+            {("root",): frozenset({4, 19}), ("bone", 1): frozenset({4, 9, 19})},
+        )
+
+    def test_a_key_set_for_another_job_is_not_adopted(self):
+        """A stale job's key set would reduce the wrong curves of this bake. Dropping it leaves
+        a dense bake, which is correct; adopting it would not be."""
+        self.runtime.job = 8
+        writer = self.runtime.bake = FakeWriter()
+        self.runtime.client = FakeClient(
+            [{"Event": {"BakeKeys": {"job": 7, "keys": [["Root", [4]]]}}}]
+        )
+        self.runtime.drain()
+        self.assertIsNone(writer.keys)
+
+    def test_a_key_set_with_no_bake_in_flight_is_dropped(self):
+        """Nothing to key, so nothing to do -- and in particular not an error: the event is
+        legitimate, it is this client's bake that is already over."""
+        self.runtime.job = 7
+        self.runtime.client = FakeClient(
+            [{"Event": {"BakeKeys": {"job": 7, "keys": [["Root", [4]]]}}}]
+        )
+        self.assertEqual(self.runtime.drain(), 1)
+        self.assertIsNone(self.runtime.last_error)
 
     def test_governor_and_progress_are_recorded(self):
         status = {"tier": "canonical", "ladder_step": 0, "over_budget": False}

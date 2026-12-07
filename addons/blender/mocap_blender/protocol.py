@@ -405,8 +405,31 @@ class Commands:
         start: int | None = None,
         end: int | None = None,
         step: int = 1,
+        reduce: Any = None,
     ) -> Any:
-        return {"Bake": {"take": take, "start": start, "end": end, "step": int(step)}}
+        """`Command::Bake`. `reduce` is `clip.reduce_options()` or `None` (`ADD-3`).
+
+        **Gated on `CAPABILITY_BAKE_REDUCE`** -- but only in the sense that asking a daemon
+        which does not advertise it buys nothing: `reduce` is an additive *field*, not a
+        command, so a daemon that predates it decodes the rest of the message and ignores the
+        key (serde skips unknown fields), and one that has the field but not the capability
+        bakes dense. Either way the poses arrive dense and the bake is correct; what a client
+        must not do is *assume* the key set is coming, because then it keys nothing. So the
+        field is only sent when the handshake advertised the name, and the writer treats a
+        missing key set as "key every frame" rather than as an error.
+
+        The key is sent as null when there is no reduction, like every other optional field
+        here -- `test_protocol.py`'s golden vectors carry both spellings, from `ciborium`.
+        """
+        return {
+            "Bake": {
+                "take": take,
+                "start": start,
+                "end": end,
+                "step": int(step),
+                "reduce": reduce,
+            }
+        }
 
     @staticmethod
     def describe_rig(skeleton_id: str, session: int | None = None) -> Any:

@@ -12,7 +12,7 @@ import os
 import bpy
 
 from .. import calibration as calibration_mod
-from .. import convert, faceit, protocol, rigmap
+from .. import clip, convert, faceit, protocol, rigmap
 from .. import daemon as daemon_mod
 from ..runtime import runtime
 from . import bake, properties
@@ -323,12 +323,26 @@ class MOCAP_OT_bake(bpy.types.Operator):
             # the refusal above has already ruled out for the case where one is coming.
             groups=runtime.groups,
         )
+        # Reduced keys when the daemon can answer for them, and only then (`ADD-3`): `reduce`
+        # is `mocap-retarget`'s algorithm and a fixed point, so the addon asks for the key set
+        # rather than computing a second one. A daemon that does not advertise `bake_reduce`
+        # is asked for nothing -- it would bake dense anyway, and a client that *assumed* the
+        # key set were coming would key nothing at all. No tolerance is offered in the panel:
+        # the house default (`clip.reduce_options`, 1 mm / 1 mrad / 1e-3 of a weight) is the
+        # one measured figure there is, and a slider with no measurement behind it is a
+        # setting an animator has to guess at.
+        reduce = (
+            clip.reduce_options()
+            if runtime.client.supports(protocol.CAPABILITY_BAKE_REDUCE)
+            else None
+        )
         runtime.client.request(
             protocol.Commands.bake(
                 settings.take_path,
                 start=settings.bake_start or None,
                 end=settings.bake_end or None,
                 step=settings.bake_step,
+                reduce=reduce,
             )
         )
         return {"FINISHED"}

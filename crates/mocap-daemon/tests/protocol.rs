@@ -549,7 +549,8 @@ fn retarget_and_bake_jobs_report_progress_and_results() {
             start: Some(4),
             end: Some(20),
             step: 4,
-            // The daemon does not advertise `bake_reduce`, so a bake is the dense stream.
+            // No reduction asked for, which is the dense stream and what every client that
+            // predates the field sends. The reduced bake is the test below.
             reduce: None,
         })
         .unwrap()
@@ -590,6 +591,91 @@ fn retarget_and_bake_jobs_report_progress_and_results() {
         _ => None,
     });
     assert!(matches!(outcome, JobOutcome::Failed { .. }));
+    d.shutdown();
+}
+
+/// `ADD-3` over a real socket: the capability, the key set, and the order they arrive in.
+///
+/// The ordering is the part only an end-to-end test can speak for, because it is a property of
+/// one connection's byte stream rather than of the job: a client allocates its curves from
+/// `Event::BakeKeys`, so the event has to be *read* before the first `Event::Pose`, not merely
+/// sent before it. Asserted by consuming the stream and refusing a pose until the keys have
+/// landed.
+///
+/// `write_take` turns one joint at a constant rate and holds the rest, so the reduction has a
+/// known shape: a constant-rate rotation is what a slerp chord reproduces exactly, and so is a
+/// hold, which is why 30 frames come back as a handful of keys: **168 keys against 1680 dense
+/// ones**, a tenth, measured here. The assertion is a bound rather than that figure, because it
+/// is the canonical solver's output on this fixture and not the fixture's own.
+#[test]
+fn a_reduced_bake_sends_its_key_set_over_the_socket() {
+    let src = tmp("reduced-src.take");
+    write_take(&src, 30);
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    assert!(
+        c.capabilities.iter().any(|s| s == capability::BAKE_REDUCE),
+        "{:?}",
+        c.capabilities
+    );
+    let Reply::JobStarted { job } = c
+        .request(Command::Bake {
+            take: src.display().to_string(),
+            start: None,
+            end: None,
+            step: 1,
+            reduce: Some(mocap_core::clip::ReduceOptions::default()),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    let mut keys: Option<Vec<(mocap_core::clip::Curve, Vec<u64>)>> = None;
+    let mut baked = vec![];
+    let outcome = wait_for(&mut c, Duration::from_secs(60), |e| match e {
+        Event::BakeKeys { job: j, keys: k } if j == job => {
+            assert!(keys.is_none(), "one key set per job");
+            assert!(baked.is_empty(), "the key set arrived after the poses did");
+            keys = Some(k);
+            None
+        }
+        Event::Pose { source, frame } if source == job => {
+            assert!(keys.is_some(), "a pose arrived before the key set");
+            baked.push(frame.frame_index);
+            None
+        }
+        Event::JobFinished { job: j, outcome } if j == job => Some(outcome),
+        _ => None,
+    });
+    assert_eq!(
+        outcome,
+        JobOutcome::Completed {
+            frames: 30,
+            output: None
+        }
+    );
+    // The stream itself is unchanged: a reduced bake is a dense bake plus a key set, so a
+    // client that ignores the event still receives every frame it asked for.
+    assert_eq!(baked, (0..30).collect::<Vec<u64>>());
+    let keys = keys.expect("a reduced bake sends its key set");
+    let rig = Rig::canonical();
+    assert_eq!(keys.len(), 1 + rig.len(), "one entry per curve of the clip");
+    let total: usize = keys.iter().map(|(_, f)| f.len()).sum();
+    let dense = keys.len() * baked.len();
+    assert!(
+        total * 4 < dense,
+        "{total} keys against {dense} dense ones is not a reduction"
+    );
+    // Every key names a frame the client was actually sent, in the take's own numbering, and
+    // the ends are always keys — both of which a client's curve allocation depends on.
+    for (curve, frames) in &keys {
+        assert!(
+            frames.iter().all(|f| baked.contains(f)),
+            "{curve:?}: {frames:?} names a frame this bake never delivered"
+        );
+        assert_eq!(frames.first(), Some(&0), "{curve:?}");
+        assert_eq!(frames.last(), Some(&29), "{curve:?}");
+    }
     d.shutdown();
 }
 
