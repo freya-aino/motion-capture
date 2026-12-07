@@ -49,10 +49,11 @@ See the port table in [roadmap](../../docs/roadmap.md).
 
 **Landed.** `ConvBlock`, `BottleneckBlock`, `C2f`, `Sppf` and `AttentionBlock` (in
 `mocap_nn::blocks`, re-exported from `layers`); `PyramidTransformer` and `LlLmAttention` (in
-`layers`, because they name `mocap_vision::posenc`); `PyramidTransformerHead` and the
-YOLOv8-style `Detection` (in `head`); `YoloBackbone` and `ConvNextV2` (in `backbone`,
-`convnext`); positional encodings as constant tables in `mocap_vision::posenc`. Shape contracts
-and a gradient-flow assertion for all of them are in `tests/layers.rs`.
+`layers`, because they name `mocap_vision::posenc`); `PyramidTransformerHead`, the YOLOv8-style
+`Detection` and the three M2 heads below — `SegmentationHead`, `SimccHead`, `SmplxHead` (all in
+`head`); `YoloBackbone` and `ConvNextV2` (in `backbone`, `convnext`); positional encodings as
+constant tables in `mocap_vision::posenc`. Shape contracts and a gradient-flow assertion for the
+blocks and the two box heads are in `tests/layers.rs`; the three M2 heads are in `tests/heads.rs`.
 
 **Not here.** The `VQVAE` for the motion/latent prior belongs in
 [mocap-nn](../mocap-nn/README.md), which already lists it as planned. The prior is consumed by the
@@ -61,6 +62,116 @@ mapper side (`mocap-rl`/`mocap-style` in the roadmap's port table), and the
 crate — which is exactly why the framework seam moved out of here in the first place. Nothing in
 a VQVAE names a `mocap-vision` or `mocap-train` type, so there is no reason for it to be the one
 shared network that lives on the extraction side.
+
+### The three M2 heads (`BURN-5`)
+Three heads, in `head` beside the two box heads, each built from the blocks that were already
+here. **No new primitive was written and no new dependency added**: the dynamic convolution of
+the segmentation head is a matmul, because a 1x1 convolution *is* a contraction over channels,
+and the two attention heads reuse `AttentionBlock` and `LlLmAttention`. `BURN-6`'s op list is
+untouched by this work except for one entry, noted below.
+
+Every width below is read out of the `mocap-vision` config that declares the head, and every
+slot order is the `mocap-core` topology the head claims to emit. Nothing here has seen data:
+what is asserted is the shapes, the slot layout, and that each head overfits a synthetic batch.
+
+**`SegmentationHead` — RTMDet-Ins-style instance masks (cascade step 2).** RTMDet-Ins separates
+*what* a mask is made of from *which* instance owns it: one shared mask-feature map per frame
+plus a per-instance **dynamic kernel** that is predicted rather than trained. The port keeps
+that. The stride-8 map becomes `MASK_FEATURE_CHANNELS = 8` mask features (resolution is what a
+mask wants); the stride-32 map becomes one slot vector per instance (context is what a kernel
+wants), pooled to 1x1 exactly as `PyramidTransformerHead`'s initial predictor is. A slot is
+`instance_slot_values() = 102` numbers: `mask_kernel_values() = 97` of dynamic kernel, 4 of box
+and 1 of score. The 97 is two 1x1 convolutions with biases over `8 + 2` channels through a
+hidden 8 — the 2 are RTMDet-Ins's coordinates relative to *that instance's own* predicted
+centre, which is what lets one shared feature map serve eight instances. Boxes go through
+`BoxParam::CenterSize`, the detector's own parameterisation, so they are in `[0, 1]` and ordered
+by construction; scores and masks are logits, because a loss wants the logit.
+`SegmentationConfig`'s validation says "the mask head upsamples by 2, so the mask side must be
+even", so the head predicts at `mask_size / 2` and ends in one bilinear x2 — that rule is about
+this upsample. `interval_frames` is the cascade's business, not a head's. The head takes the pyramid triple
+every other head here takes but uses only its ends, which the type documents.
+
+**`SimccHead` — RTMW-style coordinate classification (cascade step 4).** RTMPose and RTMW
+neither regress a coordinate nor decode a heatmap: each keypoint gets one **classification over
+bins per axis**. The port is a 1x1 convolution to one channel per keypoint, each keypoint's
+flattened map embedded to a token, one attention block over the keypoint tokens, and one linear
+per axis to the bins; the output is `[B, keypoints, axes, bins]` logits. `SimccConfig` takes the
+keypoint count, the order and the axis count from the declared `OutputContract`s, so the 144
+slots of the default cascade are canonical55 then hand21 then face68, in that order, and
+`slot_ranges()` is what a consumer maps a slot back through.
+
+Two deviations, both stated rather than hidden. **The token mixer is `AttentionBlock`, not a
+gated attention unit**: RTMPose's GAU does not exist in this workspace and writing one would be
+a new primitive for a difference in the mixer, not in the head's contract. And **`mocap-vision`
+declares no bin count** — a coordinate-classification head needs one and no stage or cascade
+config has a field for it, so `SimccConfig::bins` is the head's own, derived from the pixel
+extent the head sees and `SIMCC_SPLIT = 2.0` (RTMPose's `simcc_split_ratio`):
+`from_cascade` reads the RoI's extent (`roi.output_size * roi.stride`, 224 px, so 448 bins) and
+`from_refine` the crop's (`crop_size`, 256 px, so 512). That is a gap in the declarative layer
+rather than a decision this crate wanted to own; see the open questions.
+
+**`SmplxHead` — Multi-HMR-style SMPL-X (cascade step 3).** Multi-HMR's human perception head is
+one **query token per person** cross-attending the backbone's tokens and then an MLP to the body
+parameters: no per-joint heatmap, no iterative regressor. The port is that shape over one
+instance's RoI patch, with `LlLmAttention` as the cross-attention — it is already
+query-to-memory attention with positional tables on both sides, which is exactly what this head
+needs. Widths are `SmplxHeadConfig::values()`: `3 * SMPLX_JOINTS` pose values, `shape_coeffs`,
+`expression_coeffs` and a 3-vector camera when asked — 188 at the default — and `split()` cuts
+them in that order into `[I, 55, 3]` axis-angle plus the coefficient blocks, omitting the ones
+the config switches off rather than emitting a zero-width tensor. The 55 pose rows are SMPL-X
+joint order, which is the Canonical Rig's deform-bone count, and `canonical_bone` names every
+one of them.
+
+Two deviations again. Multi-HMR's query comes from a **detection score map**, which does not
+exist at this seam — step 2 supplies the instance and step 3 gets a patch — so the query is the
+patch's own pooled summary. And the patch arrives **already aligned**: `RoIAlign` is not in this
+crate, it is `BURN-6`, so the head takes the RoI patch as its input rather than cutting it. That
+op now has a named consumer, which it did not have when `BURN-6` was written.
+
+**Measured: three overfits, with the untrained figure beside each.** `tests/heads.rs`, on `flex`,
+Adam, a synthetic **feature map** rather than an image in every case — the head is what is
+under assertion, and backbone-through-head learning is already asserted by
+`detector_overfits_four_rectangles`. Each test prints the quantity it is about before and after
+training and asserts on the ratio, because `mocap-nn`'s `RL-10` work found a convergence
+assertion that proved nothing: a small initialisation gain had left the untrained model already
+at the target.
+
+| head | task | loss | the quantity that matters |
+| --- | --- | --- | --- |
+| `SegmentationHead` | two rectangle instances per sample, two samples, 300 steps at lr 3e-3 | 0.85288894 -> **0.00088540395** | mask IoU 0.31363636 -> **1** (exactly: every thresholded pixel of a 14x14 mask), box error 0.23519152 -> **0.0006863368** |
+| `SimccHead` | a 21-keypoint hand that translates, four samples, 400 steps at lr 5e-3 | 3.6397066 -> **1.8244674** | decoded coordinate error 0.32530713 -> **0.007848422**, against a 32-bin argmax floor of 0.016129032 |
+| `SmplxHead` | four instances, a fixed random 174-value parameter vector each, 400 steps at lr 5e-3 | 0.49239618 -> **0.00993673** | the loss *is* the mean absolute parameter error; the targets average 0.4922436 in magnitude, which is what the untrained head's error equals |
+
+The keypoint loss plateaus at 1.8244674 rather than near zero and that is the result, not a
+failure: the cross-entropy of a distribution against itself is that distribution's own entropy,
+and for the Gaussian label at `sigma = 1.5` bins the continuous form
+`0.5 * ln(2 * pi * e * sigma^2)` is **1.8244036**. The measured plateau sits 6.4e-5 above it,
+which is the label being sampled onto bins and renormalised rather than integrated — the two
+numbers are not the same quantity and the spread between them is the discretisation. The test
+computes the continuous figure and asserts the loss comes within 1% of it, so it does not depend
+on that gap either way; what reaching the floor says is that the predicted distribution *is* the
+target rather than merely nearer it — a sharper claim than a decrease. The decoded error beating the stated
+bin floor is arithmetic, not luck: the floor is the worst case of a correct bin and the figure
+is a mean.
+
+**How the non-vacuity was checked**, rather than argued: the three overfit tests were re-run
+with the learning rate set to 0, and each failed. First on "the loss did not descend"; with that
+assertion removed as well, each then failed on its own quality figure — mask IoU
+`0.31363636 -> 0.31363636`, decoded error `0.32530713 -> 0.32530713`, parameter error
+`0.49239618 -> 0.49239618`. So no head's assertion rests on where its initialisation happened to
+start. The SMPL-X test also asserts that the untrained error *equals* the targets' mean
+magnitude to within 0.05, which pins down that the MLP's `output_gain = 0.01` start is near zero
+and that the targets are not.
+
+**Does not.** No head has seen data, none is wired into a backbone or a `TrainBackend`, and no
+loss of any of them is in `trainer`. Specifically: nothing trains them through `fit`, because
+`mocap_data::Batch` carries images, boxes and keypoints and has no field for a mask or a SMPL-X
+parameter vector; the segmentation head is never asked to match an instance
+to a target, because instance assignment is a matching problem and the synthetic batch is
+slot-ordered by construction; the keypoint head has no flip augmentation path through it; the
+SMPL-X head's parameters are never passed through a body model, because there is no SMPL-X model
+or weights here (`mocap_vision::smplx` is a name table, and says so); and no head has been run
+on a GPU, so the usual rule holds — no throughput, memory or cross-backend figure is claimed.
 
 ## Losses and optimisation
 - Box: Wise-IoU / EIoU family (port `IouLoss`), L1 on keypoints with residual supervision at every refinement stage. Oracle: `mocap_train::loss`; tensor version: `mocap_burn::iou` (tested for equality, including SIoU only in the oracle).
@@ -296,8 +407,9 @@ the final stage (`detection_loss` over four copies of it is `0.0` and its IoU `1
 real four stages it is positive, because the coarser stages are pulled towards the teacher's
 final answer just as they are pulled towards a ground-truth box. **There is no temperature**:
 temperature flattens a distribution, and these soft targets are four regressed coordinates, not
-class logits. When a classification head exists (`BURN-5`) temperature belongs on its logits and
-nowhere else.
+class logits. A classification head now exists — `SimccHead`'s per-axis bin logits are the
+crate's first — and temperature belongs on those and nowhere else; nothing distils through them
+yet, because `distill` is written against the detector's four refinement stages.
 
 **The mixing rule is convex.** `teacher_weight` is *relative*, so with `w = tw / (1 + tw)` the box
 terms are `(1 - w) * hard + w * soft_target_scale * soft`: the loss keeps the scale of a plain
@@ -381,6 +493,11 @@ because most of them need a device and a trained-for-a-few-steps model:
   five seconds.
 - `checkpoint.rs` — the BatchNorm round trip and its failure mode.
 - `convnext.rs` — the weight loader and the parity harness (parity itself skips).
+- `heads.rs` — the three M2 heads: that each one's shapes are the ones its `mocap-vision`
+  config declares, that `SimccHead`'s slots are the declared topologies in count and order and
+  that `SmplxHead`'s pose rows are the canonical deform bones, that each refuses a config the
+  declarative layer refuses, and the three overfits above. Around five seconds, which is why the
+  heads are fed synthetic feature maps rather than images.
 - `fold.rs` — which blocks fold and which are copied, that a folded detector reproduces the
   unfolded one, the byte round trip, the f16/int8 deviations, that folding the training
   module bakes different numbers, and activation quantisation: that the calibration pass visits
@@ -406,12 +523,16 @@ criterion is asserted by a test, not when the code exists.
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
 | `BURN-7` | **A real int8 kernel.** Activation ranges are applied as int8 storage with f32 arithmetic, because `flex` has no int8 convolution: the deviation of a true int8 kernel (which differs only in accumulation precision) and the speed and memory a Live tier would gain are unmeasured. | An int8 convolution path runs the folded model on `wgpu` or in an engine, and its deviation from the f32 folded model and its footprint are measured beside the figures `Inference` records. | GPU / engine | P4 |
-| `BURN-5` | **The heads M2 needs**: RTMDet-Ins-style segmentation, RTMW-style keypoint (coordinate classification) and Multi-HMR-style SMPL-X. Only the face-box detector exists. | Each head's shapes match the `mocap-vision` config that declares it and the `mocap-core` topology it claims to emit; each overfits a synthetic batch, which is the only correctness claim available without data. | — | P3/P4 |
 | `BURN-4` | **ViT support**: attention over large token counts, positional embeddings, the inference path the DINOv3 candidates need. | A ViT block runs on `flex` with shapes matching the candidate config; measurement waits on a GPU. | GPU (for measurement) | P4 |
 | `BURN-3` | **Golden-tensor parity against PyTorch.** The harness exists and skips: no PyTorch environment, no network for weights. | Goldens produced by `tools/export_timm.py` are committed as test assets and the harness stops skipping; until then it stays self-consistent and says so. | PyTorch env | P4 |
-| `BURN-6` | **Op coverage**: depthwise conv, LayerNorm, GELU, GRN, RoIAlign — and the deformable-attention spike. | Each op asserted on `flex`, then agreed across backends; the spike is a GPU question and stays one. | GPU | P4 |
+| `BURN-6` | **Op coverage**: depthwise conv, LayerNorm, GELU, GRN, RoIAlign — and the deformable-attention spike. RoIAlign now has a named consumer: `SmplxHead` takes an RoI patch it cannot cut. | Each op asserted on `flex`, then agreed across backends; the spike is a GPU question and stays one. | GPU | P4 |
 | — | **The M1 gates**: throughput against the PyTorch baseline, cross-backend numeric agreement, the VRAM report. | No CPU stand-in exists; they are the GPU track's first measurements after `NN-2`. | GPU | P4 |
 
 ## Open questions
+- **Where does the coordinate-classification bin count belong?** `mocap-vision` declares the
+  keypoint head's sets, order and dimensionality but has no field for its bins, so `SimccHead`
+  derives them from the RoI or crop extent and `SIMCC_SPLIT`. That is a shape a config ought to
+  validate eagerly, like every other shape in that crate, and it is a `mocap-vision` question
+  rather than this crate's: an added field would make `SimccConfig::from_cascade` read it instead.
 - Is converting through safetensors enough for all chosen backbones, or will some need ONNX import?
 - Does Burn's wgpu backend support all ops needed (deformable attention is on the reading list)? Spike in M1, blocked on a machine with a Vulkan driver.

@@ -18,7 +18,9 @@ pub enum BoxParam {
 }
 
 impl BoxParam {
-    fn apply(self, x: Tensor<3>) -> Tensor<3> {
+    /// Applies the parameterisation to a head's raw `[B, slots, 4]` output. Public because
+    /// [`crate::head::SegmentationHead`] emits boxes too and reads them the same way.
+    pub fn apply(self, x: Tensor<3>) -> Tensor<3> {
         match self {
             BoxParam::Raw => x,
             BoxParam::CenterSize => {
