@@ -163,5 +163,104 @@ class MathutilsOrder(unittest.TestCase):
             self.assertAlmostEqual(x, y, places=6)
 
 
+def world_matrix(position, basis):
+    """A 4x4 world matrix as `mathutils.Matrix` indexes one: `m[row][col]`.
+
+    `basis` is the three local axes as *columns*, which is what a rotation matrix is, so column
+    2 is the camera's local +Z in world space.
+    """
+    return [
+        [basis[0][0], basis[1][0], basis[2][0], position[0]],
+        [basis[0][1], basis[1][1], basis[2][1], position[1]],
+        [basis[0][2], basis[1][2], basis[2][2], position[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+class TheStagingCamera(unittest.TestCase):
+    """`ADD-11`: the scene camera's geometry, converted once (`CORE-6`'s `CameraView`)."""
+
+    def test_an_unrotated_camera_looks_along_the_daemons_minus_y(self):
+        """A Blender camera looks down its local -Z, which is the daemon's -Y when unrotated.
+
+        So a camera dropped into a scene and not turned is looking at the floor, and the
+        look-at point has to be *below* it rather than in front of it: that is the whole content
+        of the axis rule for this field, and getting it backwards is the silent failure.
+        """
+        identity = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        position, look_at = convert.camera_position_and_look_at(
+            world_matrix((0.0, 0.0, 2.0), identity)
+        )
+        self.assertEqual(position, (0.0, 2.0, 0.0))
+        self.assertEqual(look_at, (0.0, 1.0, 0.0))
+
+    def test_a_camera_turned_to_face_the_origin_aims_at_it(self):
+        """Blender's own default: at (0, -4, 1.5), rotated 90 degrees about X, so -Z is +Y."""
+        basis = ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, -1.0, 0.0))
+        position, look_at = convert.camera_position_and_look_at(
+            world_matrix((0.0, -4.0, 1.5), basis)
+        )
+        self.assertEqual(position, (0.0, 1.5, 4.0))
+        # One metre nearer the subject along +Y Blender, which is the daemon's -Z.
+        self.assertEqual(look_at, (0.0, 1.5, 3.0))
+        self.assertAlmostEqual(
+            sum((a - b) ** 2 for a, b in zip(position, look_at)) ** 0.5,
+            convert.LOOK_AT_DISTANCE_M,
+            places=9,
+        )
+
+    def test_a_scaled_camera_object_still_aims_one_metre_away(self):
+        """`distance` means metres along the view axis, not metres times the object's scale."""
+        basis = ((3.0, 0.0, 0.0), (0.0, 3.0, 0.0), (0.0, 0.0, 3.0))
+        position, look_at = convert.camera_position_and_look_at(
+            world_matrix((0.0, 0.0, 2.0), basis)
+        )
+        self.assertAlmostEqual(
+            sum((a - b) ** 2 for a, b in zip(position, look_at)) ** 0.5, 1.0, places=9
+        )
+
+    def test_the_unit_scale_applies_to_the_look_at_distance_too(self):
+        """A centimetre scene: the look-at point is still one *metre* along the view axis."""
+        identity = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        position, look_at = convert.camera_position_and_look_at(
+            world_matrix((0.0, 0.0, 200.0), identity), 0.01
+        )
+        self.assertAlmostEqual(position[1], 2.0, places=9)
+        self.assertAlmostEqual(look_at[1], 1.0, places=9)
+
+    def test_a_degenerate_basis_still_gives_two_distinct_points(self):
+        """Coincident points are the one pair that leaves the view direction undefined."""
+        flat = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        position, look_at = convert.camera_position_and_look_at(
+            world_matrix((1.0, 2.0, 3.0), flat)
+        )
+        self.assertNotEqual(position, look_at)
+
+    def test_the_sensor_is_the_horizontal_fit_and_not_blenders_sensor_width(self):
+        """Blender's default is a 36 mm horizontal fit, and the other two cases are not."""
+        self.assertEqual(convert.horizontal_sensor_mm("HORIZONTAL", 36.0, 24.0, 1920, 1080), 36.0)
+        self.assertEqual(convert.horizontal_sensor_mm("AUTO", 36.0, 24.0, 1920, 1080), 36.0)
+        # A vertical fit: 24 mm across the height, so 24 * 16/9 across the width.
+        self.assertAlmostEqual(
+            convert.horizontal_sensor_mm("VERTICAL", 36.0, 24.0, 1920, 1080),
+            24.0 * 1920 / 1080,
+            places=9,
+        )
+        # `AUTO` fits the larger dimension, so a portrait render fits the sensor vertically.
+        self.assertAlmostEqual(
+            convert.horizontal_sensor_mm("AUTO", 36.0, 24.0, 1080, 1920),
+            36.0 * 1080 / 1920,
+            places=9,
+        )
+        # A square render: `AUTO` is the horizontal fit, which is also the no-render default.
+        self.assertEqual(convert.horizontal_sensor_mm("AUTO", 36.0, 24.0, 512, 512), 36.0)
+        self.assertEqual(convert.horizontal_sensor_mm("AUTO", 36.0, 24.0), 36.0)
+
+    def test_a_render_with_no_size_falls_back_to_the_sensor_width(self):
+        """Not an error: a non-positive dimension is no aspect ratio, and 36 mm is the value
+        Blender would have used for the default fit."""
+        self.assertEqual(convert.horizontal_sensor_mm("AUTO", 36.0, 24.0, 0, 1080), 36.0)
+
+
 if __name__ == "__main__":
     unittest.main()

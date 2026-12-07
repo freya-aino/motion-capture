@@ -30,22 +30,82 @@ def _tcp(settings):
     return (settings.tcp_host, settings.tcp_port)
 
 
-def _style(settings):
+def scene_camera_view(camera, scene):
+    """`protocol::CameraView` for a Blender scene camera, or `None` for one that is not a view.
+
+    This is `ADD-11`: the scene camera staged nothing while `protocol.style` had no `view`
+    argument, and `CORE-6` plus `DMN-14` had already made the geometry sendable. What travels is
+    the camera's **position, look-at point and lens**, converted once -- positions through
+    `convert`, which is this addon's one home for the Y-up/Z-up and unit rule, and the sensor
+    through `convert.horizontal_sensor_mm`, because Blender's `sensor_fit` and the protocol's
+    "horizontal fit" are two conventions and not one.
+
+    The look-at point is one metre (`convert.LOOK_AT_DISTANCE_M`) along the camera's own -Z,
+    which is where a Blender camera looks; `convert.camera_position_and_look_at` is that step,
+    and it is in `convert` because it is the axis and unit rule applied to two points.
+
+    `None` -- **abstain rather than invent** -- for:
+
+    * an object that is not a camera, which the pointer property cannot rule out;
+    * a camera that is not ``PERSP``. An orthographic or panoramic camera has no focal length
+      that means a field of view, and `CameraView::horizontal_fov` reads a non-positive focal
+      length as "no field of view"; sending `ortho_scale` as millimetres would be a number the
+      daemon would believe.
+
+    The daemon then has no geometry for that camera and falls back to the name, which is the
+    same abstention `mocap_daemon::camera` makes for a camera with no projection.
+    """
+    if camera is None or getattr(camera, "type", None) != "CAMERA":
+        return None
+    data = getattr(camera, "data", None)
+    if data is None or getattr(data, "type", "PERSP") != "PERSP":
+        return None
+    unit_scale = scene.unit_settings.scale_length
+    position, look_at = convert.camera_position_and_look_at(camera.matrix_world, unit_scale)
+    render = scene.render
+    return protocol.camera_view(
+        position=position,
+        target=look_at,
+        focal_length_mm=data.lens,
+        sensor_width_mm=convert.horizontal_sensor_mm(
+            data.sensor_fit,
+            data.sensor_width,
+            data.sensor_height,
+            render.resolution_x * render.pixel_aspect_x,
+            render.resolution_y * render.pixel_aspect_y,
+        ),
+    )
+
+
+def _style(context):
     """`protocol::Style` from the Style panel.
 
-    The camera is a **name**, which is all `Style` carries. A camera from the pushed calibration
-    wins, because that is the only name the daemon can resolve (`DMN-6`); a scene camera's name
-    is sent when there is nothing else, and the daemon abstains from staging rather than
-    inventing a view for a camera it cannot find (`CORE-6`).
+    Two kinds of camera, and the message carries whichever one the user chose rather than both.
+
+    * A **calibration camera** is a *name*, resolved against the session's pushed `Calibration`
+      (`DMN-6`), and it wins: it is the user's explicit choice and the only camera with frames
+      behind it. **No `view` goes with it**, because the daemon prefers geometry over a name
+      (`DMN-14`), so sending both would silently stage for the scene camera instead of the
+      camera that was picked.
+    * A **scene camera** has no `camera_id` in any calibration, so its name resolves to nothing
+      -- which is why `ADD-11` sends its geometry as `Style::view`. The name still travels, as
+      the name to show a user, which is what `Style::camera` is for once geometry is present.
+
+    Neither set means no camera-referenced staging, and the daemon abstains rather than inventing
+    a view.
     """
-    camera = settings.style_camera_name or None
-    if camera is None and settings.style_camera:
-        camera = settings.style_camera.name
+    settings = _settings(context)
+    name = settings.style_camera_name or None
+    view = None
+    if name is None and settings.style_camera:
+        name = settings.style_camera.name
+        view = scene_camera_view(settings.style_camera, context.scene)
     return protocol.style(
         s=settings.style_s,
         text=settings.style_text or None,
-        camera=camera,
+        camera=name,
         squash_stretch=settings.squash_stretch,
+        view=view,
     )
 
 
@@ -156,6 +216,9 @@ class MOCAP_OT_create_session(bpy.types.Operator):
                     engine_rate_hz=(
                         settings.engine_rate_hz if settings.mode == protocol.Mode.LIVE else None
                     ),
+                    # The proportion fit, when the user asked for it (`ADD-2`). `None`
+                    # otherwise, which is every session before this one: canonical poses.
+                    target=properties.session_target(context),
                 )
             )
         )
@@ -243,7 +306,7 @@ class MOCAP_OT_set_style(bpy.types.Operator):
             self.report({"ERROR"}, "no session")
             return {"CANCELLED"}
         runtime.client.request(
-            protocol.Commands.set_style(runtime.session, _style(_settings(context)))
+            protocol.Commands.set_style(runtime.session, _style(context))
         )
         return {"FINISHED"}
 

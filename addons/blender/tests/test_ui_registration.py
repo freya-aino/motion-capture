@@ -99,7 +99,7 @@ class Registration(unittest.TestCase):
         names = [c.__name__ for c in ui.CLASSES]
         self.assertIn("MocapSettings", names)
         self.assertEqual(sum(1 for n in names if n.startswith("MOCAP_OT_")), 20)
-        self.assertEqual(sum(1 for n in names if n.startswith("MOCAP_PT_")), 13)
+        self.assertEqual(sum(1 for n in names if n.startswith("MOCAP_PT_")), 14)
         self.assertIn("MocapPreferences", names)
         self.addon.unregister()
 
@@ -130,6 +130,7 @@ class Registration(unittest.TestCase):
                 "Import",
                 "Character setup",
                 "Conformance",
+                "Proportions",
                 "Deformation channels",
                 "Style",
                 "Bake",

@@ -19,8 +19,10 @@ import bpy
 
 from .. import client as client_mod
 from .. import daemon as daemon_mod
+from .. import proportions as proportions_mod
 from .. import protocol
 from .. import rigmap
+from ..runtime import runtime
 from . import bake
 
 __all__ = [
@@ -34,6 +36,8 @@ __all__ = [
     "bone_overrides",
     "bone_names",
     "channel_targets",
+    "proportion_fit",
+    "session_target",
     "CLASSES",
 ]
 
@@ -230,6 +234,16 @@ class MocapSettings(bpy.types.PropertyGroup):
         ),
         default=False,
     )
+    send_proportions: bpy.props.BoolProperty(
+        name="Send fitted proportions",
+        description=(
+            "Create the session with a target character carrying the proportion fit "
+            "(SessionOptions::target). Off by default for the same reason the bone map is: a "
+            "session driving a fitted character describes a rig of its own, and which bones of "
+            "a Rigify rig mocap should drive is still undecided (ADD-6)"
+        ),
+        default=False,
+    )
     deform_channels: bpy.props.CollectionProperty(type=MocapDeformChannel)
     show_mapped_joints: bpy.props.BoolProperty(
         name="Show mapped joints",
@@ -375,6 +389,59 @@ def bone_names(settings):
         return None
     mapping = rigmap.map_bones(list(armature.data.bones.keys()), bone_overrides(settings))
     return [name or "" for name in mapping.by_index]
+
+
+def proportion_fit(context):
+    """The proportion fit for this scene's character, or `None` with nothing to fit (`ADD-2`).
+
+    Both measurements, in one place. The **rig's** side is `runtime.rig` -- the description the
+    daemon answered, whose `RigJoint.rest` is `CORE-12`'s rest geometry -- and the
+    **character's** side is `armature.data.bones`, whose own head, tail and length this scene
+    carries. `proportions.fit` is the comparison and this function is only the two arguments.
+
+    `None` is returned for each of the honest absences, and they are different absences: no
+    armature, an object that is not one, no description yet, or a description with no geometry
+    (a daemon predating `CORE-12`). `proportions.fit` makes the last call itself, so there is
+    one place that decides "can I fit?" rather than two.
+
+    **The joint-to-bone answer is the bone map's, keyed by name.** `map_bones` is called with no
+    `rig`, exactly as every other caller in this package does, so the map is against
+    `rigmap.CANONICAL_NAMES`; the fit then looks each *described* joint's name up in it. That
+    works because the map is keyed by joint name throughout, and it is why a fit needs no change
+    to the UI's bone matching -- threading `runtime.rig` into `map_bones` is `ADD-10` and is not
+    decided here. Named consequence: a session whose character **renamed** its joints
+    (`CORE-10`) has joint names the canonical map has no entry for, so its groups are reported
+    *not fitted* rather than fitted against the wrong bones. The fit a user makes is against the
+    daemon's own rig, which the addon describes on connect and which spells the canonical names.
+    """
+    settings = context.scene.mocap
+    armature = settings.target_armature
+    if armature is None or armature.type != "ARMATURE":
+        return None
+    bones = list(armature.data.bones)
+    mapping = rigmap.map_bones([bone.name for bone in bones], bone_overrides(settings))
+    return proportions_mod.fit(
+        runtime.rig,
+        mapping.matched,
+        proportions_mod.measure(bones, context.scene.unit_settings.scale_length),
+        character=armature.name,
+    )
+
+
+def session_target(context):
+    """`SessionOptions::target` for a new session: the fit, or `None` (`ADD-2`, `CORE-10`).
+
+    `None` -- the default -- means the session's poses stay canonical, which is what every
+    session before this one asked for. A target is only built when the user turned
+    `send_proportions` on *and* there is a fit with at least one measured group, because a
+    `TargetCharacter` whose proportions are all 1.0 renames the session's skeleton for no
+    change: the poses would arrive under the armature's name claiming a character nothing was
+    measured for.
+    """
+    if not context.scene.mocap.send_proportions:
+        return None
+    fit = proportion_fit(context)
+    return fit.target() if fit is not None and fit.fitted else None
 
 
 def channel_targets(settings) -> dict:

@@ -112,6 +112,10 @@ class ExternallyTagged(unittest.TestCase):
         options = protocol.session_options("live", protocol.source_push())
         self.assertIsNone(options["tier"])
         self.assertIsNone(options["engine_rate_hz"])
+        # `CORE-10`'s target and `CORE-6`'s view are the two newest of these, and they are sent
+        # as nulls like the rest rather than dropped, so there is one spelling per field.
+        self.assertIsNone(options["target"])
+        self.assertIsNone(protocol.style()["view"])
         bake = protocol.Commands.bake("a.take")["Bake"]
         self.assertEqual((bake["start"], bake["end"], bake["step"]), (None, None, 1))
         # `reduce` has `#[serde(default)]`, so it is the one optional field the key *could* be
@@ -121,7 +125,15 @@ class ExternallyTagged(unittest.TestCase):
     def test_style_defaults_match_the_rust_default(self):
         self.assertEqual(
             protocol.style(),
-            {"s": 0.0, "text": None, "camera": None, "squash_stretch": False},
+            {
+                "s": 0.0,
+                "text": None,
+                "camera": None,
+                # `CORE-6`'s `Style::view`, whose `Default` is `None` like the other two
+                # `Option`s: no camera-referenced staging, and the daemon abstains.
+                "view": None,
+                "squash_stretch": False,
+            },
         )
 
     def test_source_specs(self):
@@ -505,6 +517,76 @@ class CiboriumGoldenBytes(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(cbor.loads(bytes.fromhex(encoded)), expected)
 
+    #: Fields the Rust types have gained **since** a vector above was captured, as
+    #: ``name -> (path into the decoded structure, {field: value})``.
+    #:
+    #: A vector is a recording of `ciborium` encoding the type *as it was*, and the types grew:
+    #: `CORE-10` added `SessionOptions::target` and `CORE-6` added `Style::view`, both
+    #: `#[serde(default)] Option<T>`. So the bytes still decode into today's Rust types -- which
+    #: is the property the vectors exist for and which `test_decoding_ciborium_bytes_gives_our_structures`
+    #: still asserts unchanged -- while this client, which sends every optional key as an
+    #: explicit null, now builds one key more.
+    #:
+    #: Stating the difference is the honest option rather than editing the bytes: a vector is
+    #: only worth anything because `ciborium` produced it, and this workspace cannot produce a
+    #: new one (the generator copied `protocol.rs` verbatim, because `mocap-core`'s workspace
+    #: dependency inheritance makes it unusable as a path dependency from outside). What stands
+    #: in for a re-capture is the real daemon decoding the real command --
+    #: `test_daemon_launch.py`'s `RealDaemon`, which creates a session with a `target` and sets a
+    #: style with a `view`.
+    SINCE = {
+        "create_session_push_live": (
+            ("Request", "command", "CreateSession"),
+            {"target": None},
+        ),
+        "create_session_take_transfer": (
+            ("Request", "command", "CreateSession"),
+            {"target": None},
+        ),
+        "set_style": (("Request", "command", "SetStyle", "style"), {"view": None}),
+    }
+
+    def _with_later_fields(self, name):
+        """`GOLDEN[name]`'s structure, plus the fields the Rust type gained since: `SINCE`."""
+        import copy
+
+        expected = copy.deepcopy(self.GOLDEN[name][1])
+        if name not in self.SINCE:
+            return expected
+        path, fields = self.SINCE[name]
+        where = expected
+        for key in path:
+            where = where[key]
+        where.update(fields)
+        return expected
+
+    def test_a_vector_that_predates_a_field_still_decodes_into_the_builders_shape(self):
+        """`SINCE` is a difference in *keys only*: the values the vector carries are untouched.
+
+        The point of saying so is that a vector's bytes stay evidence. If a later field's
+        default were anything but the absence `serde` reads a missing key as, adding it here
+        would be a claim about the bytes rather than about the type, and this is the assertion
+        that catches that: every value in the vector survives into the shape the builder is
+        compared against.
+        """
+        for name in self.SINCE:
+            with self.subTest(name=name):
+                vector = self.GOLDEN[name][1]
+                grown = self._with_later_fields(name)
+                self.assertNotEqual(vector, grown, "nothing was added")
+                path, fields = self.SINCE[name]
+                for key, value in fields.items():
+                    self.assertIsNone(value, f"{name}.{key} is an absent Option, not a value")
+                where = grown
+                for key in path:
+                    where = where[key]
+                for key in fields:
+                    self.assertNotIn(
+                        key, self.GOLDEN[name][1], "the vector already carried the field"
+                    )
+                    del where[key]
+                self.assertEqual(grown, vector, "a value, not just a key, was changed")
+
     def test_our_builders_produce_those_structures(self):
         built = {
             "hello": protocol.hello("mocap-blender"),
@@ -548,7 +630,7 @@ class CiboriumGoldenBytes(unittest.TestCase):
         }
         for name, value in built.items():
             with self.subTest(name=name):
-                self.assertEqual(value, self.GOLDEN[name][1])
+                self.assertEqual(value, self._with_later_fields(name))
 
     def test_byte_equality_holds_wherever_no_float_is_involved(self):
         from mocap_blender import cbor

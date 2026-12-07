@@ -22,6 +22,7 @@ rule has.
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import signal
@@ -38,7 +39,8 @@ from pathlib import Path
 import blender_env
 import waiting
 from mocap_blender import client as client_mod
-from mocap_blender import clip, daemon, protocol, rigmap
+from mocap_blender import calibration as calibration_mod
+from mocap_blender import clip, daemon, proportions, protocol, rigmap
 from mocap_blender import runtime as runtime_mod
 from mocap_blender.runtime import Runtime
 
@@ -290,6 +292,22 @@ class RealDaemon(unittest.TestCase):
         c.wait_until_connected(timeout=timeout)
         self.assertTrue(c.connected, c.error)
         return c
+
+    def toeless_session(self, c: client_mod.DaemonClient) -> int:
+        """A session driving `RIG-5`'s toe-less character: 53 joints for a canonical 55.
+
+        Built with `protocol.target_character`, which is the addon's own builder, so the three
+        tests that need a 53-joint description also hold that builder's field set to what the
+        real `TargetCharacter` -- `#[serde(deny_unknown_fields)]` -- actually accepts.
+        """
+        options = protocol.session_options(
+            mode=protocol.Mode.LIVE,
+            source=protocol.source_push(),
+            target=protocol.target_character("toeless", drop=["toe_l", "toe_r"]),
+        )
+        return c.call(protocol.Commands.create_session(options), timeout=30.0)[
+            "SessionCreated"
+        ]["session"]
 
     # -- the launch ------------------------------------------------------------------
 
@@ -548,30 +566,13 @@ class RealDaemon(unittest.TestCase):
 
         `SessionOptions::target` is how a session names a character of its own, and a character
         that drops `toe_l`/`toe_r` is `RIG-5`'s toe-less profile reached through the protocol:
-        53 joints for a rig whose canonical form has 55. The target is built as a literal here
-        because the addon has no `TargetCharacter` builder yet -- character setup does not
-        collect one (`ADD-2`) -- so what is under test is the *description*, not the sending.
+        53 joints for a rig whose canonical form has 55. What is under test here is the
+        *description*; the sending is `a_fit_the_addon_computed...` below, which is where
+        `protocol.target_character` is the thing being checked rather than the vehicle.
         """
         self.serve()
         c = self.connected()
-        target = {
-            "schema": 1,
-            "name": "toeless",
-            "drop": ["toe_l", "toe_r"],
-            "insert": [],
-            "proportions": {"scale": 1.0, "group": {}},
-            "names": {},
-            "mapping": {},
-        }
-        options = dict(
-            protocol.session_options(
-                mode=protocol.Mode.LIVE, source=protocol.source_push()
-            ),
-            target=target,
-        )
-        session = c.call(protocol.Commands.create_session(options), timeout=30.0)[
-            "SessionCreated"
-        ]["session"]
+        session = self.toeless_session(c)
 
         rig = c.describe_rig("toeless", session=session, timeout=30.0)
         self.assertEqual(rig.skeleton_id, "toeless")
@@ -601,24 +602,7 @@ class RealDaemon(unittest.TestCase):
         """
         self.serve()
         c = self.connected()
-        target = {
-            "schema": 1,
-            "name": "toeless",
-            "drop": ["toe_l", "toe_r"],
-            "insert": [],
-            "proportions": {"scale": 1.0, "group": {}},
-            "names": {},
-            "mapping": {},
-        }
-        options = dict(
-            protocol.session_options(
-                mode=protocol.Mode.LIVE, source=protocol.source_push()
-            ),
-            target=target,
-        )
-        session = c.call(protocol.Commands.create_session(options), timeout=30.0)[
-            "SessionCreated"
-        ]["session"]
+        session = self.toeless_session(c)
         rig = c.describe_rig(protocol.CANONICAL_SKELETON, session=session, timeout=30.0)
         self.assertEqual(rig.skeleton_id, protocol.CANONICAL_SKELETON)
         self.assertEqual(len(rig), 53, "the id says 55; the answer is the session's character")
@@ -639,24 +623,7 @@ class RealDaemon(unittest.TestCase):
         """
         self.serve()
         c = self.connected()
-        target = {
-            "schema": 1,
-            "name": "toeless",
-            "drop": ["toe_l", "toe_r"],
-            "insert": [],
-            "proportions": {"scale": 1.0, "group": {}},
-            "names": {},
-            "mapping": {},
-        }
-        options = dict(
-            protocol.session_options(
-                mode=protocol.Mode.LIVE, source=protocol.source_push()
-            ),
-            target=target,
-        )
-        session = c.call(protocol.Commands.create_session(options), timeout=30.0)[
-            "SessionCreated"
-        ]["session"]
+        session = self.toeless_session(c)
         rig = c.describe_rig(protocol.CANONICAL_SKELETON, session=session, timeout=30.0)
         self.assertEqual(len(rig), 53)
 
@@ -674,6 +641,336 @@ class RealDaemon(unittest.TestCase):
         fallback = rigmap.map_bones(bones)
         self.assertEqual(len(fallback.by_index), 55)
         self.assertEqual(fallback.by_index[50], "toe_l")
+
+    # -- the proportion fit (`ADD-2`, `CORE-12`) -------------------------------------
+
+    def test_the_real_daemon_describes_rest_geometry_a_fit_can_use(self):
+        """`CORE-12`: head, tail and parent per joint, read off the real `mocap serve`.
+
+        The three properties a fit rests on, measured on the rig the daemon ships rather than on
+        a fixture: every joint has geometry, a bone's length is its own head-to-tail span, and
+        the chain is walkable by `parent` -- with the gap that is the reason head *and* tail
+        travel. The 12 cm pelvis-to-thigh step `CORE-12` names is this rig's own number.
+        """
+        self.serve()
+        rig = self.connected().describe_rig(timeout=30.0)
+        self.assertTrue(rig.has_rest_geometry(), rig.summary())
+        self.assertEqual(len(rig.rest), 55)
+        self.assertIsNone(rig.parent_name(rig.names.index("pelvis")), "the root")
+        thigh = rig.names.index("thigh_l")
+        shin = rig.names.index("shin_l")
+        self.assertEqual(rig.parent_name(shin), "thigh_l")
+        self.assertEqual(rig.parent_name(thigh), "pelvis")
+        # The knee is one point, so a chain length is a sum of its bones' own lengths.
+        knee = sum(
+            (a - b) ** 2 for a, b in zip(rig.bone(thigh).tail, rig.bone(shin).head)
+        ) ** 0.5
+        self.assertLess(knee, 1e-5, f"the knee is {knee} m apart")
+        # And the step above the thigh is *not* a bone length: pelvis tail to thigh head is a
+        # gap, which is why a length inferred from neighbouring heads would be wrong here.
+        pelvis = rig.names.index("pelvis")
+        gap = sum(
+            (a - b) ** 2 for a, b in zip(rig.bone(pelvis).tail, rig.bone(thigh).head)
+        ) ** 0.5
+        self.assertGreater(gap, 0.0)
+        self.assertNotAlmostEqual(gap, rig.bone(thigh).length(), places=2)
+
+    def test_a_fit_the_addon_computed_is_applied_by_the_real_daemon(self):
+        """`ADD-2`'s own loop, end to end: describe, fit, send, describe again (`CORE-12`).
+
+        The Python counterpart of
+        `crates/mocap-daemon/tests/protocol.rs::a_client_fits_proportions_from_two_rig_descriptions_and_nothing_else`,
+        and the same number comes back: 1.25x legs, recovered from the second description's own
+        geometry. Nothing here holds a copy of the rig -- the "character" is measured as the
+        first description with its leg bones 1.25x longer, under bone names of its own, so the
+        fit is keyed by the *described* joint names and never by a canonical spelling.
+
+        What this proves that `test_proportions.py` cannot: that the ratios the addon computes
+        are the ratios the daemon applies, through `ciborium` into the real
+        `TargetProportions` and out through `mocap_retarget::target::build`. It also closes the
+        other half of the loop -- `protocol.session_options`' `target` is a real route for the
+        answer, and `SessionInfo.target` is the daemon saying what it understood.
+        """
+        self.serve()
+        c = self.connected()
+        canonical = c.describe_rig(timeout=30.0)
+        self.assertTrue(canonical.has_rest_geometry(), canonical.summary())
+
+        def chain(rig, group):
+            """A group's summed bone lengths, which is what a group ratio is a ratio of."""
+            return sum(
+                rig.bone(i).length() for i, g in enumerate(rig.groups) if g == group
+            )
+
+        bones = {name: f"Bone.{index:03d}" for index, name in enumerate(canonical.names)}
+        lengths = {
+            bones[name]: canonical.bone(index).length()
+            * (1.25 if canonical.groups[index] == protocol.JointGroup.LEG else 1.0)
+            for index, name in enumerate(canonical.names)
+        }
+        fit = proportions.fit(canonical, bones, lengths, character="longshanks")
+        self.assertIsNotNone(fit)
+        assert fit is not None
+        self.assertAlmostEqual(fit.group[protocol.JointGroup.LEG], 1.25, places=5)
+        self.assertAlmostEqual(fit.group[protocol.JointGroup.ARM], 1.0, places=5)
+        self.assertEqual(fit.declined, (), fit.report())
+
+        options = protocol.session_options(
+            mode=protocol.Mode.LIVE, source=protocol.source_push(), target=fit.target()
+        )
+        session = c.call(protocol.Commands.create_session(options), timeout=30.0)[
+            "SessionCreated"
+        ]["session"]
+        # The daemon says what it understood, which is how "I sent a target and the session has
+        # none" is readable rather than silent.
+        listed = c.call(protocol.Commands.list_sessions())["Sessions"]
+        self.assertEqual([s["target"] for s in listed], ["longshanks"])
+
+        theirs = c.describe_rig("longshanks", session=session, timeout=30.0)
+        self.assertTrue(theirs.has_rest_geometry(), theirs.summary())
+        ours = chain(canonical, protocol.JointGroup.LEG)
+        self.assertGreater(ours, 0.0, "the canonical leg chain has a length")
+        measured = chain(theirs, protocol.JointGroup.LEG) / ours
+        self.assertAlmostEqual(measured, 1.25, places=4, msg=f"legs came back {measured}x")
+        # A per-group fit moves the groups it named and no others: the arms are untouched, and
+        # `scale` being left at the identity is what makes that true.
+        self.assertAlmostEqual(
+            chain(theirs, protocol.JointGroup.ARM) / chain(canonical, protocol.JointGroup.ARM),
+            1.0,
+            places=5,
+        )
+        self.assertEqual(fit.proportions()["scale"], 1.0)
+
+    def test_a_proportion_group_the_rig_does_not_have_is_refused_rather_than_ignored(self):
+        """Why `JointGroup.PROPORTION` leaves `other` out: it is a refusal, not a weaker fit.
+
+        `mocap_retarget::target::proportions` looks every key up in the rig's own `Group`, which
+        has no catch-all, so a ratio keyed by `other` fails the session with a reason. The
+        addon's fit therefore never produces one -- `test_proportions.py` asserts that -- and
+        this is the daemon confirming what it would have cost.
+        """
+        self.serve()
+        c = self.connected()
+        options = protocol.session_options(
+            mode=protocol.Mode.LIVE,
+            source=protocol.source_push(),
+            target=protocol.target_character(
+                "impossible",
+                protocol.target_proportions(group={protocol.JointGroup.OTHER: 1.25}),
+            ),
+        )
+        with self.assertRaises(client_mod.ClientError) as caught:
+            c.call(protocol.Commands.create_session(options), timeout=30.0)
+        self.assertIn("not a bone group of this rig", str(caught.exception))
+        self.assertTrue(c.connected, "a refused session is not a dropped connection")
+
+    # -- the scene camera as `Style::view` (`ADD-11`) --------------------------------
+
+    def test_the_real_daemon_takes_the_scene_cameras_geometry_as_a_style(self):
+        """`ADD-11`: `Style::view` decoded by `ciborium` into the real `Style`, and accepted.
+
+        The geometry is what `operators.scene_camera_view` builds from a Blender camera -- the
+        headless UI session measures that conversion against a real `bpy` camera -- and this is
+        the other end: the real `Command::SetStyle` carrying it, answered `Ok`. Both spellings
+        are run, geometry and name, because `DMN-14`'s rule is about a daemon holding both.
+
+        **What this does not assert is that the staging differs**, and the reason is not effort:
+        nothing in this workspace pushes frames (camera capture is external), so a Push session
+        produces no poses to compare. That difference is measured on the daemon's own side, by
+        `mocap_daemon::stages`' `a_session_carrying_only_camera_geometry_stages` and
+        `the_geometry_wins_over_a_name_pointing_at_a_different_camera`.
+        """
+        self.serve()
+        c = self.connected()
+        session = c.call(
+            protocol.Commands.create_session(
+                protocol.session_options(
+                    mode=protocol.Mode.LIVE, source=protocol.source_push()
+                )
+            ),
+            timeout=30.0,
+        )["SessionCreated"]["session"]
+        view = protocol.camera_view((0.0, 1.5, 4.0), (0.0, 1.5, 3.0), 50.0, 36.0)
+        geometry = protocol.style(0.5, view=view)
+        self.assertEqual(
+            c.call(protocol.Commands.set_style(session, geometry), timeout=30.0), "Ok"
+        )
+        # The name alone, which is what this client sent before `ADD-11`, still decodes.
+        self.assertEqual(
+            c.call(
+                protocol.Commands.set_style(session, protocol.style(0.5, camera="front")),
+                timeout=30.0,
+            ),
+            "Ok",
+        )
+        # And the daemon still validates what it validates, with the view present: the refusal
+        # is about `s`, so a view is not a way past the range check.
+        with self.assertRaises(client_mod.ClientError) as caught:
+            c.call(
+                protocol.Commands.set_style(session, protocol.style(2.0, view=view)),
+                timeout=30.0,
+            )
+        self.assertIn("outside [0, 1]", str(caught.exception))
+        self.assertTrue(c.connected)
+
+    def test_a_session_staged_by_the_scene_camera_differs_from_one_staged_by_the_calibration(
+        self,
+    ):
+        """`ADD-11`'s criterion, measured on poses the real daemon produced.
+
+        Three sessions, the same eight pushed frames, three styles: the scene camera's
+        **geometry**, a *name* resolved against a pushed calibration, and neither. All three
+        answers differ, which is three facts and not one:
+
+        * geometry against nothing -- the staging operator fires with **no calibration anywhere**,
+          which is the case `DMN-6` left inert and `CORE-6` exists for;
+        * name against nothing -- the calibration route still works, so the comparison below is
+          between two staged sessions rather than against a route that was never live;
+        * geometry against the name -- the two cameras are in different places, so the styling
+          is different, which is what makes `Style::view` worth sending.
+
+        The frames are pushed **one at a time, each waited for**, and the reason is not politeness:
+        the style stack keeps a history window per track, so a session that dropped a frame under
+        load would be styled from a different window and the comparison would be between two
+        different inputs. A drop here would be read as a staging difference, which is the one way
+        this test could lie. Pushing the next frame only once the previous pose has arrived makes
+        the three sessions see the same eight frames; `tests/waiting.py` is the wait, so what is
+        bounded is a stretch of silence and not the work (`DMN-18`).
+
+        Camera input is external to this workspace, so these frames are synthetic: the rig's own
+        rest heads with a per-joint offset, which is enough for the styling to have something to
+        move. What is under test is the staging, not the solve.
+        """
+        self.serve()
+        c = self.connected()
+        rig = c.describe_rig(timeout=30.0)
+        self.assertTrue(rig.has_rest_geometry())
+        joints = [
+            {
+                "joint_id": index,
+                "position": [
+                    rig.bone(index).head[0],
+                    rig.bone(index).head[1],
+                    rig.bone(index).head[2] + 0.2 * math.sin(index),
+                ],
+                "rotation": None,
+                "confidence": 1.0,
+            }
+            for index in range(len(rig))
+        ]
+        frames = 8
+
+        def poses(style, calibration):
+            """Drive one session and return `{frame_index: rotations}` for every pushed frame."""
+            session = c.call(
+                protocol.Commands.create_session(
+                    protocol.session_options(
+                        mode=protocol.Mode.LIVE, source=protocol.source_push()
+                    )
+                ),
+                timeout=30.0,
+            )["SessionCreated"]["session"]
+            self.assertEqual(c.call(protocol.Commands.subscribe(session, ["Poses"])), "Ok")
+            if calibration is not None:
+                c.send(protocol.push_calibration(session, calibration))
+            self.assertEqual(c.call(protocol.Commands.set_style(session, style)), "Ok")
+            self.assertEqual(c.call(protocol.Commands.start_capture(session)), "Ok")
+            out: dict[int, list] = {}
+
+            def drained():
+                messages = c.drain()
+                for message in messages:
+                    if protocol.server_message_kind(message) != "Event":
+                        continue
+                    event = protocol.variant_payload(message)
+                    if protocol.variant_name(event) != "Pose":
+                        continue
+                    frame = protocol.variant_payload(event)["frame"]
+                    out[frame["frame_index"]] = frame["pose"]["rotations"]
+                return bool(messages)
+
+            for index in range(frames):
+                c.push_frame(
+                    session,
+                    {
+                        "session_id": "staging",
+                        "frame_index": index,
+                        "timestamp": index / 30.0,
+                        "quality": 1.0,
+                        "subjects": [
+                            {
+                                "track_id": 1,
+                                "body": {
+                                    "skeleton_id": protocol.CANONICAL_SKELETON,
+                                    "space": "world",
+                                    "joints": joints,
+                                },
+                            }
+                        ],
+                    },
+                )
+                waiting.until(
+                    drained,
+                    lambda index=index: index in out,
+                    what=lambda index=index: f"the pose for pushed frame {index}",
+                )
+            self.assertEqual(c.call(protocol.Commands.close_session(session)), "Ok")
+            self.assertEqual(sorted(out), list(range(frames)), "a frame was dropped")
+            return out
+
+        # A camera off to the side of the subject, looking at it: nothing like the scene camera
+        # below, so the preference is measured against a name that really does resolve.
+        side = {
+            "cameras": [
+                {
+                    "camera_id": "front",
+                    "world_from_camera": {
+                        "position": [4.0, 1.3, 0.0],
+                        # Camera axes are +Z forward, so this is -X: facing the subject.
+                        "rotation": [0.0, -0.7071068, 0.0, 0.7071068],
+                    },
+                    "pinhole": {
+                        "fx": 1200.0,
+                        "fy": 1200.0,
+                        "cx": 640.0,
+                        "cy": 360.0,
+                        "width": 1280,
+                        "height": 720,
+                    },
+                }
+            ]
+        }
+        calibration = calibration_mod.parse(side)
+        self.assertEqual(calibration_mod.stageable(calibration), ["front"])
+        scene = protocol.camera_view((0.0, 1.3, 4.0), (0.0, 1.3, 0.0), 50.0, 36.0)
+
+        geometry = poses(protocol.style(1.0, view=scene), None)
+        named = poses(protocol.style(1.0, camera="front"), calibration)
+        blind = poses(protocol.style(1.0), None)
+
+        def apart(a, b) -> float:
+            return max(
+                abs(x - y)
+                for index in range(frames)
+                for qa, qb in zip(a[index], b[index])
+                for x, y in zip(qa, qb)
+            )
+
+        self.assertGreater(
+            apart(geometry, blind),
+            1e-4,
+            "the scene camera's geometry staged nothing with no calibration anywhere",
+        )
+        self.assertGreater(
+            apart(named, blind), 1e-4, "the calibration route did not stage, so there is "
+            "nothing to compare the geometry with"
+        )
+        self.assertGreater(
+            apart(geometry, named),
+            1e-4,
+            "a session staged by the scene camera is indistinguishable from one staged by the "
+            "calibration, so Style::view bought nothing",
+        )
 
     def test_a_session_the_daemon_does_not_have_is_refused(self):
         self.serve()

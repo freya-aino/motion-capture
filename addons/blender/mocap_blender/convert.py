@@ -43,6 +43,9 @@ __all__ = [
     "xyzw_to_wxyz",
     "rotation_from_blender_wxyz",
     "rotation_to_blender_wxyz",
+    "LOOK_AT_DISTANCE_M",
+    "camera_position_and_look_at",
+    "horizontal_sensor_mm",
 ]
 
 Vec3 = tuple[float, float, float]
@@ -156,3 +159,92 @@ def rotation_from_blender_wxyz(q) -> Quat:
 def rotation_to_blender_wxyz(q: Quat) -> Quat:
     """Take a wire rotation straight to a `mathutils`-ordered Blender rotation."""
     return xyzw_to_wxyz(rotation_to_blender(q))
+
+
+# --------------------------------------------------------------------------------------
+# The staging camera (`CORE-6`, `ADD-11`)
+# --------------------------------------------------------------------------------------
+
+#: How far along the view axis a scene camera's `CameraView.target` is placed, in **metres**.
+#:
+#: `CameraView.target` is a look-at *point* and every consumer reads only `target - position`
+#: and normalises it, so the distance is arbitrary and only has to be clear of the degenerate
+#: case where the two coincide and the direction is undefined. One metre is the same constant
+#: `mocap_daemon::camera::TARGET_DISTANCE_M` places a calibrated camera's target at, so a scene
+#: camera and a calibration camera describe their aim at the same distance and a difference
+#: between two staged sessions is never this number.
+LOOK_AT_DISTANCE_M = 1.0
+
+
+def camera_position_and_look_at(
+    matrix, unit_scale: float = 1.0, distance: float = LOOK_AT_DISTANCE_M
+) -> tuple[Vec3, Vec3]:
+    """`(position, look_at)` in the daemon's frame, metres, for a Blender camera's world matrix.
+
+    `matrix` is anything indexable as ``matrix[row][col]`` -- a `mathutils.Matrix` is, and so is
+    a list of rows, which is what keeps this function testable without Blender. Column 3 is the
+    translation and column 2 is the camera's local +Z in world space; a Blender camera looks down
+    its **-Z**, so the view direction is that column negated.
+
+    The column is normalised, so a camera object the user *scaled* still aims by a unit direction
+    rather than by a scaled one, and `distance` then means metres along the view axis rather than
+    metres times whatever the object's scale happens to be. A degenerate basis (a zero column,
+    which a fully flattened object has) leaves the look-at point one metre along the daemon's +Z
+    rather than on top of the position: coincident points are the one pair that makes the
+    direction undefined.
+    """
+    if unit_scale == 0.0:
+        # The same refusal `position_to_blender` makes, and for the same reason: a scene unit
+        # worth no metres is not a scale, and `distance` is in metres.
+        raise ValueError("unit_scale must not be zero")
+    position = (matrix[0][3], matrix[1][3], matrix[2][3])
+    forward = (-matrix[0][2], -matrix[1][2], -matrix[2][2])
+    norm = math.sqrt(sum(c * c for c in forward))
+    forward = (0.0, 0.0, 1.0) if norm == 0.0 else tuple(c / norm for c in forward)
+    here = position_from_blender(position, unit_scale)
+    if norm == 0.0:
+        return here, (here[0], here[1], here[2] + distance)
+    ahead = tuple(p + f * (distance / unit_scale) for p, f in zip(position, forward))
+    return here, position_from_blender(ahead, unit_scale)  # type: ignore[arg-type]
+
+
+def horizontal_sensor_mm(
+    sensor_fit: str,
+    sensor_width: float,
+    sensor_height: float,
+    resolution_x: float = 1.0,
+    resolution_y: float = 1.0,
+) -> float:
+    """Blender's sensor-fit convention -> `CameraView.sensor_width_mm`, the **horizontal** fit.
+
+    `CameraView.sensor_width_mm` is the dimension `CameraView::horizontal_fov` reads, i.e. the
+    sensor dimension across the image's width. Blender's `Camera.sensor_fit` says which of
+    `sensor_width`/`sensor_height` the lens is fitted to, so the two names do not simply
+    correspond and sending `sensor_width` unconditionally is wrong for exactly the cameras where
+    the setting is not the default:
+
+    * ``HORIZONTAL`` -- `sensor_width` is the horizontal fit, and this is Blender's default.
+    * ``VERTICAL`` -- `sensor_height` is the fit, and it is the *vertical* one; the horizontal
+      dimension is then `sensor_height * resolution_x / resolution_y`.
+    * ``AUTO`` -- Blender fits `sensor_width` to the **larger** image dimension, so it is the
+      horizontal fit for a landscape or square render and the vertical one for a portrait, where
+      the horizontal dimension is `sensor_width * resolution_x / resolution_y`.
+
+    `resolution_x` and `resolution_y` are the render's pixel dimensions **already multiplied by
+    their pixel aspect** (`render.resolution_x * render.pixel_aspect_x`), because it is the
+    image's shape and not its pixel count that decides the fit. They default to a square, which
+    makes ``AUTO`` the horizontal fit -- the answer for a caller that has no render to read.
+
+    A non-positive dimension is returned as-is rather than repaired: `CameraView::horizontal_fov`
+    reads a non-positive sensor as "no field of view" and abstains, which is the honest answer to
+    a camera whose sensor is not a size.
+    """
+    if resolution_x <= 0.0 or resolution_y <= 0.0:
+        return float(sensor_width)
+    aspect = resolution_x / resolution_y
+    fit = (sensor_fit or "AUTO").upper()
+    if fit == "VERTICAL":
+        return float(sensor_height) * aspect
+    if fit == "AUTO" and aspect < 1.0:
+        return float(sensor_width) * aspect
+    return float(sensor_width)

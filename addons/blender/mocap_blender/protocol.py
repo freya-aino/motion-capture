@@ -27,6 +27,7 @@ A ``(u16, u16)`` tuple is a two-element CBOR array, and `Quat` is ``#[serde(tran
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 __all__ = [
@@ -38,6 +39,8 @@ __all__ = [
     "CANONICAL_SKELETON",
     "JointGroup",
     "joint_group",
+    "RestBone",
+    "rest_bone",
     "RigDescription",
     "rig_description",
     "refusal_kind",
@@ -56,7 +59,11 @@ __all__ = [
     "Mode",
     "SessionState",
     "style",
+    "camera_view",
     "session_options",
+    "TARGET_SCHEMA",
+    "target_proportions",
+    "target_character",
     "source_push",
     "source_take",
     "source_bvh",
@@ -227,6 +234,15 @@ class JointGroup:
     #: `JointGroup::NAMES`, in the Rust enum's order.
     ALL = (TORSO, HEAD, FACE, ARM, HAND, FINGER, LEG, FOOT, OTHER)
 
+    #: The groups a `TargetProportions.group` ratio may be keyed by: `ALL` without `OTHER`.
+    #:
+    #: It is the protocol's own bound, not this client's preference:
+    #: `mocap_retarget::target::proportions` looks every key up in `mocap_rig::rig::Group`,
+    #: which has the same eight variants and no catch-all, and refuses a key it cannot find
+    #: with "proportions.group: 'other' is not a bone group of this rig". So a fit that keyed a
+    #: ratio by `OTHER` would not be a weaker fit, it would be a refused session.
+    PROPORTION = (TORSO, HEAD, FACE, ARM, HAND, FINGER, LEG, FOOT)
+
 
 def joint_group(name: Any) -> str:
     """A wire group name, with anything unknown read as `other`.
@@ -238,8 +254,63 @@ def joint_group(name: Any) -> str:
     return name if name in JointGroup.ALL else JointGroup.OTHER
 
 
+class RestBone:
+    """A decoded `protocol::RestBone` (`CORE-12`): one joint's rest geometry.
+
+    `head` and `tail` are in **rig space -- right-handed, Y-up, metres** (mocap-core's
+    conventions), so a Blender caller converts with `convert` before comparing a position with
+    one of these. A *length* needs no conversion: the axis map is a rotation and a rotation
+    preserves lengths, so only `convert`'s unit scale enters a length comparison.
+
+    `parent` is an index into the same `RigDescription.joints` list -- not a name, and not an
+    index into some canonical 55 -- and `None` is the **root**, not "unknown". A description
+    that carries no geometry at all carries `rest = None` per joint instead, which is the
+    question `RigDescription.has_rest_geometry` answers once.
+    """
+
+    __slots__ = ("head", "tail", "parent")
+
+    def __init__(self, head, tail, parent: int | None = None) -> None:
+        self.head: tuple[float, float, float] = tuple(float(c) for c in head)  # type: ignore[assignment]
+        self.tail: tuple[float, float, float] = tuple(float(c) for c in tail)  # type: ignore[assignment]
+        self.parent = None if parent is None else int(parent)
+
+    def length(self) -> float:
+        """`RestBone::length`: the distance from `head` to `tail`, in metres.
+
+        Derived here, once, for the reason the Rust side derives it there: every consumer wants
+        the same scalar and two derivations are two chances to disagree. It is **not** the
+        distance to a child's head -- a bone's tail is not its child's head wherever the chain
+        has a gap, so a length read off neighbouring heads is wrong exactly where a rig is
+        interesting.
+        """
+        return math.sqrt(sum((t - h) ** 2 for h, t in zip(self.head, self.tail)))
+
+    def __eq__(self, other: Any) -> bool:
+        if not isinstance(other, RestBone):
+            return NotImplemented
+        return (self.head, self.tail, self.parent) == (other.head, other.tail, other.parent)
+
+    def __repr__(self) -> str:  # pragma: no cover - diagnostics only
+        return f"RestBone(head={self.head}, tail={self.tail}, parent={self.parent})"
+
+
+def rest_bone(payload: Any) -> RestBone | None:
+    """Decode a `RigJoint.rest` value: a `RestBone`, or `None` from a daemon predating it.
+
+    A payload missing `head` or `tail` is read as **no geometry** rather than as a bone at the
+    origin: zeros are a position, and a fit to them would silently be a fit to nothing.
+    """
+    if not isinstance(payload, dict):
+        return None
+    head, tail = payload.get("head"), payload.get("tail")
+    if head is None or tail is None:
+        return None
+    return RestBone(head, tail, payload.get("parent"))
+
+
 class RigDescription:
-    """A decoded `Reply::Rig` -- `protocol::RigDescription` (`CORE-8`, `CORE-11`).
+    """A decoded `Reply::Rig` -- `protocol::RigDescription` (`CORE-8`, `CORE-11`, `CORE-12`).
 
     The answer to "which joints does this session's skeleton have, in which order, and which
     part of the body is each one in". It is what lets a client partition a bake into layers
@@ -248,17 +319,28 @@ class RigDescription:
     **The length is not a constant.** A rig profile omits optional bones -- `RIG-5`'s toe-less
     profile drops `toe_l`/`toe_r`, and a session's own target character may drop more -- so
     `names` is the answer and nothing here derives a count from `skeleton_id`.
+
+    Each joint may also carry its **rest geometry** (`rest`, `CORE-12`), which is what makes a
+    proportion fit possible without the addon shipping a copy of the rig it is told about; see
+    `proportions`. `has_rest_geometry` is the one question a fit asks first.
     """
 
-    __slots__ = ("skeleton_id", "names", "groups", "face_set")
+    __slots__ = ("skeleton_id", "names", "groups", "rest", "face_set")
 
     def __init__(self, skeleton_id: str, joints, face_set: str | None = None) -> None:
-        pairs = tuple((str(name), joint_group(group)) for name, group in joints)
+        rows = tuple(
+            (str(joint[0]), joint_group(joint[1]), joint[2] if len(joint) > 2 else None)
+            for joint in joints
+        )
         self.skeleton_id = skeleton_id
         #: Joint names in `PoseFrame.pose.rotations` order: index `i` is `Curve::Bone(i)`.
-        self.names: tuple[str, ...] = tuple(name for name, _ in pairs)
+        self.names: tuple[str, ...] = tuple(name for name, _g, _r in rows)
         #: `JointGroup` per joint index, which is all the layer partition needs.
-        self.groups: tuple[str, ...] = tuple(group for _, group in pairs)
+        self.groups: tuple[str, ...] = tuple(group for _n, group, _r in rows)
+        #: `RestBone` per joint index, or `None` for a joint with no geometry -- which a daemon
+        #: predating `CORE-12` answers for every joint. Never a `RestBone` of zeros: see
+        #: `rest_bone`.
+        self.rest: tuple[RestBone | None, ...] = tuple(bone for _n, _g, bone in rows)
         #: The face set `pose.face` is ordered by (e.g. `arkit52`), or `None` for a faceless rig.
         self.face_set = face_set
 
@@ -269,6 +351,44 @@ class RigDescription:
     def joints(self) -> tuple[tuple[str, str], ...]:
         """`(name, group)` per joint index."""
         return tuple(zip(self.names, self.groups))
+
+    def has_rest_geometry(self) -> bool:
+        """`RigDescription::has_rest_geometry`: can anything be fitted to this description?
+
+        A non-empty joint list, every joint of which carries a `RestBone`. Asked once, here,
+        rather than per joint in each consumer, because "can I fit a character to this?" is the
+        same question for all of them and a per-joint `None` invites each to answer it
+        differently. It is also what the describing side promises: a daemon reads its rest pose
+        from the rig it is describing, so it has every joint's geometry or it predates the field
+        and has none. An addon that cannot answer *yes* **declines to fit** rather than fitting
+        to zeros.
+        """
+        return bool(self.rest) and all(bone is not None for bone in self.rest)
+
+    def bone(self, index: int) -> RestBone:
+        """The `RestBone` at `index`, which `has_rest_geometry` is the promise of.
+
+        It exists so a consumer asks "can I fit?" once and then reads geometry without an
+        `Option` at every joint. A joint with none raises, because a caller that asked the
+        question first cannot reach this and one that did not has a bug rather than a rig
+        without that bone.
+        """
+        rest = self.rest[index]
+        if rest is None:
+            raise ValueError(
+                f"joint {index} ({self.names[index]!r}) of {self.skeleton_id!r} has no rest "
+                f"geometry; ask has_rest_geometry() first"
+            )
+        return rest
+
+    def parent_name(self, index: int) -> str | None:
+        """The name of `index`'s parent joint, or `None` for the root.
+
+        The lookup is here because `RestBone.parent` indexes *this* description's `joints`, so
+        resolving it anywhere else means carrying the list along with the index.
+        """
+        parent = self.bone(index).parent
+        return None if parent is None else self.names[parent]
 
     @property
     def unplaceable(self) -> tuple[int, ...]:
@@ -282,6 +402,8 @@ class RigDescription:
         unplaceable = self.unplaceable
         if unplaceable:
             line += f", {len(unplaceable)} joint(s) in a group this addon does not know"
+        if not self.has_rest_geometry():
+            line += ", no rest geometry"
         return line
 
     def __repr__(self) -> str:  # pragma: no cover - diagnostics only
@@ -293,7 +415,7 @@ def rig_description(payload: Any) -> RigDescription:
     joints = payload.get("joints") or ()
     return RigDescription(
         str(payload.get("skeleton_id", "")),
-        [(j.get("name", ""), j.get("group")) for j in joints],
+        [(j.get("name", ""), j.get("group"), rest_bone(j.get("rest"))) for j in joints],
         payload.get("face_set"),
     )
 
@@ -320,12 +442,93 @@ def session_options(
     source: Any,
     tier: str | None = None,
     engine_rate_hz: float | None = None,
+    target: Any = None,
 ) -> Any:
+    """`protocol::SessionOptions`. `target` is `target_character(...)` or `None` (`CORE-10`).
+
+    `None` means the session's poses stay canonical, which is also what a daemon predating the
+    field does with it: `#[serde(default)] Option<TargetCharacter>`, so the key is ignorable and
+    carrying it is a minor bump.
+    """
     return {
         "mode": mode,
         "tier": tier,
         "source": source,
         "engine_rate_hz": engine_rate_hz,
+        "target": target,
+    }
+
+
+#: `protocol::TARGET_SCHEMA`: the schema a `target_character` description is at.
+#:
+#: The description is versioned by this number rather than by the protocol's minor rule, so a
+#: description a build does not understand is refused whole instead of half-applied. Sending the
+#: wrong one is therefore a refusal and not a silent partial character.
+TARGET_SCHEMA = 1
+
+
+def target_proportions(scale: float = 1.0, group=None) -> Any:
+    """`protocol::TargetProportions`: segment ratios against the Canonical Rig, 1 = unchanged.
+
+    `group` is `{JointGroup: ratio}` and may only name a group out of
+    `JointGroup.PROPORTION` -- see that constant for why `other` is a refusal rather than a
+    weaker fit. `proportions.fit` is what computes the ratios; this only spells them.
+    """
+    return {"scale": float(scale), "group": {g: float(v) for g, v in (group or {}).items()}}
+
+
+def target_character(
+    name: str,
+    proportions: Any = None,
+    drop=(),
+    insert=(),
+    names=None,
+    mapping=None,
+) -> Any:
+    """`protocol::TargetCharacter`: the session's output character as a diff against canonical.
+
+    `name` becomes the skeleton id of the session's poses. Every other field is a difference
+    from the Canonical Rig and defaults to "no difference".
+
+    **Every field is spelled, including the empty ones**, because `TargetCharacter` is
+    `#[serde(deny_unknown_fields)]` on the Rust side: a description is refused whole rather
+    than half-applied, so a key this builder gets wrong is a refused session with a reason
+    rather than a character silently missing a difference. That same attribute is why the field
+    set here is exactly the Rust struct's seven and not one more.
+    """
+    return {
+        "schema": TARGET_SCHEMA,
+        "name": name,
+        "drop": list(drop),
+        "insert": list(insert),
+        "proportions": target_proportions() if proportions is None else proportions,
+        "names": dict(names or {}),
+        "mapping": dict(mapping or {}),
+    }
+
+
+def camera_view(
+    position,
+    target,
+    focal_length_mm: float,
+    sensor_width_mm: float,
+) -> Any:
+    """`protocol::CameraView` (`CORE-6`): the staging camera's own geometry.
+
+    **In mocap-core's conventions** -- right-handed, Y-up, metres -- so a Blender caller
+    converts with `convert` first; this builder converts nothing, exactly as `calibration` does
+    not, because a value already in the daemon's frame must not be converted twice.
+
+    `target` is a look-at *point*, not a direction: the view direction is `target - position`
+    and is undefined when the two coincide. `sensor_width_mm` is the **horizontal** fit, which
+    is what `CameraView::horizontal_fov` reads -- a vertically fitted camera's horizontal
+    dimension, not whatever Blender calls `sensor_width`.
+    """
+    return {
+        "position": [float(c) for c in position],
+        "target": [float(c) for c in target],
+        "focal_length_mm": float(focal_length_mm),
+        "sensor_width_mm": float(sensor_width_mm),
     }
 
 
@@ -334,12 +537,21 @@ def style(
     text: str | None = None,
     camera: str | None = None,
     squash_stretch: bool = False,
+    view: Any = None,
 ) -> Any:
-    """`protocol::Style`. `s = 0` is physical realism; the daemon validates the range."""
+    """`protocol::Style`. `s = 0` is physical realism; the daemon validates the range.
+
+    `camera` is a *name*, resolved against the session's pushed `Calibration` (`DMN-6`), and
+    `view` is `camera_view(...)` -- geometry for a camera that is in no calibration, which is
+    what a client's own scene camera is (`CORE-6`, `ADD-11`). The daemon **prefers the
+    geometry** when both arrive (`DMN-14`), so a caller that means the named camera sends no
+    view; `camera` then stays the name to show a user.
+    """
     return {
         "s": float(s),
         "text": text,
         "camera": camera,
+        "view": view,
         "squash_stretch": bool(squash_stretch),
     }
 

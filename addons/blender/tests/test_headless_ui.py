@@ -77,13 +77,41 @@ for _side in ("Left", "Right"):
 #: on purpose: the layer partition over the real 55 joints is `test_headless_blender.py`'s, and
 #: what the UI session is for is that the Bake panel says where the grouping came from and that
 #: the Bake operator takes it from the daemon rather than from a copy.
+#:
+#: Every joint carries `rest` (`CORE-12`), because the **proportion fit** is what makes the
+#: description measurable and the fit is `ADD-2`'s. The four joints are one per interesting case
+#: of it: a group the Mixamo armature maps (`torso`), a second one with a different ratio so a
+#: fit cannot be one number (`hand`), a group whose joint the armature has **no bone for**, so it
+#: must be declined rather than averaged (`face` -- Mixamo has no jaw), and a joint in a group
+#: this client cannot place, which is not a proportion group at all (`tail`). The lengths are
+#: round numbers against the armature's uniform 0.1 m bones, so the expected ratios are exact:
+#: 0.1/0.08 = 1.25 for the torso and 0.1/0.05 = 2.0 for the hand.
+#:
+#: Y-up metres, as the wire carries them, and `parent` indexes this same list. The `pelvis`
+#: tail-to-`hand_l` head step is deliberately not a bone length: nothing may infer one from it.
 DESCRIBED_RIG = {
     "skeleton_id": "canonical55",
     "joints": [
-        {"name": "pelvis", "group": "torso"},
-        {"name": "hand_l", "group": "hand"},
-        {"name": "jaw", "group": "face"},
-        {"name": "tail", "group": "tail"},
+        {
+            "name": "pelvis",
+            "group": "torso",
+            "rest": {"head": [0.0, 1.0, 0.0], "tail": [0.0, 1.08, 0.0], "parent": None},
+        },
+        {
+            "name": "hand_l",
+            "group": "hand",
+            "rest": {"head": [0.2, 1.4, 0.0], "tail": [0.25, 1.4, 0.0], "parent": 0},
+        },
+        {
+            "name": "jaw",
+            "group": "face",
+            "rest": {"head": [0.0, 1.6, 0.02], "tail": [0.0, 1.57, 0.06], "parent": 0},
+        },
+        {
+            "name": "tail",
+            "group": "tail",
+            "rest": {"head": [0.0, 1.0, 0.0], "tail": [0.0, 1.0, -0.3], "parent": 0},
+        },
     ],
     "face_set": "arkit52",
 }
@@ -141,6 +169,7 @@ sys.path.insert(0, os.environ["MOCAP_TESTS_ROOT"])
 
 import bpy
 
+import blender_space
 import mocap_blender
 from mocap_blender import calibration as calibration_mod
 from mocap_blender import clip, convert, faceit, protocol, rigmap
@@ -350,6 +379,14 @@ bare.name = "bare"
 
 bpy.ops.object.camera_add()
 scene_camera = bpy.context.object
+# Placed rather than left where `camera_add` drops it, so the `Style::view` assertion below has
+# a camera whose aim is not the identity: Blender's own default framing, 4 m back and 1.5 m up,
+# turned 90 degrees about X so its local -Z points at the subject (`ADD-11`).
+CAMERA_AT = (0.0, -4.0, 1.5)
+CAMERA_LOOKS_AT = (0.0, -3.0, 1.5)  # one metre along that -Z, in Blender's own axes
+scene_camera.location = CAMERA_AT
+scene_camera.rotation_euler = (math.radians(90.0), 0.0, 0.0)
+bpy.context.view_layer.update()
 
 # -- the addon ---------------------------------------------------------------------------------
 
@@ -516,15 +553,57 @@ try:
     assert protocol.variant_payload(sent("LoadTake")[0])["path"] == TAKE
     style = protocol.variant_payload(sent("SetStyle")[0])["style"]
     assert style["s"] == 0.5 and style["text"] == "a heavier walk", style
-    # No calibration camera is set, so the scene camera's *name* is what goes -- and the daemon
-    # cannot resolve it (CORE-6). Nothing is invented for it.
+    # -- the scene camera as `Style::view` (`ADD-11`) ------------------------------------
+    # No calibration camera is set, so the scene camera's *name* goes -- as the name to show a
+    # user, which is all `Style::camera` can be for a camera in no calibration -- and its
+    # **geometry** goes with it, which is what `CORE-6` and `DMN-14` made sendable.
     assert style["camera"] == scene_camera.name, style
+    view = style["view"]
+    assert view is not None, "the scene camera staged nothing: ADD-11"
+    # Converted back with the SPEC's rule written out independently (`blender_space`), so the
+    # expectation is the camera's own Blender-space placement and not this addon's converter.
+    for axis, want in enumerate(CAMERA_AT):
+        got = blender_space.position_to_blender(view["position"])[axis]
+        assert abs(got - want) < 1e-6, (axis, view["position"], CAMERA_AT)
+    for axis, want in enumerate(CAMERA_LOOKS_AT):
+        got = blender_space.position_to_blender(view["target"])[axis]
+        assert abs(got - want) < 1e-6, (axis, view["target"], CAMERA_LOOKS_AT)
+    # A look-at *point*, so what matters is that it is one metre away and not on the position.
+    span = math.dist(view["position"], view["target"])
+    assert abs(span - convert.LOOK_AT_DISTANCE_M) < 1e-6, span
+    # The lens, as Blender's default camera has it: 50 mm on a 36 mm horizontal fit.
+    assert view["focal_length_mm"] == scene_camera.data.lens == 50.0, view
+    assert view["sensor_width_mm"] == 36.0, view
+    print(f"VIEW {view}")
+
+    # A vertically fitted camera's horizontal dimension is *not* Blender's `sensor_width`: the
+    # fit is 24 mm across the height, so the width is 24 * 16/9 on the default render.
+    scene_camera.data.sensor_fit = "VERTICAL"
+    vertical = operators.scene_camera_view(scene_camera, bpy.context.scene)
+    assert abs(vertical["sensor_width_mm"] - 24.0 * 1920.0 / 1080.0) < 1e-4, vertical
+    scene_camera.data.sensor_fit = "AUTO"
+
+    # An orthographic camera has no focal length that is a field of view, so nothing is sent
+    # for it and the panel says so rather than passing `ortho_scale` off as millimetres.
+    scene_camera.data.type = "ORTHO"
+    assert operators.scene_camera_view(scene_camera, bpy.context.scene) is None
+    ortho_panel = draw_all("an orthographic scene camera")["MOCAP_PT_style"]
+    assert any("only a perspective camera" in t for t in ortho_panel.labels), ortho_panel.labels
+    scene_camera.data.type = "PERSP"
+    # An object that is not a camera at all: the pointer property cannot rule one out.
+    assert operators.scene_camera_view(face, bpy.context.scene) is None
 
     # A camera from the pushed calibration wins, because it is the only resolvable kind.
     settings.style_camera_name = "front"
     assert bpy.ops.mocap.set_style() == {"FINISHED"}
     pump(lambda: len(sent("SetStyle")) == 2)
-    assert protocol.variant_payload(sent("SetStyle")[1])["style"]["camera"] == "front"
+    named = protocol.variant_payload(sent("SetStyle")[1])["style"]
+    assert named["camera"] == "front"
+    # And **no geometry travels with the name**: the daemon prefers geometry (`DMN-14`), so
+    # sending both would stage for the scene camera instead of the camera the user picked.
+    assert named["view"] is None, named
+    picked_panel = draw_all("a calibration camera and a scene camera")["MOCAP_PT_style"]
+    assert any("calibration camera wins" in t for t in picked_panel.labels), picked_panel.labels
 
     # The daemon refused SetStyle, and the refusal has to be *the daemon's words*.
     pump(lambda: runtime.last_error == REFUSAL)
@@ -621,6 +700,65 @@ try:
     assert abs(rig.pose.bones["mixamorig:Hips"].location[2] - 1.0) < 1e-5, (
         list(rig.pose.bones["mixamorig:Hips"].location)
     )
+
+    # -- the proportion fit (`ADD-2`, unblocked by `CORE-12`) ----------------------------
+    # The acceptance criterion's "non-baseline rig" is this armature: a Mixamo export, mapped
+    # through the UI above, measured here against the rest geometry the daemon described. Both
+    # measurements are real -- `armature.data.bones` on one side, `RigJoint.rest` on the other
+    # -- and nothing in the addon holds a copy of either.
+    # The BVH import above created a second session, and a new session supersedes the
+    # description in hand (`CORE-11`), so the answer for *this* session is waited for rather
+    # than assumed: a fit against a superseded description would be a fit against another rig.
+    pump(lambda: runtime.rig_described)
+    assert runtime.rig.has_rest_geometry(), runtime.rig.summary()
+    fit = properties.proportion_fit(bpy.context)
+    assert fit is not None, "a described rig with geometry and a mapped armature fits"
+    print(f"FIT {fit.report()}")
+    print(f"FIT-GROUPS {dict(fit.group)}")
+    # Every bone of this armature is 0.1 m long, so the ratios are the rig's own lengths
+    # inverted: 0.1/0.08 for the 8 cm pelvis and 0.1/0.05 for the 5 cm hand. They are *not* one
+    # number, which is the point of a per-group fit.
+    bone_length = rig.data.bones["mixamorig:Hips"].length
+    for group, rig_length in (("torso", 0.08), ("hand", 0.05)):
+        got = fit.group[group]
+        want = bone_length / rig_length
+        assert abs(got - want) < 1e-6, (group, got, want)
+    assert abs(fit.group["torso"] - 1.25) < 1e-6, fit.group
+    assert abs(fit.group["hand"] - 2.0) < 1e-6, fit.group
+    # The face group is declined, not averaged: Mixamo has no jaw bone, so the one joint in it
+    # has no measurement and a ratio would be a claim about a bone that is not there.
+    assert "face" not in fit.group, fit.group
+    face_span = next(s for s in fit.spans if s.group == "face")
+    assert (face_span.measured, face_span.joints) == (0, 1), face_span
+    # `tail` is in a group this client cannot place, which is not a proportion group at all --
+    # the Rust builder refuses `other`, so keying a ratio by it would be a refused session.
+    assert [s.group for s in fit.spans] == ["torso", "face", "hand"], fit.spans
+    # `scale` stays at the identity: see `proportions`' own docstring for why the groups carry
+    # the whole answer.
+    assert fit.proportions()["scale"] == 1.0, fit.proportions()
+    proportions_panel = draw_all("a fitted character")["MOCAP_PT_proportions"]
+    assert any("torso: 1.250x" in t for t in proportions_panel.labels), proportions_panel.labels
+    assert any(
+        "face: not fitted, 0/1 joints measured" in t for t in proportions_panel.labels
+    ), proportions_panel.labels
+
+    # -- and the fit has a route: `SessionOptions::target` (`CORE-10`) --------------------
+    # Off by default, so nothing above sent one and every session so far drives canonical poses.
+    assert not settings.send_proportions
+    assert properties.session_target(bpy.context) is None
+    assert protocol.variant_payload(sent("CreateSession")[0])["target"] is None
+    settings.send_proportions = True
+    assert bpy.ops.mocap.create_session() == {"FINISHED"}
+    pump(lambda: len(sent("CreateSession")) == 3)
+    pump(lambda: runtime.rig_described)
+    target = protocol.variant_payload(sent("CreateSession")[2])["target"]
+    assert target is not None, "the fit had no route"
+    assert target["schema"] == protocol.TARGET_SCHEMA, target
+    assert target["name"] == rig.name, target
+    assert abs(target["proportions"]["group"]["torso"] - 1.25) < 1e-6, target
+    # Proportions only: the fit does not decide which bone drives which joint (`ADD-6`).
+    assert (target["names"], target["mapping"], target["drop"]) == ({}, {}, []), target
+    settings.send_proportions = False
 
     # -- the deformation-channel declaration (`ADD-2`) -----------------------------------
     # There is no channel list to offer until a channel has arrived: the canonical one is rig
@@ -903,7 +1041,11 @@ try:
     # The scene camera's own caveat is drawn only while no calibration camera is chosen.
     settings.style_camera_name = ""
     style_panel = draw_all("a scene camera and no calibration camera")["MOCAP_PT_style"]
-    assert any("does not resolve on the daemon yet" in t for t in style_panel.labels)
+    # `ADD-11`: what the panel says is what is sent, so the caveat is now the lens it staged
+    # for rather than "this does not resolve yet".
+    assert any("Staging for this camera: 50.0 mm" in t for t in style_panel.labels), (
+        style_panel.labels
+    )
 
     # -- a daemon that cannot describe its rig: the bake still lands, and says what is lost --
     # `ADD-8`: the addon must work against a daemon that does not advertise `describe_rig`, and

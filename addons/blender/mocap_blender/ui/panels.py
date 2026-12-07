@@ -26,6 +26,7 @@ from .. import calibration as calibration_mod
 from .. import rigmap
 from ..runtime import runtime
 from . import bake as bake_mod
+from . import operators
 from . import overlay as overlay_mod
 from . import properties
 
@@ -222,6 +223,61 @@ class MOCAP_PT_conformance(_Base):
             layout.label(text=runtime.last_error, icon="ERROR")
 
 
+class MOCAP_PT_proportions(_Base):
+    """The proportion fit (`ADD-2`), which is character setup's third measurement.
+
+    One line per bone group: the ratio the character's own bones make against the rest geometry
+    the daemon described (`CORE-12`). A group that could not be measured is listed with the
+    count rather than given a ratio, and a description with no geometry says so -- the two
+    absences are different and are told apart instead of averaged.
+    """
+
+    bl_idname = "MOCAP_PT_proportions"
+    bl_label = "Proportions"
+    bl_parent_id = "MOCAP_PT_character"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        s = context.scene.mocap
+        layout = self.layout
+        armature = s.target_armature
+        if armature is None or armature.type != "ARMATURE":
+            layout.label(text="Select a target armature")
+            return
+        if runtime.rig is None:
+            layout.label(text=runtime.rig_line, icon="INFO")
+            return
+        if not runtime.rig.has_rest_geometry():
+            # A daemon predating `CORE-12`. Declining is the answer, not a fit to zeros.
+            layout.label(
+                text="this daemon describes no rest geometry, so nothing can be fitted to it",
+                icon="INFO",
+            )
+            return
+        fit = properties.proportion_fit(context)
+        if fit is None:
+            layout.label(text="nothing to fit", icon="INFO")
+            return
+        for span in fit.spans:
+            ratio = span.ratio
+            if ratio is None:
+                layout.label(
+                    text=(
+                        f"{span.group}: not fitted, {span.measured}/{span.joints} joints "
+                        f"measured"
+                    ),
+                    icon="INFO",
+                )
+            else:
+                layout.label(
+                    text=(
+                        f"{span.group}: {ratio:.3f}x ({span.character:.3f} m against "
+                        f"{span.rig:.3f} m)"
+                    )
+                )
+        layout.prop(s, "send_proportions")
+
+
 class MOCAP_PT_channels(_Base):
     """The deformation-channel declaration (`ADD-2`), which is character setup's.
 
@@ -273,8 +329,29 @@ class MOCAP_PT_style(_Base):
         layout.prop(s, "style_camera_name")
         layout.prop(s, "style_camera")
         if s.style_camera is not None and not s.style_camera_name:
+            # `ADD-11`: the geometry travels now, so what the panel says is what is sent --
+            # and the two cases it cannot send for are named rather than left to be noticed.
+            view = operators.scene_camera_view(s.style_camera, context.scene)
+            if view is None:
+                layout.label(
+                    text=(
+                        "This object stages nothing: only a perspective camera has a lens the "
+                        "daemon can read"
+                    ),
+                    icon="INFO",
+                )
+            else:
+                layout.label(
+                    text=(
+                        f"Staging for this camera: {view['focal_length_mm']:.1f} mm on a "
+                        f"{view['sensor_width_mm']:.1f} mm sensor"
+                    ),
+                    icon="OUTLINER_OB_CAMERA",
+                )
+        elif s.style_camera is not None:
             layout.label(
-                text="A scene camera does not resolve on the daemon yet (CORE-6)", icon="INFO"
+                text="The calibration camera wins; the scene camera's geometry is not sent",
+                icon="INFO",
             )
         layout.prop(s, "squash_stretch")
         layout.operator("mocap.set_style")
@@ -331,6 +408,7 @@ CLASSES = (
     MOCAP_PT_import,
     MOCAP_PT_character,
     MOCAP_PT_conformance,
+    MOCAP_PT_proportions,
     MOCAP_PT_channels,
     MOCAP_PT_style,
     MOCAP_PT_bake,
