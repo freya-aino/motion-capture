@@ -79,6 +79,70 @@ write rather than preventing one — see "Which bone a channel means on the rig 
 It is the strongest evidence in the repo for why `RIG-9` was worth doing: nothing had ever asserted
 where a channel's scale lands on a character that renamed its bones.
 
+### Building a rig from an armature (`IO-6`)
+
+`Rig::from_armature` is the **one** way to build a `Rig` from outside this crate, and it is the
+whole public surface `IO-6` added: one input type (`Armature`, a name, a source string and a
+`Vec<ArmatureBone>`) and one constructor. Before it, `Rig::from_toml` accepted only the canonical
+bone list in order, so the only character the workspace could name was the Canonical Rig *edited
+in place* by a consumer — a diff (`mocap_core::protocol::TargetCharacter`), which cannot express a
+character the diff does not cover.
+
+**What an armature carries is structure and rest pose only**: per bone a name, a parent, a world
+rest head, a world rest bone frame (local Y along the bone) and a length, in this project's
+conventions, already converted by the importer. No file carries joint limits, a rotation order, a
+bone group or optionality, so each bone instead names the canonical bone it takes those *per-bone
+parameters* from (`ArmatureBone::like`), or inherits them from its nearest templated ancestor —
+the twist/helper case — or, for a root nothing identified, from the canonical root, the one bone
+every rig has. The alternative was limits that are either wide open or closed shut, and the
+cleanup stage's clamp (`mocap_retarget::cleanup`) reads the *target's* limits, so neither is a
+measurement: one clamps nothing and the other clamps everything to rest.
+
+**`like` is a hint, not an identity and not a mapping.** Which canonical bone a target bone
+actually is, is `mocap_retarget::automap`'s answer, and whether the result is usable is the
+conformance report's; neither judgement is duplicated here, and an imported character gets no
+easier a ride than a described one. Two consequences follow, and both are deliberate:
+
+- An imported rig carries **no baseline names** (`Joint::baseline` is empty), so it makes no claim
+  that `automap`'s baseline pass or `deformation::channel_joints` could read as one. That is the
+  case "an armature from outside this crate" below was written for: channel resolution on an
+  imported rig falls through identity to the canonical spelling.
+- An imported rig declares **no deformation channels**. An armature file declares none, and a
+  canonical channel resolved onto a foreign skeleton by spelling alone is the wrong-bone write
+  `RET-10` found. A character that supports the deformation layer therefore still has to say so —
+  nothing imports that declaration yet, and `ADD-2` is the same gap on the addon side.
+
+**It cannot produce a broken name index.** That is the point of making this a constructor and not
+a public `by_name` or a settable field: the index is built here, from these joints, by the same
+`reindex` the section above describes, and a duplicate spelling is **refused** rather than
+resolved to its lowest index — a caller's error, caught where the caller can still fix it. The
+child lists, the local rest transforms (from the world ones, by the same code `from_toml` uses)
+and the mirror pairs are derived for the same reason: they are functions of the structure, and a
+consumer deriving them by hand is how `RIG-9`'s class of bug arrived.
+
+Refused, because this type and `kinematics` assume otherwise: no bones, a second root, a root with
+a parent, a bone that precedes its parent (every sweep here relies on parents coming first), two
+bones with one name, a non-finite or zero rest rotation, a length that is not finite and positive
+(a zero-length bone has no direction, and every proportion measured off it would be a lie), and a
+`like` naming a bone the Canonical Rig does not have — `knee_l`, say, which is the shape of mistake
+to expect, since the knee is the *head of the shin* and not a bone.
+
+Not read off the armature, on purpose: **proportions** stay `Proportions::default()`, because a
+target's are *measured* from its bone lengths (`mocap_retarget::TargetRig::group_ratio`) rather
+than declared; **system bones and markers** are empty, as they are for a described target, since
+they are index-keyed and a target has its own control rig; `face_set` is empty, because claiming
+ARKit-52 for an armature file would put 52 shapes in its conformance report that no character has;
+and `profile` stays `Canonical`, which names a subset of the *canonical* bone set and so says
+nothing about an imported one — nothing branches on it outside this type.
+
+`an_imported_armature_keeps_its_geometry_and_answers_for_its_own_names` is the property: the
+canonical skeleton under foreign names comes back with the canonical geometry, parameters and
+mirrors, and with an index that answers for `fx:pelvis` and not for `pelvis`.
+`an_unidentified_bone_inherits_its_parameters_and_requires_nothing` pins the helper case and
+`a_malformed_armature_is_refused_rather_than_repaired` every refusal above. What imports an
+armature *file* is [mocap-io](../mocap-io/SPEC.md#armature-import), which is also where the BVH
+route's limits are measured.
+
 ## System bones
 Beyond the deform skeleton the Canonical Rig has **system bones**: non-deforming bones that exist for retargeting, IK, physics and post-processing. They are part of the rig file and the solvers, are never skinned, and are not required on target characters (targets only need the deform bones). They are not "helper bones" in the engine sense: nothing deforms from them and they are not exported, except `root`.
 
@@ -250,9 +314,11 @@ this order:
    rather than its spelling. A derivation preserves them: a rename rewrites `Joint::name` and
    nothing else, a drop clones the joints it keeps, and an inserted bone carries no baseline at
    all, so a renamed target still names its canonical bones here.
-2. The **canonical spelling**, for a rig that carries no baseline data (an armature from outside
-   this crate, once `IO-6` can import one) and for a channel on a bone the canonical rig does not
-   have at all, which can only be meant by name.
+2. The **canonical spelling**, for a rig that carries no baseline data — an armature imported
+   from outside this crate, which `IO-6` can now do and which deliberately claims no identity —
+   and for a channel on a bone the canonical rig does not have at all, which can only be meant by
+   name. An imported rig declares no channels, so today this branch is reachable only for a
+   character that was *given* channels after import.
 3. **Nothing**: the bone is not on this rig.
 
 Identity before spelling, which is the other way round from `bind_joint`: there a miss costs a
@@ -539,6 +605,9 @@ D5's two numbers are right — `plan_contacts` did enter contact at 6 cm and the
 - Bone length invariance and joint-limit satisfaction after any solve.
 - Identity: rig → same rig yields exactly the input.
 - Causality test for the Live path.
+- An imported armature (`Rig::from_armature`): the canonical skeleton under foreign names round
+  trips through it with its geometry, parameters, mirrors and a live name index; a helper bone
+  inherits its parameters and requires nothing; and every malformed armature is refused.
 - The name index survives a structural edit: a renamed and a dropped bone both resolve through
   `index` after `Rig::reindex`, and a duplicate name resolves to its lowest index.
 - Profiles: the toe-less profile loads, solves in both modes, plans the *same* contacts as the

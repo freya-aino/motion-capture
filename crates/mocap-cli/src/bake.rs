@@ -546,6 +546,41 @@ pub(crate) mod tests {
         assert!(!bones.contains(&"upper_chest"), "the dropped bone is gone");
     }
 
+    /// `--target` reads an **armature** as well as a description (`IO-6`): the same bake, onto a
+    /// character that is a BVH hierarchy rather than a diff against the Canonical Rig.
+    ///
+    /// This is the half of the acceptance criterion that is this crate's: the importer is
+    /// `mocap-io`'s and the conformance verdict is `mocap-retarget`'s, and what is asserted
+    /// here is that the command accepts the file, drives the character the file describes, and
+    /// writes that character's bone names into the `.glb` -- the foreign skeleton, not the
+    /// canonical one.
+    #[test]
+    fn a_take_bakes_onto_an_imported_armature() {
+        let take = tmp("armature.take");
+        let out = tmp("armature.glb");
+        let target = tmp("imported.bvh");
+        write_take(&take, 8);
+        std::fs::write(&target, crate::target::tests::foreign_bvh()).expect("write target");
+        let r = run_bake(&options(&take, &target, &out, 0.0)).expect("bake");
+        assert_eq!(r.baked, 8);
+        assert_eq!(r.target, "imported", "the file stem names the character");
+        assert_eq!(r.target_bones, Rig::canonical().len());
+        assert_eq!(r.driven, r.target_bones, "the armature carries all 55");
+
+        let bytes = std::fs::read(&out).expect("the glb exists");
+        let (doc, _) = mocap_io::gltf::read_glb(&bytes).expect("a glb mocap-io can read");
+        let nodes = doc["nodes"].as_array().expect("nodes");
+        // `root`, one node per bone, and the placeholder mesh.
+        assert_eq!(nodes.len(), r.target_bones + 2);
+        let names: Vec<&str> = nodes.iter().filter_map(|n| n["name"].as_str()).collect();
+        assert!(names.contains(&"mixamorig:Hips"), "{names:?}");
+        assert!(names.contains(&"vendor_upper_chest"), "{names:?}");
+        assert!(
+            !names.contains(&"pelvis"),
+            "the canonical names are not here"
+        );
+    }
+
     /// The gate's first criterion: the same request twice is the same bytes twice.
     #[test]
     fn the_same_bake_twice_is_bit_identical() {

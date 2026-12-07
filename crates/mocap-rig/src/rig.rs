@@ -324,6 +324,48 @@ impl Profile {
     }
 }
 
+/// One bone of an armature imported from outside this crate ([`Rig::from_armature`]).
+///
+/// The structure and the rest pose only: this is what a glTF skin or a BVH hierarchy actually
+/// carries. Limits, rotation order, bone group and optionality are not in any armature file, so
+/// they come from `like` instead of being invented here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArmatureBone {
+    pub name: String,
+    /// Parent bone, which must come **before** this one. `None` for the single root.
+    pub parent: Option<usize>,
+    /// Head position in world at rest, in this project's conventions (Y-up, metres).
+    pub rest_head: Vec3,
+    /// Bone frame in world at rest, local Y along the bone — the same convention
+    /// [`Joint::rest_rotation`] carries, so an importer states the frame rather than a
+    /// direction and this type never has to guess a roll.
+    pub rest_rotation: Quat,
+    /// Rest length, head to tail. Must be positive: a zero-length bone has no direction, and
+    /// every length in the retarget's proportion measurements would then be a lie.
+    pub length: f32,
+    /// The canonical bone whose **per-bone parameters** this bone takes — group, joint limits,
+    /// rotation order and optionality — or `None` to inherit them from the nearest templated
+    /// ancestor (a helper or twist bone, which nothing drives).
+    ///
+    /// A *hint from the importer*, not an identity claim and not a mapping: the mapping is
+    /// `mocap_retarget::automap`'s and the verdict on it is the conformance report's. It is
+    /// here because an armature file carries no limits at all, and a target whose limits are
+    /// either wide open or closed shut is one the cleanup stage cannot clamp meaningfully.
+    pub like: Option<String>,
+}
+
+/// An armature imported from outside this crate: the input of [`Rig::from_armature`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Armature {
+    /// The character's name, which becomes [`Rig::name`] and the skeleton id of its poses.
+    pub name: String,
+    /// Where the rest pose came from, for [`Rig::rest_source`] — a file name and format, not a
+    /// Blender version: an imported rest pose is the character's, not the baseline's.
+    pub source: String,
+    /// Root first, every parent before its children.
+    pub bones: Vec<ArmatureBone>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Rig {
     pub name: String,
@@ -547,6 +589,172 @@ impl Rig {
                     .ok_or_else(|| RigError::UnknownBone(b.clone()))?;
             }
         }
+        rig.derive_locals();
+        Ok(rig)
+    }
+
+    /// The rig an imported [`Armature`] describes (`IO-6`).
+    ///
+    /// This is the one way to build a `Rig` from outside this crate, and it exists because
+    /// [`Rig::from_toml`] accepts only the canonical bone list in order, so until now the only
+    /// character the workspace could name was one described as a *diff* against the Canonical
+    /// Rig (`mocap_core::protocol::TargetCharacter`) — which cannot express a character the
+    /// diff does not cover. An armature file can.
+    ///
+    /// **What the caller owes and what this owes.** The caller brings the skeleton: the names,
+    /// the hierarchy and the world rest frames, in this project's conventions (Y-up, metres,
+    /// `[x,y,z,w]`), already converted. This derives everything that is a *function* of that —
+    /// the child lists, the local rest transforms, the mirror pairs and the name index — so an
+    /// imported rig cannot arrive with the class of bug `Rig::reindex` exists for: the index is
+    /// built here, from these joints, and a duplicate spelling is refused rather than resolved
+    /// to its lowest index (see "The name index" in SPEC.md).
+    ///
+    /// **What it does not judge.** Whether the armature is *usable* as a retarget target —
+    /// which canonical bone each bone is, whether the required ones are all there, whether the
+    /// hands have five digits — is `mocap-retarget`'s (`automap` and the conformance report),
+    /// and is deliberately not duplicated here. An imported rig carries **no baseline names**
+    /// (`Joint::baseline` is empty), so it makes no identity claim that `automap`'s baseline
+    /// pass or `deformation::channel_joints` could mistake for one, and **no deformation
+    /// channels**: an armature file declares none, and a channel resolved onto a foreign
+    /// skeleton by spelling alone is exactly the wrong-bone write `RET-10` found.
+    ///
+    /// Refused, because the rest of the rig assumes otherwise: an empty armature, more than one
+    /// root, a bone that precedes its parent (every sweep here and in `kinematics` relies on
+    /// parents coming first), two bones with one name, a non-finite rest transform, a bone with
+    /// no length, and an `ArmatureBone::like` naming a bone the Canonical Rig does not have.
+    pub fn from_armature(a: &Armature) -> Result<Rig, RigError> {
+        let invalid = |why: String| RigError::Invalid {
+            what: format!("armature '{}'", a.name),
+            why,
+        };
+        if a.bones.is_empty() {
+            return Err(invalid("it has no bones".into()));
+        }
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for (i, b) in a.bones.iter().enumerate() {
+            match b.parent {
+                None if i > 0 => {
+                    return Err(invalid(format!(
+                        "bone '{}' is a second root; an armature has exactly one",
+                        b.name
+                    )));
+                }
+                Some(_) if i == 0 => {
+                    return Err(invalid("the first bone must be the root".into()));
+                }
+                Some(p) if p >= i => {
+                    return Err(invalid(format!(
+                        "bone '{}' precedes its parent; parents must come first",
+                        b.name
+                    )));
+                }
+                _ => {}
+            }
+            if seen.insert(&b.name, i).is_some() {
+                return Err(invalid(format!("two bones are called '{}'", b.name)));
+            }
+            let finite = b.rest_head.iter().all(|v| v.is_finite())
+                && b.rest_rotation.0.iter().all(|v| v.is_finite())
+                && b.rest_rotation.norm() > 1e-6;
+            if !finite {
+                return Err(invalid(format!("bone '{}' has no rest frame", b.name)));
+            }
+            if !(b.length.is_finite() && b.length > 0.0) {
+                return Err(invalid(format!(
+                    "bone '{}' has length {}, which is not a bone",
+                    b.name, b.length
+                )));
+            }
+        }
+        let canonical = Rig::canonical();
+        // The canonical bone each bone takes its per-bone parameters from: its own `like`, or
+        // the nearest templated ancestor's, or — for a root nothing identified — the canonical
+        // root, which is the only bone a rig is certain to have.
+        let mut template: Vec<usize> = Vec::with_capacity(a.bones.len());
+        for b in &a.bones {
+            let t = match &b.like {
+                Some(n) => canonical
+                    .index(n)
+                    .ok_or_else(|| RigError::UnknownBone(n.clone()))?,
+                None => b.parent.map_or(0, |p| template[p]),
+            };
+            template.push(t);
+        }
+        let mut joints: Vec<Joint> = Vec::with_capacity(a.bones.len());
+        for (i, b) in a.bones.iter().enumerate() {
+            let t = &canonical.joints[template[i]];
+            joints.push(Joint {
+                name: b.name.clone(),
+                parent: b.parent,
+                children: vec![],
+                rest_rotation: b.rest_rotation.normalized(),
+                rest_head: b.rest_head,
+                length: b.length,
+                rest_local: Quat::IDENTITY,
+                rest_offset: [0.0; 3],
+                group: t.group,
+                // A bone no canonical bone was named for is a helper as far as this rig is
+                // concerned: nothing requires it, and nothing will drive it.
+                optional: match &b.like {
+                    Some(_) => t.optional,
+                    None => true,
+                },
+                rotation_order: t.rotation_order,
+                hard: t.hard,
+                soft: t.soft,
+                // Identity stays with the retarget: see the note above.
+                baseline: vec![],
+                // Repaired below, once every bone's template is known.
+                mirror: i,
+            });
+        }
+        for i in 0..joints.len() {
+            if let Some(p) = joints[i].parent {
+                joints[p].children.push(i);
+            }
+            // Mirror partners are paired through the *canonical* bones the two bones were
+            // named for, not by spelling: a foreign armature's side suffix is its own business.
+            let m = canonical.joints[template[i]].mirror;
+            if a.bones[i].like.is_some()
+                && m != template[i]
+                && let Some(j) =
+                    (0..a.bones.len()).find(|&j| a.bones[j].like.is_some() && template[j] == m)
+            {
+                joints[i].mirror = j;
+            }
+        }
+        let mut rig = Rig {
+            name: a.name.clone(),
+            // An armature file declares no face set, and claiming ARKit-52 for one would put 52
+            // shapes in its conformance report that no character has.
+            face_set: String::new(),
+            joints,
+            // Index-keyed and canonical: a target has its own control rig, and nothing
+            // downstream of here reads a target's system bones or markers.
+            system: vec![],
+            markers: vec![],
+            channels: vec![],
+            deformation: Deformation {
+                // The group ranges are the canonical layer's — the canonical rig owns them, and
+                // `Deformation::stretch` must answer for every group — but the shape list is the
+                // shape channels, and there are none.
+                shapes: vec![],
+                ..canonical.deformation.clone()
+            },
+            pivots: vec![],
+            overlap: vec![],
+            baseline: canonical.baseline.clone(),
+            rest_source: a.source.clone(),
+            // Not read off the file: an imported character's proportions are *measured* from
+            // its bone lengths (`mocap_retarget::TargetRig::group_ratio`), which is why that
+            // function measures instead of reading this.
+            proportions: Proportions::default(),
+            // A profile names a subset of the *canonical* bone set, which an imported armature
+            // is not; nothing branches on it outside this type.
+            profile: Profile::Canonical,
+            by_name: BTreeMap::new(),
+        };
+        rig.reindex();
         rig.derive_locals();
         Ok(rig)
     }
@@ -1316,5 +1524,185 @@ mod tests {
             Rig::from_toml(&bad, DEFAULT_REST),
             Err(RigError::Schema { got: 9 })
         ));
+    }
+    /// The canonical rig as an armature with **foreign names**: what an importer hands over.
+    fn canonical_armature(rig: &Rig, prefix: &str) -> Armature {
+        Armature {
+            name: "imported".into(),
+            source: "test armature".into(),
+            bones: rig
+                .joints
+                .iter()
+                .map(|j| ArmatureBone {
+                    name: format!("{prefix}{}", j.name),
+                    parent: j.parent,
+                    rest_head: j.rest_head,
+                    rest_rotation: j.rest_rotation,
+                    length: j.length,
+                    like: Some(j.name.clone()),
+                })
+                .collect(),
+        }
+    }
+
+    /// An armature carrying the canonical skeleton under foreign names builds a rig with the
+    /// canonical geometry, the canonical per-bone parameters, and a name index that answers for
+    /// the bones it has rather than the ones the canonical rig has.
+    ///
+    /// This is the property `IO-6` needed: before it, the only `Rig` obtainable from outside
+    /// this crate was the canonical one, edited in place by a consumer -- and a consumer editing
+    /// it is what left a *stale* name index behind (`RIG-9`). An imported rig cannot: the index
+    /// is built here, from these joints.
+    #[test]
+    fn an_imported_armature_keeps_its_geometry_and_answers_for_its_own_names() {
+        let canonical = Rig::canonical();
+        let a = canonical_armature(&canonical, "fx:");
+        let rig = Rig::from_armature(&a).expect("a well-formed armature");
+
+        assert_eq!(rig.len(), canonical.len());
+        assert_eq!(rig.name, "imported");
+        assert_eq!(rig.rest_source, "test armature");
+        assert_eq!(rig.index("fx:pelvis"), Some(0));
+        assert_eq!(rig.index("pelvis"), None, "it is not the canonical rig");
+        for (i, j) in rig.joints.iter().enumerate() {
+            let c = &canonical.joints[i];
+            assert_eq!(rig.index(&j.name), Some(i), "{}", j.name);
+            // Geometry: carried, not re-derived.
+            assert_eq!(j.rest_head, c.rest_head, "{}", j.name);
+            assert_eq!(j.length, c.length, "{}", j.name);
+            // The locals are derived from the world frames, by the same code `from_toml` uses.
+            // Compared through the dot product rather than `Quat::angle_to`, whose `acos` of an
+            // f32 dot has a ~9e-4 rad noise floor that would hide the difference being checked.
+            assert!(
+                (j.rest_local.dot(c.rest_local).abs() - 1.0).abs() < 1e-6,
+                "{}",
+                j.name
+            );
+            assert!(distance(j.rest_offset, c.rest_offset) < 1e-6, "{}", j.name);
+            assert_eq!(j.parent, c.parent, "{}", j.name);
+            assert_eq!(j.children, c.children, "{}", j.name);
+            // Parameters: the template's, which is what `like` is for.
+            assert_eq!(j.group, c.group, "{}", j.name);
+            assert_eq!(j.hard, c.hard, "{}", j.name);
+            assert_eq!(j.soft, c.soft, "{}", j.name);
+            assert_eq!(j.rotation_order, c.rotation_order, "{}", j.name);
+            assert_eq!(j.optional, c.optional, "{}", j.name);
+            // Mirrors are paired through the canonical bones, not the spelling: the names here
+            // have no side suffix `mirror_name` could read.
+            assert_eq!(j.mirror, c.mirror, "{}", j.name);
+            // No identity claim and no deformation: see `Rig::from_armature`.
+            assert!(j.baseline.is_empty(), "{}", j.name);
+        }
+        assert!(rig.channels.is_empty());
+        assert!(rig.system.is_empty() && rig.markers.is_empty());
+        assert_eq!(rig.face_set, "");
+        // `Deformation::stretch` still answers for every group, so a consumer asking what the
+        // layer allows gets the canonical ranges instead of a panic.
+        for g in Group::ALL {
+            assert_eq!(rig.deformation.stretch(g), canonical.deformation.stretch(g));
+        }
+        assert!(rig.deformation.shapes.is_empty(), "no shape channels");
+        // The rest pose it builds is the rest pose it was given.
+        let (w, cw) = (
+            crate::fk(&rig, &crate::rest_pose(&rig)),
+            crate::fk(&canonical, &crate::rest_pose(&canonical)),
+        );
+        for i in 0..rig.len() {
+            assert!(distance(w.heads[i], cw.heads[i]) < 1e-6);
+        }
+    }
+
+    /// A bone no canonical bone was named for takes its parameters from the nearest ancestor
+    /// that was, is optional, and claims no identity -- the twist/helper-bone case.
+    #[test]
+    fn an_unidentified_bone_inherits_its_parameters_and_requires_nothing() {
+        let canonical = Rig::canonical();
+        let mut a = canonical_armature(&canonical, "");
+        let forearm = canonical.idx("forearm_l");
+        a.bones.push(ArmatureBone {
+            name: "twist".into(),
+            parent: Some(forearm),
+            rest_head: canonical.joints[forearm].rest_head,
+            rest_rotation: canonical.joints[forearm].rest_rotation,
+            length: canonical.joints[forearm].length * 0.5,
+            like: None,
+        });
+        let rig = Rig::from_armature(&a).expect("a well-formed armature");
+        let t = rig.index("twist").expect("the extra bone");
+        assert_eq!(rig.joints[t].group, canonical.joints[forearm].group);
+        assert_eq!(rig.joints[t].hard, canonical.joints[forearm].hard);
+        assert!(rig.joints[t].optional, "nothing requires a helper bone");
+        assert_eq!(rig.joints[t].mirror, t, "it has no partner to pair with");
+        assert!(rig.joints[t].baseline.is_empty());
+        // A root nothing identified falls back to the canonical root's parameters, which is the
+        // only bone every rig is certain to have.
+        let mut rootless = canonical_armature(&canonical, "");
+        rootless.bones[0].like = None;
+        let rig = Rig::from_armature(&rootless).expect("a well-formed armature");
+        assert_eq!(rig.joints[0].group, canonical.joints[0].group);
+        assert_eq!(rig.joints[0].hard, canonical.joints[0].hard);
+    }
+
+    /// Every way an armature can be malformed is refused by name, because the rest of this type
+    /// -- and `kinematics` -- assumes otherwise: one root, parents first, one bone per name, a
+    /// finite rest frame, a positive length, and a `like` the canonical rig has.
+    #[test]
+    fn a_malformed_armature_is_refused_rather_than_repaired() {
+        let canonical = Rig::canonical();
+        let empty = Armature {
+            name: "x".into(),
+            source: String::new(),
+            bones: vec![],
+        };
+        let why = |a: &Armature| match Rig::from_armature(a) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("accepted a malformed armature"),
+        };
+        assert!(why(&empty).contains("no bones"), "{}", why(&empty));
+
+        let mut second_root = canonical_armature(&canonical, "");
+        second_root.bones[1].parent = None;
+        assert!(why(&second_root).contains("second root"));
+
+        let mut unparented = canonical_armature(&canonical, "");
+        unparented.bones[0].parent = Some(0);
+        assert!(why(&unparented).contains("first bone must be the root"));
+
+        let mut out_of_order = canonical_armature(&canonical, "");
+        out_of_order.bones[1].parent = Some(3);
+        assert!(why(&out_of_order).contains("precedes its parent"));
+
+        let mut duplicate = canonical_armature(&canonical, "");
+        duplicate.bones[2].name = duplicate.bones[1].name.clone();
+        assert!(why(&duplicate).contains("two bones are called"));
+
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut head = canonical_armature(&canonical, "");
+            head.bones[4].rest_head[1] = bad;
+            assert!(why(&head).contains("no rest frame"), "{bad}");
+            let mut rot = canonical_armature(&canonical, "");
+            rot.bones[4].rest_rotation = Quat([bad, 0.0, 0.0, 1.0]);
+            assert!(why(&rot).contains("no rest frame"), "{bad}");
+            let mut len = canonical_armature(&canonical, "");
+            len.bones[4].length = bad;
+            assert!(why(&len).contains("not a bone"), "{bad}");
+        }
+        let mut zero = canonical_armature(&canonical, "");
+        zero.bones[4].length = 0.0;
+        assert!(why(&zero).contains("not a bone"));
+
+        let mut unnormalized = canonical_armature(&canonical, "");
+        unnormalized.bones[4].rest_rotation = Quat([0.0; 4]);
+        assert!(why(&unnormalized).contains("no rest frame"));
+
+        let mut unknown = canonical_armature(&canonical, "");
+        unknown.bones[4].like = Some("knee_l".into());
+        assert!(
+            matches!(
+                Rig::from_armature(&unknown),
+                Err(RigError::UnknownBone(ref n)) if n == "knee_l"
+            ),
+            "the canonical rig has no knee: the knee is the head of the shin"
+        );
     }
 }

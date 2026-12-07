@@ -32,6 +32,10 @@ pub enum BvhError {
     },
     #[error("no joint maps to the canonical pelvis (looked for hips/pelvis)")]
     NoRoot,
+    /// Only [`armature`] raises this: a motion import never needs a bone's length, but a
+    /// character is bone lengths.
+    #[error("joint '{0}' has no length: no child to point at and no End Site")]
+    NoLength(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,6 +458,43 @@ fn guess_unit(height: f32) -> f32 {
     }
 }
 
+/// The source's axis change `C` and metres-per-unit, from its rest pose.
+///
+/// Shared by [`import`] and [`armature`] rather than written twice: a take and a character
+/// imported from the same file have to land in the same conventions, or the motion and the
+/// skeleton it is retargeted onto disagree about which way the character faces.
+fn conventions(
+    rig: &Rig,
+    bvh: &Bvh,
+    mapping: &Mapping,
+    unit_scale: Option<f32>,
+    z_up: bool,
+) -> (Quat, f32) {
+    let rest = bvh.world(None);
+    let height = {
+        let ys = rest.iter().map(|(_, p)| if z_up { p[2] } else { p[1] });
+        let (lo, hi) = ys.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), y| {
+            (a.min(y), b.max(y))
+        });
+        hi - lo
+    };
+    let unit = unit_scale.unwrap_or_else(|| guess_unit(height));
+    // Axis conversion C: Z-up -> Y-up, then turn the character so its left is +X.
+    let mut conv = if z_up {
+        Quat::from_axis_angle([1.0, 0.0, 0.0], -std::f32::consts::FRAC_PI_2)
+    } else {
+        Quat::IDENTITY
+    };
+    let (tl, tr) = (rig.idx("thigh_l"), rig.idx("thigh_r"));
+    if let (Some(l), Some(r)) = (mapping.joints[tl], mapping.joints[tr]) {
+        let across = conv.rotate(sub(rest[l].1, rest[r].1));
+        // Yaw so that `across` points along +X.
+        let yaw = (-across[2]).atan2(across[0]);
+        conv = Quat::from_axis_angle([0.0, 1.0, 0.0], yaw) * conv;
+    }
+    (conv, unit)
+}
+
 /// Primary child used for a canonical bone's direction.
 fn direction_child(rig: &Rig, c: usize) -> Option<usize> {
     let name = &rig.joints[c].name;
@@ -476,30 +517,7 @@ pub fn import(rig: &Rig, bvh: &Bvh, opts: &ImportOptions) -> Result<Import, BvhE
     let mapping = Mapping::by_name(rig, bvh);
     let hips = mapping.joints[0].ok_or(BvhError::NoRoot)?;
     let rest = bvh.world(None);
-    let height = {
-        let ys = rest
-            .iter()
-            .map(|(_, p)| if opts.z_up { p[2] } else { p[1] });
-        let (lo, hi) = ys.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), y| {
-            (a.min(y), b.max(y))
-        });
-        hi - lo
-    };
-    let unit = opts.unit_scale.unwrap_or_else(|| guess_unit(height));
-
-    // Axis conversion C: Z-up -> Y-up, then turn the character so its left is +X.
-    let mut conv = if opts.z_up {
-        Quat::from_axis_angle([1.0, 0.0, 0.0], -std::f32::consts::FRAC_PI_2)
-    } else {
-        Quat::IDENTITY
-    };
-    let (tl, tr) = (rig.idx("thigh_l"), rig.idx("thigh_r"));
-    if let (Some(l), Some(r)) = (mapping.joints[tl], mapping.joints[tr]) {
-        let across = conv.rotate(sub(rest[l].1, rest[r].1));
-        // Yaw so that `across` points along +X.
-        let yaw = (-across[2]).atan2(across[0]);
-        conv = Quat::from_axis_angle([0.0, 1.0, 0.0], yaw) * conv;
-    }
+    let (conv, unit) = conventions(rig, bvh, &mapping, opts.unit_scale, opts.z_up);
     let to_ours = |p: Vec3| scale(conv.rotate(p), unit);
     let rest_pos: Vec<Vec3> = rest.iter().map(|(_, p)| to_ours(*p)).collect();
 
@@ -616,6 +634,111 @@ pub fn import(rig: &Rig, bvh: &Bvh, opts: &ImportOptions) -> Result<Import, BvhE
         unmapped,
         unit_scale: unit,
         frame_time: bvh.frame_time,
+    })
+}
+
+/// Options for [`armature`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArmatureOptions {
+    /// Metres per BVH unit; `None` guesses from the skeleton height, as [`import`] does.
+    pub unit_scale: Option<f32>,
+    /// The file is Z-up (most BVH is Y-up).
+    pub z_up: bool,
+    /// The character's name, which becomes the rig's.
+    pub name: String,
+}
+
+impl Default for ArmatureOptions {
+    fn default() -> Self {
+        ArmatureOptions {
+            unit_scale: None,
+            z_up: false,
+            name: "bvh".into(),
+        }
+    }
+}
+
+/// Import a BVH **hierarchy** as an armature: the character, not the motion (`IO-6`).
+///
+/// [`import`] reads the same file's `MOTION` block onto the Canonical Rig; this reads its
+/// `HIERARCHY` block as a skeleton in its own right, so a BVH file can be the *target* of a
+/// retarget and not only its source. [`mocap_rig::Rig::from_armature`] turns the result into a
+/// `Rig`, and `mocap-retarget` decides whether that rig is a usable target — this crate is
+/// NEUTRAL and names no mapper crate, which is also why the mapping is not computed here.
+///
+/// **BVH, not glTF.** The acceptance criterion allows either; BVH is what this crate already
+/// parses, unit-guesses and axis-converts, so the importer is a hierarchy walk over
+/// [`Bvh::world`] rather than a second file format. A glTF *reader* does not exist here (the
+/// glTF side is write-only), so the skin route is still absent — see SPEC.md.
+///
+/// **Deriving what a hierarchy does not carry.** A BVH joint has an offset and no bone frame,
+/// so each bone's frame is the minimal-twist one: local Y along the direction from its head to
+/// its tail ([`Quat::between`] from `+Y`), with no roll, because the file states none. The tail
+/// is, in order: the joint the canonical bone's `direction_child` maps to (so a hips joint
+/// points up its spine and not down a leg), else the child furthest from the head, else the
+/// `End Site`. A joint with none of those has no length and is refused
+/// ([`BvhError::NoLength`]) rather than imported as a zero-length bone, which would make every
+/// proportion measured off it a lie.
+///
+/// Units and axes are `conventions`' — the same conversion `import` applies, so the clip and
+/// the character from one file agree on which way it faces.
+pub fn armature(
+    rig: &Rig,
+    bvh: &Bvh,
+    opts: &ArmatureOptions,
+) -> Result<mocap_rig::rig::Armature, BvhError> {
+    use mocap_rig::rig::{Armature, ArmatureBone};
+
+    let mapping = Mapping::by_name(rig, bvh);
+    let (conv, unit) = conventions(rig, bvh, &mapping, opts.unit_scale, opts.z_up);
+    let rest = bvh.world(None);
+    let rest_pos: Vec<Vec3> = rest
+        .iter()
+        .map(|(_, p)| scale(conv.rotate(*p), unit))
+        .collect();
+    // The canonical bone each source joint was found for, which is `ArmatureBone::like`: a
+    // hint for the per-bone parameters an armature file does not carry, not a mapping.
+    let mut like: Vec<Option<String>> = vec![None; bvh.joints.len()];
+    for (c, m) in mapping.joints.iter().enumerate() {
+        if let Some(b) = m {
+            like[*b] = Some(rig.joints[c].name.clone());
+        }
+    }
+    let mut bones = Vec::with_capacity(bvh.joints.len());
+    for (b, j) in bvh.joints.iter().enumerate() {
+        let head = rest_pos[b];
+        let tail = like[b]
+            .as_deref()
+            .and_then(|n| rig.index(n))
+            .and_then(|c| direction_child(rig, c))
+            .and_then(|k| mapping.joints[k])
+            .map(|bk| rest_pos[bk])
+            .or_else(|| {
+                bvh.children(b)
+                    .max_by(|&x, &y| {
+                        distance(rest_pos[x], head).total_cmp(&distance(rest_pos[y], head))
+                    })
+                    .map(|k| rest_pos[k])
+            })
+            .or_else(|| j.end_site.map(|e| add(head, scale(conv.rotate(e), unit))))
+            .ok_or_else(|| BvhError::NoLength(j.name.clone()))?;
+        let dir = sub(tail, head);
+        if length(dir) <= 1e-6 {
+            return Err(BvhError::NoLength(j.name.clone()));
+        }
+        bones.push(ArmatureBone {
+            name: j.name.clone(),
+            parent: j.parent,
+            rest_head: head,
+            rest_rotation: Quat::between([0.0, 1.0, 0.0], dir),
+            length: length(dir),
+            like: like[b].clone(),
+        });
+    }
+    Ok(Armature {
+        name: opts.name.clone(),
+        source: "BVH hierarchy".into(),
+        bones,
     })
 }
 
@@ -1659,5 +1782,186 @@ Frame Time: 0.04
             Err(BvhError::NoRoot)
         );
         assert!(BvhError::NoRoot.to_string().contains("hips/pelvis"));
+    }
+    /// The hierarchy of a canonical export, imported back as an **armature**: the skeleton the
+    /// file describes, not the motion in it (`IO-6`).
+    ///
+    /// Bone **heads** come back to 0.1 mm for all 55 (the export writes offsets as decimal
+    /// text). Bone **frames and lengths** come back for 50 of them, and the five exceptions are
+    /// pinned here with their measured deviation rather than tolerated by a loose bound,
+    /// because they are a property of the format and not of this importer: a BVH hierarchy
+    /// states where the *next joint* is, never where a bone ends or how it is rolled, so a bone
+    /// whose canonical tail is not its child's head cannot come back.
+    ///
+    /// Measured, canonical rest pose, angle between the canonical bone direction and the
+    /// imported one: **`head` 2.063 rad** -- its children are the jaw and the eyes, not the top
+    /// of the skull, so the imported head bone points at the jaw; **both clavicles 0.108 rad**
+    /// and **both hands 0.126 rad**, whose tails sit past the shoulder and the knuckle the
+    /// chain continues from. Everything else is within `FRAME_TOL`.
+    ///
+    /// None of that makes the import wrong: the retarget's rest alignment is what removes a
+    /// rest-frame difference (`mocap_retarget::align`), and conformance reports it as rest
+    /// deviation. It is, however, exactly what a glTF **skin** would not lose, since its
+    /// inverse bind matrices carry each joint's full rest frame -- see SPEC.md.
+    #[test]
+    fn a_canonical_hierarchy_imports_back_as_the_canonical_skeleton() {
+        /// Tolerance on a bone direction, rad: above `Quat::angle_to`'s ~9e-4 noise floor and
+        /// the decimal text's.
+        const FRAME_TOL: f32 = 2e-3;
+        /// The bones a hierarchy cannot state, and the measured deviation of each.
+        const UNSTATEABLE: [(&str, f32); 5] = [
+            ("head", 2.063),
+            ("clavicle_l", 0.108),
+            ("clavicle_r", 0.108),
+            ("hand_l", 0.126),
+            ("hand_r", 0.126),
+        ];
+
+        let rig = Rig::canonical();
+        let text = export(&rig, &[rest_pose(&rig)], 1.0 / 30.0);
+        let bvh = Bvh::parse(&text).unwrap();
+        let a = armature(&rig, &bvh, &ArmatureOptions::default()).unwrap();
+        assert_eq!(a.bones.len(), rig.len(), "one bone per canonical bone");
+        assert_eq!(a.source, "BVH hierarchy");
+        let rw = fk(&rig, &rest_pose(&rig));
+        for b in &a.bones {
+            let c = rig.index(&b.name).expect("a canonical name");
+            assert_eq!(b.like.as_deref(), Some(b.name.as_str()), "{}", b.name);
+            assert!(distance(b.rest_head, rw.heads[c]) < 1e-4, "{}", b.name);
+            let want = normalize(sub(rw.tail(&rig, c), rw.heads[c]));
+            let got = b.rest_rotation.rotate([0.0, 1.0, 0.0]);
+            let off = Quat::between(want, got).to_axis_angle().1;
+            match UNSTATEABLE.iter().find(|(n, _)| *n == b.name) {
+                Some((_, measured)) => assert!(
+                    (off - measured).abs() < 0.01,
+                    "{}: {off} rad, the pinned measurement is {measured}",
+                    b.name
+                ),
+                None => {
+                    assert!(off < FRAME_TOL, "{}: {off} rad", b.name);
+                    assert!(
+                        (b.length - rig.joints[c].length).abs() < 1e-4,
+                        "{}: {} vs {}",
+                        b.name,
+                        b.length,
+                        rig.joints[c].length
+                    );
+                }
+            }
+        }
+
+        // And the rig it builds: the world rest pose of the import is the rest pose of the
+        // armature, which is what makes the derived local transforms right rather than merely
+        // present.
+        let imported = mocap_rig::Rig::from_armature(&a).expect("a valid armature");
+        let iw = fk(&imported, &rest_pose(&imported));
+        for (i, b) in a.bones.iter().enumerate() {
+            assert!(distance(iw.heads[i], b.rest_head) < 1e-5, "{}", b.name);
+        }
+    }
+
+    /// A centimetre, Z-up, Mixamo-named hierarchy imports to metres and Y-up, through the same
+    /// `conventions` the motion import uses -- which is the point of sharing it.
+    #[test]
+    fn an_imported_armature_lands_in_this_projects_conventions() {
+        let rig = Rig::canonical();
+        let text = export(&rig, &[rest_pose(&rig)], 1.0 / 30.0);
+        // Centimetres and Z-up: scale every offset by 100 and swap the Y and Z columns.
+        let zup = |t: &str| -> String {
+            t.lines()
+                .map(|l| match l.trim().strip_prefix("OFFSET ") {
+                    Some(v) => {
+                        let n: Vec<f32> = v
+                            .split_whitespace()
+                            .map(|x| x.parse::<f32>().unwrap() * 100.0)
+                            .collect();
+                        format!("  OFFSET {} {} {}", n[0], -n[2], n[1])
+                    }
+                    None => l.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let bvh = Bvh::parse(&zup(&text)).unwrap();
+        let a = armature(
+            &rig,
+            &bvh,
+            &ArmatureOptions {
+                z_up: true,
+                name: "zup".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rw = fk(&rig, &rest_pose(&rig));
+        for b in &a.bones {
+            let c = rig.index(&b.name).expect("a canonical name");
+            // 0.1 mm again: the conversion is a rotation and a scale, so the error is the
+            // decimal text's, multiplied by the 0.01 unit guess.
+            assert!(
+                distance(b.rest_head, rw.heads[c]) < 1e-4,
+                "{}: {:?} vs {:?}",
+                b.name,
+                b.rest_head,
+                rw.heads[c]
+            );
+        }
+    }
+
+    /// A source bone no canonical bone was found for carries no identity at all, and the bone
+    /// it hangs off still does. This is the twist-bone case, and the reason `like` is optional.
+    #[test]
+    fn a_source_bone_with_no_canonical_bone_takes_no_identity() {
+        let rig = Rig::canonical();
+        let text = export(&rig, &[rest_pose(&rig)], 1.0 / 30.0)
+            // An extra segment between the forearm and the hand, as a twist rig has.
+            .replace(
+                "JOINT hand_l",
+                "JOINT forearm_twist_l\n{\nOFFSET 0 0 0\nCHANNELS 3 Zrotation Xrotation Yrotation\nJOINT hand_l",
+            );
+        // The inserted block needs its closing brace, which goes at the end of the file's
+        // last subtree, and its three channels need three more values in the one motion row.
+        // Every rotation channel of a rest frame is zero, so where in the row they sit does
+        // not matter; re-parsing decides whether both were done right.
+        let text = text
+            .replacen("MOTION", "}\nMOTION", 1)
+            .trim_end()
+            .to_string()
+            + " 0 0 0\n";
+        let bvh = Bvh::parse(&text).unwrap();
+        let a = armature(&rig, &bvh, &ArmatureOptions::default()).unwrap();
+        let twist = a
+            .bones
+            .iter()
+            .position(|b| b.name == "forearm_twist_l")
+            .expect("the extra bone is in the armature");
+        assert_eq!(a.bones[twist].like, None, "nothing identified it");
+        let imported = mocap_rig::Rig::from_armature(&a).expect("a valid armature");
+        let j = &imported.joints[twist];
+        assert!(j.baseline.is_empty(), "an imported bone claims no identity");
+        assert!(j.optional, "a bone nothing drives is not required");
+        // It inherits the forearm's parameters from its nearest templated ancestor, so a
+        // cleanup clamp on it is the forearm's clamp and not an open or a closed one.
+        let forearm = &imported.joints[imported.index("forearm_l").unwrap()];
+        assert_eq!(j.group, forearm.group);
+        assert_eq!(j.hard, rig.joints[rig.idx("forearm_l")].hard);
+    }
+
+    /// A leaf with no `End Site` has no length, and a bone with no length is refused rather
+    /// than imported as a point: every proportion measured off it would be a lie.
+    #[test]
+    fn a_bone_with_no_length_is_refused() {
+        let rig = Rig::canonical();
+        let no_end = TINY
+            .replace("    End Site\n    {\n      OFFSET 0 -80 0\n    }\n", "")
+            .replace("End Site", "Ignored");
+        let bvh = Bvh::parse(&no_end).unwrap();
+        assert!(
+            bvh.joints.iter().all(|j| j.end_site.is_none()),
+            "the fixture has no End Site left"
+        );
+        let e = armature(&rig, &bvh, &ArmatureOptions::default()).unwrap_err();
+        assert_eq!(e, BvhError::NoLength("LeftUpLeg".into()));
+        assert!(e.to_string().contains("has no length"), "{e}");
     }
 }

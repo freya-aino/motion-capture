@@ -5,7 +5,7 @@ Status: implemented · Owner: freya · Last revised: 2026-12-07
 Take files and mocap-file import. Camera capture, video decode, calibration and clock sync are provided by the external capture system and are out of scope (see [mocap-vision](../mocap-vision/SPEC.md#input)).
 
 - Takes: header (schema version, topology ids, session info), chunked frame list, optional random-access index. Source video is referenced, not embedded.
-- Importers: BVH first (confidence = 1, so the mapper can be developed on clean data), FBX later.
+- Importers: BVH first (confidence = 1, so the mapper can be developed on clean data), FBX later. A BVH file's `HIERARCHY` block also imports as an **armature** — a character to retarget *onto* — see *Armature import* below.
 - Exporters: glTF 2.0 (`.glb`) animation clips of the Canonical Rig, for game engines.
 - Frame format and validation live in [mocap-core](../mocap-core/SPEC.md).
 
@@ -32,6 +32,72 @@ Import converts units and axes to this project's conventions (Y-up, metres, char
 Tested: a fixed-seed clip of canonical poses exported and re-imported against `canonical::observe` (positions to 2 mm, rotations to 5e-3 rad — above `Quat::angle_to`'s ~9e-4 rad noise floor and the decimal-degree channel text); unit guessing for metres, centimetres and inches plus an explicit override; Z-up and -Z-facing sources landing on the same motion as the reference; the formula above asserted bone by bone, both at the source's rest and against the source's own world rotation on later frames; a source with one **more** chain segment (an unmapped forearm twist, which must not change the result at all) and with three **fewer** (`upper_chest` and both toes, which are reported unmapped, left out of the observation, and whose gaps the neighbouring bones fold over — the foot taking its direction from the source's End Site). Malformed input is covered case by case: bad hierarchy, channel-count mismatch in both directions, non-numeric data, a truncated motion block, and a frame time that is zero, negative, NaN or infinite.
 
 Parser bounds found while writing those tests: the hierarchy is parsed by recursion, so nesting deeper than `bvh::MAX_DEPTH` is now a parse error rather than a stack overflow; `Frames:` only hints at a capacity instead of sizing the frame vector; and an infinite frame time is rejected alongside NaN, because it made the first timestamp `0 * inf` = NaN.
+
+## Armature import
+
+`bvh::armature` reads a BVH `HIERARCHY` block as a **skeleton in its own right**, and
+`mocap_rig::Rig::from_armature` turns the result into a `Rig` a retarget target can be built from
+(`IO-6`). `bvh::import` reads the same file's `MOTION` block onto the Canonical Rig; this reads
+its hierarchy as a character, so a BVH file can be the *target* of a retarget and not only its
+source. `mocap bake --target` accepts one ([mocap-cli](../mocap-cli/SPEC.md)).
+
+**Why this bounded everything else.** `Rig::from_toml` accepts only the canonical bone list in
+order, so the only character the workspace could name was a *diff against the Canonical Rig*
+(`mocap_core::protocol::TargetCharacter`, which `CLI-3` had to invent) — and a diff cannot express
+a character it has no `drop`/`insert`/`names` entry for. An armature file states what the skeleton
+*is*.
+
+**BVH and not glTF.** The acceptance criterion allowed either. BVH is what this crate already
+parses, unit-guesses and axis-converts, so the importer is a hierarchy walk over `Bvh::world`
+rather than a second file format; the units and axes come from the same `conventions` the motion
+import uses, extracted into one function rather than written twice, so a clip and a character read
+from one file agree on which way it faces. **The glTF route is not then cheap — it is absent**: the
+glTF side of this crate is write-only, there is no reader at all, and a skin import means parsing
+the JSON, the accessors, the node hierarchy and the inverse bind matrices. It is also not merely
+an alternative: a skin carries strictly *more* than a BVH hierarchy, which is what the measurement
+below is about.
+
+**What a hierarchy cannot state, measured.** A BVH joint has an offset and no bone frame, so each
+bone's frame is derived as the minimal-twist one — local Y along head-to-tail, no roll, because the
+file states none — with the tail taken, in order, from the joint the canonical bone's
+`direction_child` maps to (so a hips joint points up its spine and not down a leg), else the child
+furthest from the head, else the `End Site`. Exporting the canonical rest pose and importing the
+hierarchy back therefore returns all 55 bone **heads** to 0.1 mm, and 50 of 55 bone frames and
+lengths; the five it cannot are pinned with their measured deviation in
+`a_canonical_hierarchy_imports_back_as_the_canonical_skeleton`:
+
+| Bone | Deviation | Why |
+| --- | --- | --- |
+| `head` | **2.063 rad** | its children are the jaw and the eyes, not the top of the skull |
+| `clavicle_l`, `clavicle_r` | **0.108 rad** | the tail sits past the shoulder the chain continues from |
+| `hand_l`, `hand_r` | **0.126 rad** | the tail sits past the knuckle the fingers continue from |
+
+Everything else is within 2e-3 rad, above `Quat::angle_to`'s ~9e-4 noise floor. None of that makes
+the import wrong — a rest-frame difference is what the retarget's rest alignment removes, and
+conformance reports it as rest deviation — but it is the honest bound on this route: a glTF skin's
+inverse bind matrices carry each joint's full rest frame, and would lose none of it.
+
+A bone with no child and no `End Site` has no length and is **refused** (`BvhError::NoLength`)
+rather than imported as a point: a zero-length bone has no direction, and every proportion
+measured off it (`TargetRig::group_ratio` measures them) would be a lie.
+
+**What the importer does not decide.** This crate is NEUTRAL and names no mapper crate, so the
+canonical-to-target *mapping* is not computed here: each bone carries at most a hint of the
+canonical bone its per-bone parameters came from (`ArmatureBone::like`, from this module's own
+alias table), the mapping is `mocap_retarget::automap`'s and the verdict is the conformance
+report's. An imported rig also carries no baseline names and no deformation channels — see
+[mocap-rig](../mocap-rig/SPEC.md#building-a-rig-from-an-armature-io-6), which owns both decisions.
+
+Measured on the Mixamo-renamed fixture of that same export (`mocap-cli`'s `foreign_bvh`): 55 bones
+arrive, all 55 are driven, nothing required or optional is missing and the character conforms.
+
+### What is still absent here
+
+- **A glTF skin importer**, and with it the bone roll and the three tails above. Write-only today.
+- **Z-up and non-metre sources through `--target`**: `ArmatureOptions` carries `z_up` and
+  `unit_scale` and the motion import's tests cover both, but `--target` names a file and no flags,
+  so it imports with the defaults (Y-up, guessed units).
+- **A declared deformation layer or face set**, which no file format in this crate carries.
 
 ## glTF
 
@@ -69,7 +135,6 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `IO-6` | **Nothing in the workspace can import an armature.** `Rig::from_toml` accepts only the canonical bone list in order, `Rig::by_name` is private so a rig cannot be built from outside `mocap-rig`, and `mocap-retarget`'s `fixture` is `#[cfg(test)]`. `CLI-3` therefore had to invent a *diff-against-canonical* description for `--target`, which cannot express a character the diff does not cover. Importing an armature is this crate's work, next to the BVH importer. | A real armature (glTF skin or BVH hierarchy) imports to a `Rig` a retarget target can be built from, and `mocap bake --target` accepts it alongside the diff format. | `CLI-3` | P4 |
 | `IO-3` | **An FBX writer.** Named as *later* throughout; no engine importer has been tested at all. | Gated on which engine is supported first: the delivery path (streamed feed, glTF clips, FBX) follows from that answer rather than preceding it. | decision | P4 |
 | `IO-4` | **A tested engine importer.** The Blender test is a real consumer; no engine is. | One engine imports an exported clip and reconstructs the skeleton and animation to a stated tolerance. | decision, engine | P4 |
 

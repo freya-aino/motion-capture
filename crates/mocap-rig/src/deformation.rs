@@ -44,9 +44,11 @@ fn canonical_rig() -> &'static Rig {
 /// canonical bone's identity rather than its spelling: a rename rewrites `Joint::name` and
 /// nothing else, a drop clones the joints it keeps, and an inserted bone carries no baseline at
 /// all, so a derived target still names its canonical bones here. Then the canonical spelling,
-/// for a rig that carries no baseline data (an armature from outside this crate, once `IO-6`
-/// can import one) and for a channel on a bone the canonical rig does not have at all, which
-/// can only be meant by name. Then nothing: the bone is absent and the channel writes nothing
+/// for a rig that carries no baseline data — an armature imported from outside this crate
+/// ([`Rig::from_armature`], `IO-6`), which claims no identity on purpose — and for a channel on
+/// a bone the canonical rig does not have at all, which can only be meant by name. An imported
+/// rig declares no channels, so that branch is reachable only for one *given* channels after
+/// import. Then nothing: the bone is absent and the channel writes nothing
 /// for it — see [`bone_scales`].
 ///
 /// Identity before spelling, which is the other way round from `mocap-io`'s `bind_joint`
