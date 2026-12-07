@@ -8,13 +8,34 @@
 //! asynchronous [`Event`]s for the streams the client subscribed to.
 
 use crate::calibration::Calibration;
+use crate::clip::{Curve, ReduceOptions};
+use crate::math::Vec3;
 use crate::mode::Mode;
 use crate::pose::PoseFrame;
 use crate::stream::Frame;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The protocol is versioned together with the stream schema.
 pub const PROTOCOL_VERSION: (u16, u16) = crate::stream::SCHEMA_VERSION;
+
+/// Handshake capability names for the additive commands a client must not send blind.
+///
+/// An additive *field* is ignorable by an older peer, so no capability is needed for one; an
+/// additive *command* is not, because an older daemon's `Command` cannot decode a variant it has
+/// never heard of (SPEC.md, "Versioning"). A client therefore looks for the name in
+/// [`ServerMessage::Welcome`]'s `capabilities` before sending the command, and the names are
+/// published here so the two sides spell them identically.
+pub mod capability {
+    /// The daemon honours [`super::Command::Bake`]'s `reduce` and sends
+    /// [`super::Event::BakeKeys`] before the pose stream.
+    pub const BAKE_REDUCE: &str = "bake_reduce";
+    /// The daemon answers [`super::Command::DescribeRig`].
+    pub const DESCRIBE_RIG: &str = "describe_rig";
+
+    /// Every capability this module names, for a client that mirrors the list.
+    pub const ADDITIVE: &[&str] = &[BAKE_REDUCE, DESCRIBE_RIG];
+}
 
 pub type SessionId = u64;
 pub type JobId = u64;
@@ -46,7 +67,10 @@ pub enum ClientMessage {
 /// `reason` stays the human-readable text; this is the part clients may branch on. A cause this
 /// client does not know, and a message from a daemon that predates the field, both decode as
 /// [`RefusalKind::Other`] — so adding a cause here is not a breaking change.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Every cause is a unit variant, and stays one: that is what lets an older client skip one it
+/// has never heard of. A cause needing a payload would be a major bump, not an added variant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum RefusalKind {
     /// The client's protocol major version is incompatible with the daemon's.
     IncompatibleVersion,
@@ -54,6 +78,46 @@ pub enum RefusalKind {
     ExpectedHello,
     #[default]
     Other,
+}
+
+impl RefusalKind {
+    /// Variant names as they go over the wire (externally tagged, so the bare name).
+    pub const NAMES: &'static [&'static str] = &["IncompatibleVersion", "ExpectedHello", "Other"];
+}
+
+/// Hand-written so an unknown cause becomes [`RefusalKind::Other`] instead of a decode error:
+/// serde's `#[serde(other)]` covers only internally tagged enums, and a derived impl rejects any
+/// variant it does not know — which would make every later cause a breaking change for older
+/// clients, the opposite of what the minor-version rule promises (SPEC.md, "Versioning").
+impl<'de> Deserialize<'de> for RefusalKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Kind;
+
+        impl<'de> serde::de::Visitor<'de> for Kind {
+            type Value = RefusalKind;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a refusal kind")
+            }
+
+            fn visit_enum<A: serde::de::EnumAccess<'de>>(
+                self,
+                data: A,
+            ) -> Result<RefusalKind, A::Error> {
+                use serde::de::VariantAccess;
+
+                let (name, body) = data.variant::<String>()?;
+                body.unit_variant()?;
+                Ok(match name.as_str() {
+                    "IncompatibleVersion" => RefusalKind::IncompatibleVersion,
+                    "ExpectedHello" => RefusalKind::ExpectedHello,
+                    _ => RefusalKind::Other,
+                })
+            }
+        }
+
+        d.deserialize_enum("RefusalKind", RefusalKind::NAMES, Kind)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -105,6 +169,107 @@ pub enum StreamKind {
     Governor,
 }
 
+/// Schema version of a [`TargetCharacter`] description.
+///
+/// The description is versioned by this number rather than by the protocol's minor rule: its
+/// field set is fixed per schema, so a description this build does not understand is refused
+/// whole instead of half-applied. Growing the description is a schema bump; what the *protocol*
+/// minor rule covers is [`SessionOptions::target`] itself, which an older peer ignores.
+pub const TARGET_SCHEMA: u32 = 1;
+
+/// The output character a session drives, as a **diff against the Canonical Rig**.
+///
+/// Why a diff and not an armature: **nothing in the workspace imports an armature** (`IO-6`) —
+/// `mocap_rig`'s loader accepts only the canonical bone list, in order — so the only character
+/// that can be named today is one described by how it differs from the Canonical Rig: the bones
+/// it does not have, the extra ones it has, its proportions and its names. That is a real bound
+/// on what a session can be handed, and it is stated rather than hidden: a character whose
+/// differences this format cannot express cannot be driven yet.
+///
+/// The same shape is what `mocap bake --target` reads from a TOML file, so a client over the
+/// socket and the CLI on the command line send one description and get one character; the
+/// builder that turns it into a rig is `mocap_retarget::target::build`, because this crate
+/// depends on no workspace crate and cannot name `Rig`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetCharacter {
+    /// Must be [`TARGET_SCHEMA`]; anything else is refused rather than half-understood.
+    pub schema: u32,
+    /// The character's name, which becomes the skeleton id of its poses.
+    pub name: String,
+    /// Canonical bones the character does not have, with their children reparented. Dropping a
+    /// bone the retarget requires is not an error here: it makes the character non-conformant,
+    /// which is answered with the conformance report rather than second-guessed.
+    #[serde(default)]
+    pub drop: Vec<String>,
+    /// Extra segments the character has and the Canonical Rig does not.
+    #[serde(default)]
+    pub insert: Vec<TargetInsert>,
+    #[serde(default)]
+    pub proportions: TargetProportions,
+    /// Target bone name per bone, keyed by the name the bone has after `drop` and `insert` (a
+    /// canonical name, or an inserted bone's own). Bones with no entry keep their name.
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
+    /// Explicit canonical-to-target mapping. Empty means the builder automaps the character,
+    /// which is the normal case.
+    #[serde(default)]
+    pub mapping: BTreeMap<String, String>,
+}
+
+impl TargetCharacter {
+    /// The character `name` with no differences from the Canonical Rig yet: the starting point
+    /// a client fills in, at this build's schema.
+    pub fn new(name: impl Into<String>) -> TargetCharacter {
+        TargetCharacter {
+            schema: TARGET_SCHEMA,
+            name: name.into(),
+            drop: vec![],
+            insert: vec![],
+            proportions: TargetProportions::default(),
+            names: BTreeMap::new(),
+            mapping: BTreeMap::new(),
+        }
+    }
+}
+
+/// An extra, undriven bone: inserted at `above`'s head, taking half its length, with `above`
+/// hanging off it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetInsert {
+    pub name: String,
+    pub above: String,
+}
+
+/// Segment proportions, as ratios against the Canonical Rig (1 = unchanged).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetProportions {
+    #[serde(default = "unit")]
+    pub scale: f32,
+    /// Per-group ratios. Keyed by [`JointGroup`] — the group vocabulary this crate already
+    /// publishes for [`RigDescription`], in the same snake-case spelling the rig description
+    /// files use, so a client reads one vocabulary and not two. [`JointGroup::Other`] is not a
+    /// proportion group and the builder refuses it, which is also what an unknown group name
+    /// decodes to.
+    #[serde(default)]
+    pub group: BTreeMap<JointGroup, f32>,
+}
+
+impl Default for TargetProportions {
+    fn default() -> TargetProportions {
+        TargetProportions {
+            scale: 1.0,
+            group: BTreeMap::new(),
+        }
+    }
+}
+
+fn unit() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionOptions {
     pub mode: Mode,
@@ -115,6 +280,56 @@ pub struct SessionOptions {
     /// Fixed output rate for the engine stream (Live); defaults to the simulation tick.
     #[serde(default)]
     pub engine_rate_hz: Option<f32>,
+    /// The output character this session drives, described as a diff against the Canonical Rig.
+    ///
+    /// `None` — and a client that predates the field, which cannot send it at all — means the
+    /// session's own poses stay canonical unless the *daemon* was configured with a character.
+    /// A description that does not conform is refused when the session is created, with the
+    /// conformance report as the reason, so nothing half-configured is left behind.
+    #[serde(default)]
+    pub target: Option<TargetCharacter>,
+}
+
+/// Geometry of the camera a style is staged for, in **this crate's conventions**: right-handed,
+/// Y-up, metres (SPEC.md, "Conventions"). A client whose scene is Z-up converts before sending,
+/// the way the Blender addon's `convert` already converts poses.
+///
+/// Why the geometry travels with the style rather than in a camera registry: a registry would be
+/// daemon state with a lifetime rule, and the style pass would stop being a pure function of the
+/// message it is given — which is the property the daemon's causality gate rests on. One optional
+/// field costs neither.
+///
+/// `target` is a look-at point, not a direction, because that is what a client reads off a scene
+/// camera; the view direction is `target - position` and is undefined when the two coincide. No
+/// up vector and no roll: `mocap-style`'s view rebuilds an upright basis from world up, so a
+/// rolled camera would be staged for as if it were upright and carrying the roll would promise
+/// something no consumer honours.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraView {
+    /// Camera position in world space, metres.
+    pub position: Vec3,
+    /// The point the camera looks at, world space, metres.
+    pub target: Vec3,
+    /// Lens focal length, millimetres.
+    pub focal_length_mm: f32,
+    /// Sensor width, millimetres — the horizontal fit, which is what `horizontal_fov` reads.
+    pub sensor_width_mm: f32,
+}
+
+impl CameraView {
+    /// Horizontal field of view in radians: `2 * atan(sensor / 2f)`.
+    ///
+    /// Derived here rather than in each consumer, because every consumer of this message wants
+    /// the same angle and two derivations of it would be two chances to disagree. Zero (and any
+    /// non-positive focal length) is not a field of view, and reads as `None` rather than as a
+    /// fabricated default.
+    pub fn horizontal_fov(&self) -> Option<f32> {
+        if self.focal_length_mm > 0.0 && self.sensor_width_mm > 0.0 {
+            Some(2.0 * (self.sensor_width_mm / (2.0 * self.focal_length_mm)).atan())
+        } else {
+            None
+        }
+    }
 }
 
 /// Style controls (mocap-style). `s = 0` is physical realism.
@@ -123,9 +338,19 @@ pub struct Style {
     pub s: f32,
     #[serde(default)]
     pub text: Option<String>,
-    /// Camera used for camera-referenced staging.
+    /// Camera used for camera-referenced staging, by name. Resolved against the session's
+    /// [`Calibration`], so only a camera the capture system reported can be named this way.
     #[serde(default)]
     pub camera: Option<String>,
+    /// The staging camera's geometry, for a camera that is *not* in any calibration — a client's
+    /// own scene camera. Additive and `#[serde(default)]`: a peer that predates it sends nothing
+    /// and a peer that does not know it skips it, which is why carrying it is a minor bump.
+    ///
+    /// When both are present the geometry is the more specific answer and a consumer prefers it;
+    /// `camera` then remains the name to show a user. Neither present means no camera-referenced
+    /// staging, and a consumer abstains rather than inventing a view.
+    #[serde(default)]
+    pub view: Option<CameraView>,
     #[serde(default)]
     pub squash_stretch: bool,
 }
@@ -136,6 +361,7 @@ impl Default for Style {
             s: 0.0,
             text: None,
             camera: None,
+            view: None,
             squash_stretch: false,
         }
     }
@@ -194,6 +420,39 @@ pub enum Command {
         end: Option<u64>,
         #[serde(default = "one")]
         step: u64,
+        /// Keyframe tolerances for the bake. `None` — and an older client, which cannot send the
+        /// field at all — means the dense stream: one key per delivered frame on every curve.
+        ///
+        /// `Some` asks the daemon to reduce (`mocap_retarget::clip::reduce`, which owns the
+        /// algorithm) and to send the resulting key set as [`Event::BakeKeys`] *before* the pose
+        /// stream, so a client can allocate its curves before the first pose arrives. The poses
+        /// themselves stay dense: the key set says which of them a curve has to be keyed on, so
+        /// a client that ignores it still receives a correct, dense take.
+        #[serde(default)]
+        reduce: Option<ReduceOptions>,
+    },
+    /// Describe the joints of a skeleton, so a client needing the layer partition or the joint
+    /// names mirrors nothing. Answered with [`Reply::Rig`].
+    ///
+    /// Gated on [`capability::DESCRIBE_RIG`]: an additive command is not ignorable by a daemon
+    /// that predates it, so a client checks the handshake first.
+    DescribeRig {
+        skeleton_id: String,
+        /// Which session's skeleton to describe, or `None` for the daemon's own rig.
+        ///
+        /// A session may drive a character of its own ([`SessionOptions::target`], `CORE-10`),
+        /// and that character's skeleton is *not* the daemon's: without this field the client
+        /// that just configured it asks about a skeleton the daemon does not hold and is
+        /// refused, which is the one client that most needs the answer (`CORE-11`).
+        ///
+        /// Additive and `#[serde(default)]`, so it is ignorable in both directions: a daemon
+        /// that predates it skips the field and answers from its own rig, and a client that
+        /// predates it sends nothing and gets what it always got. Being ignored is not the
+        /// same as being answered, so `skeleton_id` is still sent and still echoed: a client
+        /// asking an older daemon about its character names a skeleton that daemon does not
+        /// hold and gets a refusal, not the wrong rig.
+        #[serde(default)]
+        session: Option<SessionId>,
     },
     CancelJob {
         job: JobId,
@@ -210,10 +469,111 @@ pub enum Reply {
     Ok,
     Status(DaemonStatus),
     Sessions(Vec<SessionInfo>),
-    SessionCreated { session: SessionId },
+    SessionCreated {
+        session: SessionId,
+    },
     Take(TakeSummary),
-    JobStarted { job: JobId },
-    Recorded { path: String, frames: u64 },
+    JobStarted {
+        job: JobId,
+    },
+    Recorded {
+        path: String,
+        frames: u64,
+    },
+    /// Answer to [`Command::DescribeRig`].
+    Rig(RigDescription),
+}
+
+/// Which part of a skeleton a joint belongs to — the grouping a client needs to partition a
+/// bake into layers.
+///
+/// The names are the ones `mocap-rig`'s own rig description spells (snake case), so a client
+/// that reads both sees one vocabulary. This crate depends on no workspace crate and so cannot
+/// name `mocap_rig::rig::Group`; whoever answers [`Command::DescribeRig`] converts.
+///
+/// [`JointGroup::Other`] is the catch-all, and it is the [`Default`] for the same reason
+/// [`RefusalKind::Other`] is: a group added to the rig later must be *skippable* by a client
+/// that has never heard of it, which is what makes adding one a minor bump. A client that reads
+/// a joint as `Other` cannot place it in a layer and should say so rather than guess.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JointGroup {
+    Torso,
+    Head,
+    Face,
+    Arm,
+    Hand,
+    Finger,
+    Leg,
+    Foot,
+    #[default]
+    Other,
+}
+
+impl JointGroup {
+    /// Variant names as they go over the wire.
+    pub const NAMES: &'static [&'static str] = &[
+        "torso", "head", "face", "arm", "hand", "finger", "leg", "foot", "other",
+    ];
+}
+
+/// Hand-written for the same reason [`RefusalKind`]'s is: a derived impl rejects a variant it
+/// does not know, which would make every group added later a breaking change.
+impl<'de> Deserialize<'de> for JointGroup {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct G;
+
+        impl<'de> serde::de::Visitor<'de> for G {
+            type Value = JointGroup;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a joint group")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<JointGroup, E> {
+                Ok(match v {
+                    "torso" => JointGroup::Torso,
+                    "head" => JointGroup::Head,
+                    "face" => JointGroup::Face,
+                    "arm" => JointGroup::Arm,
+                    "hand" => JointGroup::Hand,
+                    "finger" => JointGroup::Finger,
+                    "leg" => JointGroup::Leg,
+                    "foot" => JointGroup::Foot,
+                    _ => JointGroup::Other,
+                })
+            }
+        }
+
+        d.deserialize_str(G)
+    }
+}
+
+/// One joint of a described skeleton.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RigJoint {
+    /// The bone's name on that skeleton.
+    pub name: String,
+    /// Which part of the body it belongs to.
+    pub group: JointGroup,
+}
+
+/// The session's skeleton: the joint names in `PoseFrame.pose.rotations` order, each joint's
+/// group, and the face set its weights are ordered by.
+///
+/// **The length is not a constant.** A rig *profile* omits optional bones — `RIG-5`'s toe-less
+/// profile drops `toe_l`/`toe_r`, so the Canonical Rig describes as 55 joints or 53 — and a
+/// client that hard-codes either number is wrong for the other. `joints` is the answer; its
+/// length is whatever the session's rig carries.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RigDescription {
+    /// The skeleton this describes, as `PoseFrame.skeleton_id` spells it.
+    pub skeleton_id: String,
+    /// Joints in topology order: index `i` is `pose.rotations[i]` and `Curve::Bone(i)`.
+    pub joints: Vec<RigJoint>,
+    /// The face set `pose.face` is ordered by (e.g. `arkit52`), or `None` for a rig with no face.
+    #[serde(default)]
+    pub face_set: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -243,6 +603,15 @@ pub struct SessionInfo {
     pub frames_out: u64,
     pub dropped: u64,
     pub recording: Option<String>,
+    /// The output character this session drives, by name — the skeleton id its poses carry —
+    /// or `None` for a session whose poses are canonical.
+    ///
+    /// This is how a client learns whether the target it sent was understood: a daemon that
+    /// predates [`SessionOptions::target`] ignores the field (which is what makes it additive)
+    /// and reports no character, so "I asked for one and the session has none" is readable
+    /// rather than silent.
+    #[serde(default)]
+    pub target: Option<String>,
 }
 
 /// Summary of a Take header.
@@ -303,6 +672,16 @@ pub enum Event {
         session: SessionId,
         state: SessionState,
     },
+    /// The key set a reduced bake resolved to, sent once per job **before** its first
+    /// [`Event::Pose`], in answer to a [`Command::Bake`] that carried `reduce`.
+    ///
+    /// One entry per curve, each with the frame indices — in the take's own numbering, as
+    /// `PoseFrame.frame_index` spells them — that curve has to be keyed on, ascending. A curve
+    /// with no entry was not reduced and is keyed on every delivered frame.
+    BakeKeys {
+        job: JobId,
+        keys: Vec<(Curve, Vec<u64>)>,
+    },
     Progress {
         job: JobId,
         done: u64,
@@ -337,6 +716,14 @@ mod tests {
                         looped: false,
                     },
                     engine_rate_hz: Some(60.0),
+                    target: Some(TargetCharacter {
+                        drop: vec!["upper_chest".into()],
+                        proportions: TargetProportions {
+                            scale: 1.1,
+                            group: [(JointGroup::Arm, 0.9)].into_iter().collect(),
+                        },
+                        ..TargetCharacter::new("foreign")
+                    }),
                 }),
             },
             ClientMessage::Request {
@@ -346,6 +733,7 @@ mod tests {
                     start: None,
                     end: Some(10),
                     step: 2,
+                    reduce: Some(ReduceOptions::default()),
                 },
             },
         ];

@@ -3,8 +3,10 @@
 //! These live in `tests/` rather than inline (the house convention) on purpose: `src/stream.rs`
 //! is frozen read-only for other workstreams this wave, so its coverage is added from outside.
 
+use mocap_core::calibration::{Calibration, CameraCalibration, Pinhole};
 use mocap_core::math::Quat;
 use mocap_core::mode::Mode;
+use mocap_core::protocol::{ClientMessage, Event};
 use mocap_core::stream::{
     BodyObservation, ClassDistribution, FaceObservation, Frame, HandObservation, Hands,
     JointMeasurement, LatentVector, Measurement, SourceInfo, Space, Subject, Transform, Value,
@@ -486,4 +488,184 @@ fn unknown_fields_from_a_newer_minor_writer_are_ignored() {
     }"#;
     let f: Frame = serde_json::from_str(json).unwrap();
     assert_eq!(f, Frame::new("s", 1, 0.5));
+}
+
+// --------------------------------------------------------------------------------------------
+// Calibration is referenced, not embedded (SPEC.md, "Calibration is referenced, not embedded")
+// --------------------------------------------------------------------------------------------
+
+fn session_calibration() -> Calibration {
+    Calibration {
+        cameras: vec![
+            CameraCalibration {
+                camera_id: "cam0".into(),
+                world_from_camera: Transform {
+                    position: [0.0, 1.3, 4.0],
+                    rotation: Quat::from_axis_angle([0.0, 1.0, 0.0], std::f32::consts::PI).0,
+                },
+                pinhole: Some(Pinhole {
+                    fx: 1000.0,
+                    fy: 1000.0,
+                    cx: 960.0,
+                    cy: 540.0,
+                    width: 1920,
+                    height: 1080,
+                }),
+            },
+            CameraCalibration {
+                camera_id: "cam1".into(),
+                world_from_camera: Transform {
+                    position: [2.0, 1.3, 0.0],
+                    rotation: Quat::IDENTITY.0,
+                },
+                pinhole: None,
+            },
+        ],
+    }
+}
+
+/// Every object in `value`, as its set of keys.
+fn object_shapes(value: &serde_json::Value, out: &mut Vec<std::collections::BTreeSet<String>>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            out.push(map.keys().cloned().collect());
+            for v in map.values() {
+                object_shapes(v, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items {
+                object_shapes(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn shape_of<T: serde::Serialize>(value: &T) -> std::collections::BTreeSet<String> {
+    match serde_json::to_value(value).unwrap() {
+        serde_json::Value::Object(map) => map.keys().cloned().collect(),
+        other => panic!("expected an object, got {other}"),
+    }
+}
+
+/// The invariant, asserted against the real types rather than a restatement of the rule: the
+/// frame references cameras by *name*, and nothing anywhere in a frame — including inside a
+/// `PushFrame`/`Event::Frame` on the wire — has the shape of a calibration payload.
+///
+/// The check is on object *shape*, not on individual key names, because `camera_id` legitimately
+/// appears in a frame (it is the reference) and `position`/`rotation` are `Transform`'s keys on
+/// both sides. A field added to `Pinhole` or `CameraCalibration` later is covered without
+/// touching this test, since the shapes are read off the types.
+#[test]
+fn no_calibration_payload_rides_in_a_frame() {
+    let calibration = session_calibration();
+    let forbidden = [
+        shape_of(&calibration),
+        shape_of(&calibration.cameras[0]),
+        shape_of(calibration.cameras[0].pinhole.as_ref().unwrap()),
+    ];
+    assert!(
+        forbidden.iter().all(|s| !s.is_empty()),
+        "the shapes must be read off real values"
+    );
+
+    // Positive control: the walk does find these shapes when a calibration really is present,
+    // so a pass over a frame is an absence and not a blind spot.
+    let mut shapes = Vec::new();
+    object_shapes(
+        &serde_json::to_value(ClientMessage::PushCalibration {
+            session: 1,
+            calibration: calibration.clone(),
+        })
+        .unwrap(),
+        &mut shapes,
+    );
+    for bad in &forbidden {
+        assert!(
+            shapes.iter().any(|shape| bad.is_subset(shape)),
+            "the walk missed {bad:?} in a message that carries a calibration"
+        );
+    }
+
+    let frame = full_frame();
+    for message in [
+        serde_json::to_value(&frame).unwrap(),
+        serde_json::to_value(ClientMessage::PushFrame {
+            session: 1,
+            frame: frame.clone(),
+        })
+        .unwrap(),
+        serde_json::to_value(Event::Frame {
+            session: 1,
+            frame: frame.clone(),
+        })
+        .unwrap(),
+    ] {
+        let mut shapes = Vec::new();
+        object_shapes(&message, &mut shapes);
+        for shape in &shapes {
+            for bad in &forbidden {
+                assert!(
+                    !bad.is_subset(shape),
+                    "an object in a frame carries the calibration fields {bad:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The reference resolves out of band: the names a frame carries are keys into the session's
+/// `Calibration`, which arrives by `PushCalibration` (or a Take header) and not with the frame.
+#[test]
+fn a_frames_camera_names_resolve_against_the_session_calibration() {
+    let frame = full_frame();
+    let ids = frame.camera_ids();
+    assert_eq!(
+        ids.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["cam0", "cam1"],
+        "from the sources and from every Space::Image observation"
+    );
+
+    // Without the out-of-band push there is no geometry to be had, and that is not an error in
+    // the frame: a frame alone is complete, it is just not interpretable in metres.
+    for id in &ids {
+        assert!(Calibration::default().camera(id).is_none());
+    }
+    let calibration = session_calibration();
+    for id in &ids {
+        assert_eq!(calibration.camera(id).unwrap().camera_id, *id);
+    }
+    assert!(
+        calibration.camera("cam-not-pushed").is_none(),
+        "resolution misses cleanly; the frame cannot supply the missing camera"
+    );
+
+    // And the calibration travels as its own message, carrying no frame.
+    let push = ClientMessage::PushCalibration {
+        session: 1,
+        calibration: calibration.clone(),
+    };
+    let back: ClientMessage = decode(&encode(&push).unwrap()).unwrap();
+    assert_eq!(back, push);
+}
+
+/// A world-space frame references no camera at all, so the rule costs nothing when extraction
+/// has already fused: `camera_ids` is empty and the frame still validates.
+#[test]
+fn a_fused_frame_references_no_camera() {
+    let mut f = Frame::new("fused", 0, 1.0);
+    let mut s = Subject::new(1);
+    s.body = Some(BodyObservation {
+        skeleton_id: topology::CANONICAL_BODY.into(),
+        space: Space::World,
+        joints: vec![world_joint(0, Some([0.0, 1.0, 0.0]), None)],
+    });
+    f.subjects.push(s);
+    f.sources = vec![SourceInfo {
+        source_id: "fusion".into(),
+        camera_id: None,
+    }];
+    assert!(f.camera_ids().is_empty());
+    assert_eq!(mocap_core::validate::validate_frame(&f, None), Ok(()));
 }

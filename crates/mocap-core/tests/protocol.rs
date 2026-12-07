@@ -8,18 +8,20 @@
 //! new variant is given a round-trip sample — that is the point of the file.
 
 use mocap_core::calibration::{Calibration, CameraCalibration, Pinhole};
+use mocap_core::clip::{Curve, ReduceOptions};
 use mocap_core::math::Quat;
 use mocap_core::mode::Mode;
 use mocap_core::pose::{Contact, Pose, PoseFrame};
 use mocap_core::protocol::{
-    ClientMessage, Command, DaemonStatus, Event, GovernorStatus, JobOutcome, PROTOCOL_VERSION,
-    RefusalKind, Reply, ServerMessage, SessionInfo, SessionOptions, SessionState, SourceSpec,
-    StreamKind, Style, TakeSummary,
+    CameraView, ClientMessage, Command, DaemonStatus, Event, GovernorStatus, JobOutcome,
+    JointGroup, PROTOCOL_VERSION, RefusalKind, Reply, RigDescription, RigJoint, ServerMessage,
+    SessionId, SessionInfo, SessionOptions, SessionState, SourceSpec, StreamKind, Style,
+    TARGET_SCHEMA, TakeSummary, TargetCharacter, TargetInsert, TargetProportions, capability,
 };
 use mocap_core::stream::{Frame, Subject, Transform, compatible};
 use mocap_core::wire::{decode, encode};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 
@@ -46,7 +48,7 @@ fn handshake(hello: &ClientMessage) -> ServerMessage {
                 }
             } else {
                 ServerMessage::Refused {
-                    kind: RefusalKind::Other,
+                    kind: RefusalKind::IncompatibleVersion,
                     reason: format!("protocol {protocol:?} is incompatible"),
                 }
             }
@@ -154,6 +156,42 @@ fn session_options() -> SessionOptions {
         tier: Some("small".into()),
         source: SourceSpec::Push,
         engine_rate_hz: Some(60.0),
+        target: Some(target_character()),
+    }
+}
+
+/// A character described the way `CORE-10` means it: a diff against the Canonical Rig that
+/// exercises every part of the description — a dropped bone, an inserted one, both proportion
+/// forms, a rename and an explicit mapping entry.
+fn target_character() -> TargetCharacter {
+    TargetCharacter {
+        drop: vec!["upper_chest".into()],
+        insert: vec![TargetInsert {
+            name: "neck_twist".into(),
+            above: "head".into(),
+        }],
+        proportions: TargetProportions {
+            scale: 1.05,
+            group: [(JointGroup::Arm, 0.85), (JointGroup::Leg, 1.15)]
+                .into_iter()
+                .collect(),
+        },
+        names: [("pelvis".to_string(), "Hips".to_string())]
+            .into_iter()
+            .collect(),
+        mapping: [("pelvis".to_string(), "Hips".to_string())]
+            .into_iter()
+            .collect(),
+        ..TargetCharacter::new("foreign")
+    }
+}
+
+fn camera_view() -> CameraView {
+    CameraView {
+        position: [0.0, 1.6, 4.0],
+        target: [0.0, 1.0, 0.0],
+        focal_length_mm: 50.0,
+        sensor_width_mm: 36.0,
     }
 }
 
@@ -162,7 +200,29 @@ fn style() -> Style {
         s: 0.75,
         text: Some("bouncy".into()),
         camera: Some("cam0".into()),
+        view: Some(camera_view()),
         squash_stretch: true,
+    }
+}
+
+fn rig_description() -> RigDescription {
+    RigDescription {
+        skeleton_id: "canonical55".into(),
+        joints: vec![
+            RigJoint {
+                name: "pelvis".into(),
+                group: JointGroup::Torso,
+            },
+            RigJoint {
+                name: "jaw".into(),
+                group: JointGroup::Face,
+            },
+            RigJoint {
+                name: "thumb_1_l".into(),
+                group: JointGroup::Finger,
+            },
+        ],
+        face_set: Some("arkit52".into()),
     }
 }
 
@@ -186,6 +246,7 @@ fn session_info() -> SessionInfo {
         frames_out: 98,
         dropped: 2,
         recording: Some("out.take".into()),
+        target: Some("foreign".into()),
     }
 }
 
@@ -321,6 +382,92 @@ fn both_arms_of_a_response_result_survive_a_cbor_round_trip() {
     }
 }
 
+fn refusal_kind_variant(k: &RefusalKind) -> &'static str {
+    match k {
+        RefusalKind::IncompatibleVersion => "IncompatibleVersion",
+        RefusalKind::ExpectedHello => "ExpectedHello",
+        RefusalKind::Other => "Other",
+    }
+}
+
+#[test]
+fn every_refusal_kind_survives_a_cbor_round_trip() {
+    check_all(
+        vec![
+            RefusalKind::IncompatibleVersion,
+            RefusalKind::ExpectedHello,
+            RefusalKind::Other,
+        ],
+        refusal_kind_variant,
+        RefusalKind::NAMES,
+    );
+}
+
+/// The names a client branches on are part of the protocol, so they are pinned here rather than
+/// left to whatever the enum happens to spell. `NAMES` is what a client mirrors (the addon's
+/// `protocol.REFUSAL_*`), so it must list every variant and nothing else.
+#[test]
+fn the_published_refusal_kind_names_are_exactly_the_variants() {
+    let named: BTreeSet<&str> = RefusalKind::NAMES.iter().copied().collect();
+    let variants: BTreeSet<&str> = [
+        RefusalKind::IncompatibleVersion,
+        RefusalKind::ExpectedHello,
+        RefusalKind::Other,
+    ]
+    .iter()
+    .map(refusal_kind_variant)
+    .collect();
+    assert_eq!(named, variants);
+    assert_eq!(RefusalKind::default(), RefusalKind::Other);
+}
+
+/// A later daemon's refusal, as an older client sees it: a cause it has never heard of, and the
+/// field missing entirely from a daemon that predates it. Both must read as `Other` with the
+/// reason intact, or every added cause would be a breaking change — which the minor-version rule
+/// (SPEC.md, "Versioning") says it is not.
+#[test]
+fn a_refusal_from_a_newer_or_older_daemon_still_decodes() {
+    /// Stands in for a cause added after this client was built.
+    #[derive(Serialize)]
+    enum LaterKind {
+        RateLimited,
+    }
+
+    #[derive(Serialize)]
+    enum LaterServerMessage {
+        Refused { kind: LaterKind, reason: String },
+    }
+
+    /// Stands in for a daemon that predates the field.
+    #[derive(Serialize)]
+    enum EarlierServerMessage {
+        Refused { reason: String },
+    }
+
+    let later = LaterServerMessage::Refused {
+        kind: LaterKind::RateLimited,
+        reason: "too many connections".into(),
+    };
+    assert_eq!(
+        decode::<ServerMessage>(&encode(&later).unwrap()).unwrap(),
+        ServerMessage::Refused {
+            kind: RefusalKind::Other,
+            reason: "too many connections".into(),
+        }
+    );
+
+    let earlier = EarlierServerMessage::Refused {
+        reason: "no reason given".into(),
+    };
+    assert_eq!(
+        decode::<ServerMessage>(&encode(&earlier).unwrap()).unwrap(),
+        ServerMessage::Refused {
+            kind: RefusalKind::Other,
+            reason: "no reason given".into(),
+        }
+    );
+}
+
 fn source_spec_variant(s: &SourceSpec) -> &'static str {
     match s {
         SourceSpec::Push => "Push",
@@ -388,6 +535,7 @@ fn command_variant(c: &Command) -> &'static str {
         Command::LoadTake { .. } => "LoadTake",
         Command::Retarget { .. } => "Retarget",
         Command::Bake { .. } => "Bake",
+        Command::DescribeRig { .. } => "DescribeRig",
         Command::CancelJob { .. } => "CancelJob",
         Command::Shutdown => "Shutdown",
     }
@@ -406,6 +554,7 @@ fn all_commands() -> Vec<Command> {
                 realtime: false,
             },
             engine_rate_hz: None,
+            target: None,
         }),
         Command::CloseSession { session: 1 },
         Command::StartCapture { session: 1 },
@@ -455,12 +604,29 @@ fn all_commands() -> Vec<Command> {
             start: Some(0),
             end: Some(10),
             step: 2,
+            reduce: None,
         },
         Command::Bake {
             take: "a.take".into(),
             start: None,
             end: None,
             step: 1,
+            reduce: Some(ReduceOptions::default()),
+        },
+        Command::Bake {
+            take: "a.take".into(),
+            start: None,
+            end: None,
+            step: 1,
+            reduce: Some(ReduceOptions::lossless()),
+        },
+        Command::DescribeRig {
+            skeleton_id: "canonical55".into(),
+            session: None,
+        },
+        Command::DescribeRig {
+            skeleton_id: "tall".into(),
+            session: Some(7),
         },
         Command::CancelJob { job: 2 },
         Command::Shutdown,
@@ -487,6 +653,7 @@ fn every_command_survives_a_cbor_round_trip() {
             "LoadTake",
             "Retarget",
             "Bake",
+            "DescribeRig",
             "CancelJob",
             "Shutdown",
         ],
@@ -512,6 +679,7 @@ fn reply_variant(r: &Reply) -> &'static str {
         Reply::Take(_) => "Take",
         Reply::JobStarted { .. } => "JobStarted",
         Reply::Recorded { .. } => "Recorded",
+        Reply::Rig(_) => "Rig",
     }
 }
 
@@ -530,6 +698,8 @@ fn every_reply_survives_a_cbor_round_trip() {
                 path: "out.take".into(),
                 frames: 120,
             },
+            Reply::Rig(rig_description()),
+            Reply::Rig(RigDescription::default()),
         ],
         reply_variant,
         &[
@@ -540,8 +710,20 @@ fn every_reply_survives_a_cbor_round_trip() {
             "Take",
             "JobStarted",
             "Recorded",
+            "Rig",
         ],
     );
+}
+
+/// A key set with one curve of each kind, so the `Curve` enum is covered by the event's own
+/// round trip rather than only by its own test.
+fn bake_keys() -> Vec<(Curve, Vec<u64>)> {
+    vec![
+        (Curve::Root, vec![0, 17, 59]),
+        (Curve::Bone(3), vec![0, 59]),
+        (Curve::Face(11), vec![0, 4, 5, 59]),
+        (Curve::Channel("stretch_torso".into()), vec![0, 59]),
+    ]
 }
 
 fn event_variant(e: &Event) -> &'static str {
@@ -551,6 +733,7 @@ fn event_variant(e: &Event) -> &'static str {
         Event::Engine { .. } => "Engine",
         Event::Governor { .. } => "Governor",
         Event::SessionState { .. } => "SessionState",
+        Event::BakeKeys { .. } => "BakeKeys",
         Event::Progress { .. } => "Progress",
         Event::JobFinished { .. } => "JobFinished",
     }
@@ -580,6 +763,14 @@ fn every_event_survives_a_cbor_round_trip() {
                 session: 1,
                 state: SessionState::Finished,
             },
+            Event::BakeKeys {
+                job: 7,
+                keys: bake_keys(),
+            },
+            Event::BakeKeys {
+                job: 7,
+                keys: vec![],
+            },
             Event::Progress {
                 job: 1,
                 done: 0,
@@ -597,6 +788,7 @@ fn every_event_survives_a_cbor_round_trip() {
             "Engine",
             "Governor",
             "SessionState",
+            "BakeKeys",
             "Progress",
             "JobFinished",
         ],
@@ -675,6 +867,9 @@ fn every_protocol_struct_survives_a_cbor_round_trip() {
     round_trip(&session_options());
     round_trip(&style());
     round_trip(&Style::default());
+    round_trip(&camera_view());
+    round_trip(&rig_description());
+    round_trip(&RigDescription::default());
     round_trip(&daemon_status());
     round_trip(&session_info());
     round_trip(&SessionInfo {
@@ -703,6 +898,10 @@ fn style_defaults_to_physical_realism() {
     assert_eq!(d.s, 0.0, "s = 0 is physical realism");
     assert_eq!(d.text, None);
     assert_eq!(d.camera, None);
+    assert_eq!(
+        d.view, None,
+        "no camera geometry means no staging, not a default view"
+    );
     assert!(!d.squash_stretch);
 }
 
@@ -713,6 +912,10 @@ fn session_options_without_its_default_tail_fields_decode_to_the_documented_defa
     assert_eq!(o.tier, None, "no tier lets the governor pick");
     assert_eq!(o.engine_rate_hz, None, "no rate means the simulation tick");
     assert_eq!(o.source, SourceSpec::Push);
+    assert_eq!(
+        o.target, None,
+        "no character named means a canonical session"
+    );
 }
 
 #[test]
@@ -737,6 +940,7 @@ fn bake_defaults_to_every_frame_of_the_whole_take() {
             start: None,
             end: None,
             step: 1,
+            reduce: None,
         },
         "an omitted `step` must mean every frame, not zero"
     );
@@ -752,6 +956,676 @@ fn retarget_defaults_to_every_track() {
             take: "a.take".into(),
             output: "a.gltf".into(),
             track_id: None,
+        }
+    );
+}
+
+// --------------------------------------------------------------------------------------------
+// `CORE-6`: the camera geometry beside the camera name
+// --------------------------------------------------------------------------------------------
+
+/// `Style` as a peer built before the geometry existed sees it: the field is simply not in its
+/// struct. A derived `Deserialize` ignores an unknown field, so the message still decodes and
+/// everything else in it survives — which is what makes carrying the geometry a *minor* bump
+/// (SPEC.md, "Versioning": an additive field must be ignorable).
+#[test]
+fn a_style_carrying_camera_geometry_is_ignorable_by_a_peer_that_does_not_know_it() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct EarlierStyle {
+        s: f32,
+        text: Option<String>,
+        camera: Option<String>,
+        squash_stretch: bool,
+    }
+
+    let bytes = encode(&style()).unwrap();
+    assert_eq!(
+        decode::<EarlierStyle>(&bytes).unwrap(),
+        EarlierStyle {
+            s: 0.75,
+            text: Some("bouncy".into()),
+            camera: Some("cam0".into()),
+            squash_stretch: true,
+        },
+        "an older peer skips the geometry and keeps the rest of the style"
+    );
+
+    // And inside the command it actually travels in.
+    #[derive(Debug, PartialEq, Deserialize)]
+    enum EarlierCommand {
+        SetStyle { session: u64, style: EarlierStyle },
+    }
+    let set = Command::SetStyle {
+        session: 4,
+        style: style(),
+    };
+    let EarlierCommand::SetStyle { session, style: st } =
+        decode::<EarlierCommand>(&encode(&set).unwrap()).unwrap();
+    assert_eq!((session, st.camera), (4, Some("cam0".into())));
+}
+
+/// The other direction: a client that predates the field sends no `view`, and the daemon reads
+/// it as "no geometry" rather than failing or inventing one.
+#[test]
+fn a_style_from_a_peer_predating_the_camera_geometry_decodes_with_no_view() {
+    #[derive(Serialize)]
+    struct EarlierStyle {
+        s: f32,
+        text: Option<String>,
+        camera: Option<String>,
+        squash_stretch: bool,
+    }
+
+    let bytes = encode(&EarlierStyle {
+        s: 0.5,
+        text: None,
+        camera: Some("cam0".into()),
+        squash_stretch: false,
+    })
+    .unwrap();
+    assert_eq!(
+        decode::<Style>(&bytes).unwrap(),
+        Style {
+            s: 0.5,
+            camera: Some("cam0".into()),
+            ..Style::default()
+        }
+    );
+    // A Blender scene camera, which is the case `CORE-6` exists for: a name no calibration
+    // holds, now with the geometry beside it.
+    let scene = Style {
+        camera: Some("Camera".into()),
+        view: Some(camera_view()),
+        ..Style::default()
+    };
+    round_trip(&scene);
+    assert_eq!(scene.view.unwrap().position, [0.0, 1.6, 4.0]);
+}
+
+/// The lens is sent as a focal length and a sensor width because that is what a client reads off
+/// its own camera; the angle every consumer actually wants is derived once, here.
+#[test]
+fn the_camera_views_horizontal_field_of_view_is_derived_from_the_lens() {
+    let v = camera_view();
+    let fov = v.horizontal_fov().expect("a 50 mm lens on 36 mm has a fov");
+    // 2 * atan(36 / 100) = 0.69107 rad = 39.6 degrees, the standard figure for a 50 mm lens.
+    assert!((fov - 0.691_07).abs() < 1e-4, "{fov} rad");
+    // A degenerate lens is not a field of view, and abstains rather than defaulting.
+    for bad in [
+        CameraView {
+            focal_length_mm: 0.0,
+            ..v
+        },
+        CameraView {
+            focal_length_mm: -50.0,
+            ..v
+        },
+        CameraView {
+            sensor_width_mm: 0.0,
+            ..v
+        },
+    ] {
+        assert_eq!(bad.horizontal_fov(), None);
+    }
+}
+
+// --------------------------------------------------------------------------------------------
+// `CORE-7`: a bake can ask for reduced keys
+// --------------------------------------------------------------------------------------------
+
+/// A bake from a client that predates `reduce` asks for the dense stream, and a bake *with* a
+/// reduction is readable by a daemon that predates it — as the dense bake it would have been.
+#[test]
+fn the_bake_reduction_is_ignorable_in_both_directions() {
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    enum EarlierCommand {
+        Bake {
+            take: String,
+            start: Option<u64>,
+            end: Option<u64>,
+            step: u64,
+        },
+    }
+
+    let earlier = EarlierCommand::Bake {
+        take: "a.take".into(),
+        start: Some(2),
+        end: None,
+        step: 1,
+    };
+    assert_eq!(
+        decode::<Command>(&encode(&earlier).unwrap()).unwrap(),
+        Command::Bake {
+            take: "a.take".into(),
+            start: Some(2),
+            end: None,
+            step: 1,
+            reduce: None,
+        },
+        "no reduction asked for is the dense stream, not a tolerance of zero"
+    );
+
+    let reduced = Command::Bake {
+        take: "a.take".into(),
+        start: Some(2),
+        end: None,
+        step: 1,
+        reduce: Some(ReduceOptions::default()),
+    };
+    assert_eq!(
+        decode::<EarlierCommand>(&encode(&reduced).unwrap()).unwrap(),
+        earlier,
+        "an older daemon reads it as the dense bake it knows how to run"
+    );
+}
+
+/// `Event::BakeKeys` is an added *variant*, which is the case a `#[serde(default)]` field does
+/// not cover: an older peer's `Event` has no arm for it and the decode fails. What makes the
+/// addition minor is that the failure is **confined to that one message** — the socket is
+/// length-prefixed (`wire`), so an unknown message is skipped by its length and the stream stays
+/// in sync — and that the event is only ever sent in answer to a `Bake` carrying `reduce`, which
+/// an older client cannot send. A client that wants it looks for
+/// [`capability::BAKE_REDUCE`] in the handshake first.
+#[test]
+fn an_unknown_event_is_skipped_without_desyncing_an_older_clients_stream() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    enum EarlierEvent {
+        Pose { source: u64, frame: PoseFrame },
+        Progress { job: u64, done: u64, total: u64 },
+    }
+    #[derive(Deserialize, Debug, PartialEq)]
+    enum EarlierServerMessage {
+        Event(EarlierEvent),
+    }
+
+    let stream = [
+        ServerMessage::Event(Event::BakeKeys {
+            job: 7,
+            keys: bake_keys(),
+        }),
+        ServerMessage::Event(Event::Pose {
+            source: 7,
+            frame: pose_frame(),
+        }),
+        ServerMessage::Event(Event::Progress {
+            job: 7,
+            done: 1,
+            total: 2,
+        }),
+    ];
+    let mut buf: Vec<u8> = Vec::new();
+    for m in &stream {
+        mocap_core::wire::write_message(&mut buf, m).unwrap();
+    }
+
+    let mut r = std::io::Cursor::new(buf);
+    let mut skipped = 0;
+    let mut read = Vec::new();
+    while let Some(body) = mocap_core::wire::read_raw(&mut r).unwrap() {
+        match decode::<EarlierServerMessage>(&body) {
+            Ok(m) => read.push(m),
+            Err(_) => skipped += 1,
+        }
+    }
+    assert_eq!(skipped, 1, "exactly the one message it does not know");
+    assert_eq!(read.len(), 2, "and the rest of the stream still decodes");
+    assert_eq!(
+        read[1],
+        EarlierServerMessage::Event(EarlierEvent::Progress {
+            job: 7,
+            done: 1,
+            total: 2,
+        }),
+        "the message after the unknown one is not misread"
+    );
+    // The gate that means an older client never gets here at all.
+    assert!(capability::ADDITIVE.contains(&capability::BAKE_REDUCE));
+}
+
+/// The key set is keyed by curve and carries frame indices, with no total and no per-curve count
+/// a client could disagree with.
+#[test]
+fn the_bake_key_set_names_a_curve_of_every_kind() {
+    let e = Event::BakeKeys {
+        job: 7,
+        keys: bake_keys(),
+    };
+    round_trip(&e);
+    round_trip(&ServerMessage::Event(e));
+    let kinds: Vec<Curve> = bake_keys().into_iter().map(|(c, _)| c).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            Curve::Root,
+            Curve::Bone(3),
+            Curve::Face(11),
+            Curve::Channel("stretch_torso".into()),
+        ]
+    );
+}
+
+// --------------------------------------------------------------------------------------------
+// `CORE-8`: the session's rig, described
+// --------------------------------------------------------------------------------------------
+
+/// A rig description is as long as the rig is. `RIG-5`'s toe-less profile drops two bones, so
+/// the Canonical Rig describes as 55 joints or 53, and nothing in the type says which.
+#[test]
+fn a_rig_description_does_not_assume_a_bone_count() {
+    let full: Vec<RigJoint> = (0..55)
+        .map(|i| RigJoint {
+            name: format!("bone_{i}"),
+            group: JointGroup::Torso,
+        })
+        .collect();
+    let toeless: Vec<RigJoint> = full[..53].to_vec();
+    for joints in [full, toeless] {
+        let n = joints.len();
+        let d = RigDescription {
+            skeleton_id: "canonical55".into(),
+            joints,
+            face_set: Some("arkit52".into()),
+        };
+        round_trip(&Reply::Rig(d.clone()));
+        assert_eq!(d.joints.len(), n);
+    }
+    // A rig with no face at all is a description too, not an error.
+    let faceless = RigDescription {
+        skeleton_id: "toy".into(),
+        joints: vec![RigJoint {
+            name: "root".into(),
+            group: JointGroup::Torso,
+        }],
+        face_set: None,
+    };
+    round_trip(&Reply::Rig(faceless));
+}
+
+fn joint_group_variant(g: &JointGroup) -> &'static str {
+    match g {
+        JointGroup::Torso => "torso",
+        JointGroup::Head => "head",
+        JointGroup::Face => "face",
+        JointGroup::Arm => "arm",
+        JointGroup::Hand => "hand",
+        JointGroup::Finger => "finger",
+        JointGroup::Leg => "leg",
+        JointGroup::Foot => "foot",
+        JointGroup::Other => "other",
+    }
+}
+
+#[test]
+fn every_joint_group_survives_a_cbor_round_trip_and_is_published() {
+    let all = vec![
+        JointGroup::Torso,
+        JointGroup::Head,
+        JointGroup::Face,
+        JointGroup::Arm,
+        JointGroup::Hand,
+        JointGroup::Finger,
+        JointGroup::Leg,
+        JointGroup::Foot,
+        JointGroup::Other,
+    ];
+    check_all(all.clone(), joint_group_variant, JointGroup::NAMES);
+    let named: BTreeSet<&str> = JointGroup::NAMES.iter().copied().collect();
+    let variants: BTreeSet<&str> = all.iter().map(joint_group_variant).collect();
+    assert_eq!(
+        named, variants,
+        "NAMES is the wire spelling of the variants"
+    );
+    assert_eq!(JointGroup::default(), JointGroup::Other);
+}
+
+/// A group a client has never heard of reads as `Other` rather than failing the whole
+/// description — the same rule [`RefusalKind`] follows, and the reason a group added to the rig
+/// later is a minor bump.
+#[test]
+fn a_joint_group_from_a_newer_daemon_reads_as_other() {
+    #[derive(Serialize)]
+    struct LaterJoint {
+        name: String,
+        group: &'static str,
+    }
+    #[derive(Serialize)]
+    struct LaterRig {
+        skeleton_id: String,
+        joints: Vec<LaterJoint>,
+        face_set: Option<String>,
+    }
+
+    let later = LaterRig {
+        skeleton_id: "canonical57".into(),
+        joints: vec![
+            LaterJoint {
+                name: "pelvis".into(),
+                group: "torso",
+            },
+            LaterJoint {
+                name: "tail_1".into(),
+                group: "tail",
+            },
+        ],
+        face_set: None,
+    };
+    let got: RigDescription = decode(&encode(&later).unwrap()).unwrap();
+    assert_eq!(got.joints[0].group, JointGroup::Torso);
+    assert_eq!(
+        got.joints[1].group,
+        JointGroup::Other,
+        "an unknown group must not fail the description"
+    );
+    assert_eq!(got.joints[1].name, "tail_1", "and the joint is still named");
+}
+
+/// `Command::DescribeRig` is an added variant on the *client's* side of the socket, and an older
+/// daemon cannot decode it. That is why it is gated on a handshake capability rather than simply
+/// sent: the daemon advertises [`capability::DESCRIBE_RIG`] and a client that does not see it
+/// keeps doing whatever it did before.
+#[test]
+fn describe_rig_is_gated_on_a_capability_because_an_older_daemon_cannot_read_it() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    enum EarlierCommand {
+        Status,
+        Shutdown,
+    }
+
+    let bytes = encode(&Command::DescribeRig {
+        skeleton_id: "canonical55".into(),
+        session: None,
+    })
+    .unwrap();
+    assert!(
+        decode::<EarlierCommand>(&bytes).is_err(),
+        "an older daemon has no arm for it, which is what the capability is for"
+    );
+    // The names both sides spell, published here so neither invents one.
+    assert_eq!(capability::BAKE_REDUCE, "bake_reduce");
+    assert_eq!(capability::DESCRIBE_RIG, "describe_rig");
+    assert_eq!(
+        capability::ADDITIVE,
+        ["bake_reduce", "describe_rig"],
+        "every capability this crate names"
+    );
+    // And the reply is only ever sent in answer to it, so an older client never sees it either.
+    round_trip(&Reply::Rig(rig_description()));
+}
+
+// --------------------------------------------------------------------------------------------
+// `CORE-10`: a session names its own output character
+// --------------------------------------------------------------------------------------------
+
+/// The field is additive and `#[serde(default)]`, so a daemon that predates it skips the whole
+/// description and keeps every other option — which is what makes carrying a character a
+/// *minor* bump (SPEC.md, "Versioning").
+///
+/// The price is stated rather than hidden: such a daemon creates the session **without** the
+/// character, so a client that cares reads `SessionInfo::target` back instead of assuming.
+#[test]
+fn a_session_carrying_a_target_character_is_ignorable_by_a_peer_that_does_not_know_it() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct EarlierOptions {
+        mode: Mode,
+        tier: Option<String>,
+        source: SourceSpec,
+        engine_rate_hz: Option<f32>,
+    }
+
+    let bytes = encode(&session_options()).unwrap();
+    assert_eq!(
+        decode::<EarlierOptions>(&bytes).unwrap(),
+        EarlierOptions {
+            mode: Mode::Live,
+            tier: Some("small".into()),
+            source: SourceSpec::Push,
+            engine_rate_hz: Some(60.0),
+        },
+        "an older daemon skips the character and keeps the rest of the options"
+    );
+
+    // And inside the command it actually travels in.
+    #[derive(Debug, PartialEq, Deserialize)]
+    enum EarlierCommand {
+        CreateSession(EarlierOptions),
+    }
+    let create = Command::CreateSession(session_options());
+    let EarlierCommand::CreateSession(opts) =
+        decode::<EarlierCommand>(&encode(&create).unwrap()).unwrap();
+    assert_eq!(opts.mode, Mode::Live);
+}
+
+/// The other direction: a client that predates the field sends no `target`, and the daemon reads
+/// it as "no character" rather than fabricating one.
+#[test]
+fn session_options_from_a_peer_predating_the_target_decode_with_none() {
+    #[derive(Serialize)]
+    struct EarlierOptions {
+        mode: Mode,
+        tier: Option<String>,
+        source: SourceSpec,
+        engine_rate_hz: Option<f32>,
+    }
+
+    let bytes = encode(&EarlierOptions {
+        mode: Mode::Transfer,
+        tier: None,
+        source: SourceSpec::Push,
+        engine_rate_hz: None,
+    })
+    .unwrap();
+    assert_eq!(
+        decode::<SessionOptions>(&bytes).unwrap(),
+        SessionOptions {
+            mode: Mode::Transfer,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: None,
+            target: None,
+        },
+        "no character asked for is a canonical session, not a default character"
+    );
+
+    // `SessionInfo` is additive in both directions for the same reason, and this is the field a
+    // client reads to find out whether the character it sent was understood at all.
+    #[derive(Serialize)]
+    struct EarlierInfo {
+        session: SessionId,
+        mode: Mode,
+        tier: String,
+        state: SessionState,
+        frames_in: u64,
+        frames_out: u64,
+        dropped: u64,
+        recording: Option<String>,
+    }
+    let bytes = encode(&EarlierInfo {
+        session: 3,
+        mode: Mode::Live,
+        tier: "canonical".into(),
+        state: SessionState::Idle,
+        frames_in: 0,
+        frames_out: 0,
+        dropped: 0,
+        recording: None,
+    })
+    .unwrap();
+    assert_eq!(
+        decode::<SessionInfo>(&bytes).unwrap().target,
+        None,
+        "a daemon predating the field reports no character"
+    );
+
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct EarlierInfoIn {
+        session: SessionId,
+        tier: String,
+        recording: Option<String>,
+    }
+    assert_eq!(
+        decode::<EarlierInfoIn>(&encode(&session_info()).unwrap())
+            .unwrap()
+            .tier,
+        "large",
+        "and an older client skips the character and reads the rest"
+    );
+}
+
+/// The description is a **diff against the Canonical Rig**, and every part of it round-trips:
+/// the dropped bones, the inserted ones, both proportion forms, the renames and the mapping.
+#[test]
+fn a_target_character_round_trips_every_part_of_the_diff() {
+    let c = target_character();
+    round_trip(&c);
+    round_trip(&SessionOptions {
+        target: Some(c.clone()),
+        ..session_options()
+    });
+    let back: TargetCharacter = decode(&encode(&c).unwrap()).unwrap();
+    assert_eq!(back.schema, TARGET_SCHEMA);
+    assert_eq!(back.drop, vec!["upper_chest".to_string()]);
+    assert_eq!(back.insert[0].above, "head");
+    assert_eq!(back.proportions.group[&JointGroup::Arm], 0.85);
+    assert_eq!(back.names["pelvis"], "Hips");
+    assert_eq!(back.mapping["pelvis"], "Hips");
+
+    // A character with no differences at all is the Canonical Rig under another name, which is
+    // a description rather than an error. The builder decides whether it conforms.
+    round_trip(&TargetCharacter::new("plain"));
+    assert_eq!(TargetCharacter::new("plain").proportions.scale, 1.0);
+    assert!(TargetCharacter::new("plain").proportions.group.is_empty());
+}
+
+/// The proportion groups are keyed by [`JointGroup`] — the vocabulary this crate already
+/// publishes for a rig description — so the group names on the wire are the snake-case ones the
+/// rig description files use, and a client reads one spelling for both messages.
+///
+/// A group this build does not know decodes as [`JointGroup::Other`], which is not a proportion
+/// group; the builder refuses it rather than silently scaling nothing (`mocap-retarget`).
+#[test]
+fn the_proportion_groups_are_the_published_joint_group_names() {
+    let json = serde_json::to_value(&TargetProportions {
+        scale: 1.0,
+        group: [(JointGroup::Arm, 0.85), (JointGroup::Finger, 1.2)]
+            .into_iter()
+            .collect(),
+    })
+    .unwrap();
+    let keys: Vec<&String> = json["group"].as_object().expect("a map").keys().collect();
+    assert_eq!(keys, vec!["arm", "finger"], "the published spellings");
+    assert!((json["group"]["arm"].as_f64().expect("a ratio") - 0.85).abs() < 1e-6);
+
+    #[derive(Serialize)]
+    struct LaterProportions {
+        scale: f32,
+        group: std::collections::BTreeMap<&'static str, f32>,
+    }
+    let later: TargetProportions = decode(
+        &encode(&LaterProportions {
+            scale: 1.0,
+            group: [("tail", 0.5)].into_iter().collect(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        later.group.keys().copied().collect::<Vec<_>>(),
+        vec![JointGroup::Other],
+        "an unknown group reads as Other, which is not a proportion group"
+    );
+}
+
+/// The description's field set is pinned by its own `schema`, not by the protocol's minor rule:
+/// an unknown key is a mistake rather than something to skip, and a schema this build does not
+/// read is refused whole by the builder rather than half-applied.
+#[test]
+fn a_target_description_is_versioned_by_its_schema_and_refuses_unknown_keys() {
+    assert_eq!(TARGET_SCHEMA, 1, "the schema this build reads");
+    assert!(
+        serde_json::from_str::<TargetCharacter>(r#"{"schema":1,"name":"x","wibble":3}"#).is_err(),
+        "an unknown key is a mistake, not something to ignore"
+    );
+    assert!(
+        serde_json::from_str::<TargetCharacter>(r#"{"schema":1,"name":"x"}"#).is_ok(),
+        "everything but the schema and the name is optional"
+    );
+    // A future schema still *decodes* — the refusal is the builder's, so the number reaches it.
+    let future: TargetCharacter =
+        serde_json::from_str(r#"{"schema":2,"name":"x"}"#).expect("decodes");
+    assert_eq!(future.schema, 2);
+}
+
+// --------------------------------------------------------------------------------------------
+// `CORE-11`: `DescribeRig` names a session, not only a skeleton
+// --------------------------------------------------------------------------------------------
+
+/// The session is an additive *field* on a command that already exists, so it is ignorable: a
+/// daemon that predates it skips the field and answers from its own rig, which is exactly what
+/// it did before. That is what makes naming a session a *minor* bump (SPEC.md, "Versioning")
+/// and why it needs no capability of its own — `describe_rig` already gates the command.
+///
+/// Ignored is not the same as answered, and the test asserts the part that saves a client from
+/// a wrong answer: `skeleton_id` still travels and the reply still echoes it, so a client asking
+/// an older daemon about its session's character names a skeleton that daemon does not hold and
+/// is refused rather than handed the canonical rig under its character's name.
+#[test]
+fn a_describe_rig_naming_a_session_is_ignorable_by_a_peer_that_does_not_know_it() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    enum EarlierCommand {
+        DescribeRig { skeleton_id: String },
+    }
+
+    let bytes = encode(&Command::DescribeRig {
+        skeleton_id: "tall".into(),
+        session: Some(7),
+    })
+    .unwrap();
+    assert_eq!(
+        decode::<EarlierCommand>(&bytes).unwrap(),
+        EarlierCommand::DescribeRig {
+            skeleton_id: "tall".into()
+        },
+        "an older daemon skips the session and still reads the skeleton it was asked about"
+    );
+    // Which is a question it cannot answer, and the id it echoes is how a client tells: the
+    // reply names the skeleton that was asked for, so "tall" back means "tall" described.
+    assert_eq!(
+        decode::<Command>(&bytes).unwrap(),
+        Command::DescribeRig {
+            skeleton_id: "tall".into(),
+            session: Some(7),
+        }
+    );
+}
+
+/// The other direction: a client that predates the field sends no session, and the daemon reads
+/// it as "the daemon's own rig" rather than guessing at a session.
+#[test]
+fn describe_rig_from_a_peer_predating_the_session_decodes_with_none() {
+    #[derive(Serialize)]
+    enum EarlierCommand {
+        DescribeRig { skeleton_id: String },
+    }
+
+    let bytes = encode(&EarlierCommand::DescribeRig {
+        skeleton_id: "canonical55".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        decode::<Command>(&bytes).unwrap(),
+        Command::DescribeRig {
+            skeleton_id: "canonical55".into(),
+            session: None,
+        },
+        "no session named is the daemon's rig, not session zero"
+    );
+    // The same default from the other encoding a client may use.
+    assert_eq!(
+        serde_json::from_str::<Command>(r#"{"DescribeRig":{"skeleton_id":"canonical55"}}"#)
+            .unwrap(),
+        Command::DescribeRig {
+            skeleton_id: "canonical55".into(),
+            session: None,
         }
     );
 }

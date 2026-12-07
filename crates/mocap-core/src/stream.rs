@@ -6,7 +6,7 @@
 use crate::math::{Quat, Rigid, Vec3};
 use crate::mode::Mode;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `(major, minor)`. Minor bumps are additive; major bumps are breaking.
 pub const SCHEMA_VERSION: (u16, u16) = (0, 2);
@@ -128,6 +128,20 @@ pub struct Hands {
     pub right: Option<HandObservation>,
 }
 
+/// Inline budget for one subject's latents in one frame, in `f32` values summed over its
+/// [`LatentVector`]s (see SPEC.md, "Latents"). Enforced by [`crate::validate::validate_frame`]:
+/// a subject over budget makes the frame invalid, it is not truncated.
+///
+/// The budget is per *subject*, not per frame: a frame with three people legitimately carries
+/// three times the latents, and the answer to a crowded frame is not a narrower code.
+///
+/// 256 is eight times the 32-wide latent the VQVAE prior defaults to — room for a body, face
+/// and per-hand code each at that width, with headroom — and costs about 1.3 KB of CBOR, under
+/// an eighth of the 10 399-byte reference frame (`tests/wire.rs`). Anything wanting more than
+/// that is the side-channel case the inline decision rejected, and should reopen it rather than
+/// grow quietly.
+pub const MAX_LATENT_VALUES_PER_SUBJECT: usize = 256;
+
 /// E.g. a VAE code.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LatentVector {
@@ -151,6 +165,7 @@ pub struct Subject {
     pub face: Option<FaceObservation>,
     #[serde(default)]
     pub hands: Hands,
+    /// Latents ride inline, within [`MAX_LATENT_VALUES_PER_SUBJECT`] values per subject.
     #[serde(default)]
     pub latents: Vec<LatentVector>,
     #[serde(default)]
@@ -171,6 +186,13 @@ impl Subject {
             classes: vec![],
             root: None,
         }
+    }
+
+    /// Total latent values this subject carries, i.e. what
+    /// [`MAX_LATENT_VALUES_PER_SUBJECT`] bounds. A producer can check its own budget with it
+    /// instead of waiting for validation to refuse the frame.
+    pub fn latent_values(&self) -> usize {
+        self.latents.iter().map(|l| l.values.len()).sum()
     }
 }
 
@@ -283,6 +305,37 @@ impl Frame {
 
     pub fn subject(&self, track_id: u64) -> Option<&Subject> {
         self.subjects.iter().find(|s| s.track_id == track_id)
+    }
+
+    /// Every camera this frame references, from its sources and from the [`Space::Image`]
+    /// observations, in sorted order.
+    ///
+    /// These are *names*, not geometry: a frame never carries a calibration payload (SPEC.md,
+    /// "Calibration is referenced, not embedded"). Each one resolves against the session's
+    /// [`crate::calibration::Calibration`], which arrives out of band — pushed by the client
+    /// (`protocol::ClientMessage::PushCalibration`) or read from a Take header.
+    pub fn camera_ids(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for s in &self.sources {
+            out.extend(s.camera_id.clone());
+        }
+        let mut space = |s: &Space| {
+            if let Space::Image { camera_id, .. } = s {
+                out.insert(camera_id.clone());
+            }
+        };
+        for s in &self.subjects {
+            if let Some(b) = &s.body {
+                space(&b.space);
+            }
+            if let Some(f) = &s.face {
+                space(&f.space);
+            }
+            for h in [&s.hands.left, &s.hands.right].into_iter().flatten() {
+                space(&h.space);
+            }
+        }
+        out
     }
 }
 

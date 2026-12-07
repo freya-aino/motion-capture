@@ -7,7 +7,8 @@
 use mocap_core::math::Quat;
 use mocap_core::stream::{
     BodyObservation, ClassDistribution, FaceObservation, Frame, HandObservation, JointMeasurement,
-    LatentVector, Measurement, Space, Subject, Transform, world_joint,
+    LatentVector, MAX_LATENT_VALUES_PER_SUBJECT, Measurement, Space, Subject, Transform,
+    world_joint,
 };
 use mocap_core::topology::{ARKIT_52, CANONICAL_BODY, COCO_17, FACE_68, HAND_21};
 use mocap_core::validate::{StreamValidator, ValidationError, validate_frame};
@@ -635,4 +636,89 @@ fn world_space_positions_are_unconstrained_in_depth() {
         Space::World,
     );
     assert_eq!(validate_frame(&f, None), Ok(()));
+}
+
+// --------------------------------------------------------------------------------------------
+// The inline latent budget (SPEC.md, "Latents ride inline, within a budget")
+// --------------------------------------------------------------------------------------------
+
+fn subject_with_latents(widths: &[usize]) -> Subject {
+    let mut s = Subject::new(1);
+    s.latents = widths
+        .iter()
+        .enumerate()
+        .map(|(i, w)| LatentVector {
+            name: format!("latent{i}"),
+            model_id: "m".into(),
+            values: vec![0.5; *w],
+        })
+        .collect();
+    s
+}
+
+#[test]
+fn a_subject_exactly_at_the_latent_budget_is_accepted() {
+    let s = subject_with_latents(&[MAX_LATENT_VALUES_PER_SUBJECT]);
+    assert_eq!(s.latent_values(), MAX_LATENT_VALUES_PER_SUBJECT);
+    assert_eq!(validate_frame(&frame_with_subject(s), None), Ok(()));
+}
+
+#[test]
+fn one_value_over_the_latent_budget_refuses_the_frame() {
+    let s = subject_with_latents(&[MAX_LATENT_VALUES_PER_SUBJECT + 1]);
+    assert_eq!(
+        err(&frame_with_subject(s)),
+        ValidationError::LatentBudget {
+            what: "subject 1".into(),
+            values: MAX_LATENT_VALUES_PER_SUBJECT + 1,
+            cap: MAX_LATENT_VALUES_PER_SUBJECT,
+        },
+        "over budget the frame is refused; nothing is truncated"
+    );
+}
+
+/// The budget is on the subject's total, not on one vector: several codes that each fit cannot
+/// add up past it, which is the way a frame would otherwise inflate a field at a time.
+#[test]
+fn the_latent_budget_is_the_sum_over_a_subjects_vectors() {
+    let each = MAX_LATENT_VALUES_PER_SUBJECT / 2;
+    let fits = subject_with_latents(&[each, MAX_LATENT_VALUES_PER_SUBJECT - each]);
+    assert_eq!(validate_frame(&frame_with_subject(fits), None), Ok(()));
+    let over = subject_with_latents(&[each, each, 1]);
+    assert!(matches!(
+        err(&frame_with_subject(over)),
+        ValidationError::LatentBudget { .. }
+    ));
+}
+
+/// Per subject, deliberately: three people carry three times the latents and that is not an
+/// inflated frame. A per-frame total would shrink each person's code as the room filled up.
+#[test]
+fn the_latent_budget_is_per_subject_not_per_frame() {
+    let mut f = Frame::new("s", 0, 1.0);
+    for track in 0..3 {
+        let mut s = subject_with_latents(&[MAX_LATENT_VALUES_PER_SUBJECT]);
+        s.track_id = track;
+        f.subjects.push(s);
+    }
+    assert_eq!(validate_frame(&f, None), Ok(()));
+}
+
+/// A latent is not refused for being wide in itself, only for the budget — the default 32-wide
+/// style code, and even an order of magnitude more of it, passes.
+#[test]
+fn the_latent_widths_a_vqvae_prior_emits_are_well_inside_the_budget() {
+    for width in [32, 64, 256] {
+        let s = subject_with_latents(&[width]);
+        assert_eq!(
+            validate_frame(&frame_with_subject(s), None),
+            Ok(()),
+            "a {width}-wide latent should fit"
+        );
+    }
+    assert_eq!(
+        MAX_LATENT_VALUES_PER_SUBJECT / 32,
+        8,
+        "the budget is eight codes at the prior's default width"
+    );
 }

@@ -3,7 +3,9 @@
 //! Runs in debug builds and on file load: confidences in `[0, 1]`, unit quaternions, finite
 //! values, monotonic timestamps, and ids that resolve against [`crate::topology`].
 
-use crate::stream::{Frame, JointMeasurement, Measurement, Space, Subject, Transform};
+use crate::stream::{
+    Frame, JointMeasurement, MAX_LATENT_VALUES_PER_SUBJECT, Measurement, Space, Subject, Transform,
+};
 use crate::topology::{self, TopologyKind};
 use std::collections::HashSet;
 
@@ -55,6 +57,12 @@ pub enum ValidationError {
     UnexpectedDepth { what: String },
     #[error("track id {0} appears twice in one frame")]
     DuplicateTrack(u64),
+    #[error("{what}: {values} latent values exceed the inline budget of {cap} per subject")]
+    LatentBudget {
+        what: String,
+        values: usize,
+        cap: usize,
+    },
 }
 
 const QUAT_TOLERANCE: f32 = 1e-3;
@@ -244,6 +252,17 @@ fn subject(s: &Subject) -> Result<(), ValidationError> {
     }
     for l in &s.latents {
         finite(&format!("{id} latent {}", l.name), &l.values)?;
+    }
+    // Latents ride inline (SPEC.md, "Latents"), so the budget is what keeps a wide low-rate
+    // code from inflating every frame. Over budget the frame is refused, never truncated:
+    // a silently shortened latent decodes into a vector of the wrong width.
+    let values = s.latent_values();
+    if values > MAX_LATENT_VALUES_PER_SUBJECT {
+        return Err(ValidationError::LatentBudget {
+            what: id.clone(),
+            values,
+            cap: MAX_LATENT_VALUES_PER_SUBJECT,
+        });
     }
     for c in &s.classes {
         if c.labels.len() != c.probs.len() {
