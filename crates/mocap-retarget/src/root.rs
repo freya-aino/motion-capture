@@ -19,7 +19,7 @@ pub fn leg_length(rig: &Rig) -> f32 {
     let side = |names: &[&str; 2]| -> Option<f32> {
         let v: f32 = names
             .iter()
-            .filter_map(|n| crate::joint_index(rig, n))
+            .filter_map(|n| rig.index(n))
             .map(|i| rig.joints[i].length)
             .sum();
         (v > 1e-6).then_some(v)

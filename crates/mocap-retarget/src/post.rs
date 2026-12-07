@@ -11,7 +11,9 @@
 //!    processed frame), pops (a slew-rate limit on each joint), joint-limit hits (clamped to
 //!    the canonical rig's limits), and the ground and self-penetration *checks*, which are
 //!    recorded in [`PostReport`] rather than corrected - correcting them is stage 6's job, on
-//!    the character, where the proportions that caused them live.
+//!    the character, where the proportions that caused them live. Being measurement only, they
+//!    are the one part a caller can switch off without changing the output
+//!    ([`PostOptions::checks`]), which is what a Live session does.
 //! 3. **Deformation channels** from physical signals and the style temperature `s`: axial
 //!    stretch and squash from root velocity and acceleration, impact squash from a contact
 //!    landing, the smear vector (`mocap_rig::deformation::smear_from_velocity`), and
@@ -22,6 +24,17 @@
 //! temperature: at `s = 0` the channels are *exactly* zero and the rotations and root are
 //! bitwise untouched, which `mocap_rig::deformation`'s all-channels-zero invariant then carries
 //! through to the bone scales.
+//!
+//! # The style temperature is per call, not per construction
+//!
+//! `s` is an argument of [`Post::process`] rather than a field of [`PostOptions`] (`DMN-11`).
+//! A bake sets it once for a take, but a *session* changes it per frame over the protocol's
+//! `Style` message, and a pass whose temperature was fixed when it was built could only write
+//! deformation channels at the `s` it happened to be constructed with — which is why the
+//! daemon could not run this pass at all until the temperature moved here. Nothing else about
+//! the pass depends on `s`: steps 1 and 2 are the same at every temperature, so the IK
+//! re-application and the temporal cleanup are not a function of it and the whole state the
+//! pass carries stays comparable from frame to frame however `s` moves.
 
 use crate::collision;
 use mocap_core::math::{Vec3, add, length, scale, sub};
@@ -36,8 +49,6 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PostOptions {
-    /// Style temperature `s` in `[0, 1]`; at 0 the deformation step is exactly off.
-    pub style: f32,
     pub ground_y: f32,
     /// Frame step used when the timestamps do not give one (seconds).
     pub dt: f32,
@@ -47,9 +58,25 @@ pub struct PostOptions {
     pub pop: f32,
     /// Clamp to the canonical rig's limits (hard, and soft when [`PostOptions::soft`]).
     pub clamp_limits: bool,
+    /// Measure ground and self-penetration into [`PostReport`]. On by default.
+    ///
+    /// These two are the only steps that *report* rather than change the pose, and the
+    /// self-penetration measure walks every collidable sphere pair of the body per frame, so a
+    /// caller that reads neither number can switch them off and the output is bitwise the same
+    /// (asserted below). A Live session is that caller (`DMN-11`).
+    pub checks: bool,
     pub soft: bool,
     /// Pin a contact that was already down to where it was, rather than where this frame says.
     pub lock_contacts: bool,
+    /// Run step 1 at all: the contact re-lock and the strict IK re-solve. On by default.
+    ///
+    /// Off, the contacts pass through as they arrived and no rotation is written by step 1; the
+    /// skate is still *measured*, so a caller can see what it is not correcting. It is the
+    /// expensive step by a wide margin — one `solver::WholeBody` solve per frame on every frame
+    /// that carries a contact — and `DMN-11` measured it at **415 ms per frame** in a debug
+    /// build against **1.2 ms** for the whole of the rest of a daemon mapper, which is why a
+    /// Live session switches it off.
+    pub reapply_ik: bool,
     /// Axial stretch per unit of vertical acceleration, in `1 / (m/s^2)`.
     pub stretch_gain: f32,
     /// Smear vector per unit of root velocity, in `1 / (m/s)`.
@@ -62,14 +89,15 @@ pub struct PostOptions {
 impl Default for PostOptions {
     fn default() -> PostOptions {
         PostOptions {
-            style: 1.0,
             ground_y: 0.0,
             dt: 1.0 / 60.0,
             jitter: 0.25,
             pop: 0.35,
             clamp_limits: true,
+            checks: true,
             soft: false,
             lock_contacts: true,
+            reapply_ik: true,
             stretch_gain: 0.01,
             smear_gain: 0.05,
             overlap: 1.0,
@@ -83,7 +111,8 @@ pub fn transfer_options() -> PostOptions {
     PostOptions::default()
 }
 
-/// Live mode: causal, at the smaller iteration budget, and without the smoothing lag.
+/// Live mode: causal, at the smaller iteration budget, and at a lighter smoothing gain
+/// (0.1 rather than 0.25 — less lag, not none).
 pub fn live_options() -> PostOptions {
     PostOptions {
         jitter: 0.1,
@@ -175,8 +204,12 @@ impl Post {
         self.report = PostReport::default();
     }
 
-    /// Post-process one frame of Canonical Motion.
-    pub fn process(&mut self, f: &PoseFrame) -> PoseFrame {
+    /// Post-process one frame of Canonical Motion at style temperature `style`.
+    ///
+    /// `style` is per call: see this module's note. At `style = 0` step 3 is exactly off and
+    /// steps 1 and 2 run unchanged, so the pass is the *unstyled* post-processed frame rather
+    /// than a no-op.
+    pub fn process(&mut self, f: &PoseFrame, style: f32) -> PoseFrame {
         let dt = self
             .previous
             .as_ref()
@@ -187,12 +220,16 @@ impl Post {
         let mut report = PostReport::default();
 
         // 1. Re-apply IK: foot locks, remaining skate, hand contacts.
-        self.relock(&mut out);
+        if self.opts.reapply_ik {
+            self.relock(&mut out);
+        }
         let points = contact_points(&self.rig, &self.body, &out.contacts);
         if let Some(prev) = &self.previous {
             report.skate_before = skate(&self.body, &prev.pose, &out.pose, &points);
         }
-        report.solve = self.reapply_ik(&out.contacts.clone(), &mut out.pose);
+        if self.opts.reapply_ik {
+            report.solve = self.reapply_ik(&out.contacts.clone(), &mut out.pose);
+        }
 
         // 2. Temporal cleanup.
         if let Some(prev) = self.previous.clone() {
@@ -203,16 +240,18 @@ impl Post {
         if self.opts.clamp_limits {
             report.limit_hits = clamp_limits(&self.rig, self.opts.soft, &mut out.pose);
         }
-        report.ground_penetration =
-            collision::ground_penetration(&self.body, &out.pose, self.opts.ground_y);
-        report.self_penetration =
-            collision::self_penetration(&self.body, &fk(&self.rig, &out.pose), &self.pairs);
+        if self.opts.checks {
+            report.ground_penetration =
+                collision::ground_penetration(&self.body, &out.pose, self.opts.ground_y);
+            report.self_penetration =
+                collision::self_penetration(&self.body, &out.pose, &self.pairs);
+        }
 
         // 3. Deformation channels, including overlap as spring-damper offsets.
         let velocity = self.previous.as_ref().map_or([0.0; 3], |p| {
             scale(sub(out.pose.root_position, p.pose.root_position), 1.0 / dt)
         });
-        self.deform(&mut out.pose, velocity, dt);
+        self.deform(&mut out.pose, velocity, dt, style);
         self.velocity = velocity;
 
         self.report = report;
@@ -269,8 +308,8 @@ impl Post {
     /// At `s = 0` the incoming channels are scaled to exactly zero and nothing else is
     /// touched: no channel is added, no rotation is written, and the overlap springs are left
     /// to integrate without applying themselves.
-    fn deform(&mut self, pose: &mut Pose, velocity: Vec3, dt: f32) {
-        let s = self.opts.style.clamp(0.0, 1.0);
+    fn deform(&mut self, pose: &mut Pose, velocity: Vec3, dt: f32, style: f32) {
+        let s = style.clamp(0.0, 1.0);
         if s == 0.0 {
             deformation::scale_channels(pose, 0.0);
             self.overlap.step(&self.rig, pose, dt, 0.0);
@@ -455,13 +494,7 @@ mod tests {
     #[test]
     fn at_style_zero_the_deformation_step_is_exactly_off() {
         let rig = Rig::canonical();
-        let mut post = Post::new(
-            rig.clone(),
-            PostOptions {
-                style: 0.0,
-                ..transfer_options()
-            },
-        );
+        let mut post = Post::transfer(rig.clone());
         let mut rng = Lcg(11);
         for i in 0..6 {
             let mut pose = random_pose(&rig, &mut rng, 0.3);
@@ -470,7 +503,7 @@ mod tests {
             pose.channels.insert("smear_x".into(), -0.7);
             let mut out = pose.clone();
             // Only the deformation step, so nothing else can be blamed for a difference.
-            post.deform(&mut out, [1.0, -3.0, 0.5], 1.0 / 60.0);
+            post.deform(&mut out, [1.0, -3.0, 0.5], 1.0 / 60.0, 0.0);
             assert_eq!(out.rotations, pose.rotations, "rotations, frame {i}");
             assert_eq!(out.root_position, pose.root_position, "root, frame {i}");
             for (k, v) in &out.channels {
@@ -488,16 +521,10 @@ mod tests {
     #[test]
     fn at_style_zero_the_whole_pass_leaves_the_channels_zero() {
         let rig = Rig::canonical();
-        let mut post = Post::new(
-            rig.clone(),
-            PostOptions {
-                style: 0.0,
-                ..transfer_options()
-            },
-        );
+        let mut post = Post::transfer(rig.clone());
         let mut f = frame(&rig, rest_pose(&rig), 0, 1.0 / 60.0);
         f.pose.channels.insert("body_squash".into(), 1.0);
-        let out = post.process(&f);
+        let out = post.process(&f, 0.0);
         assert!(
             out.pose.channels.values().all(|v| *v == 0.0),
             "{:?}",
@@ -509,13 +536,7 @@ mod tests {
     fn a_positive_style_writes_channels_that_scale_with_it() {
         let rig = Rig::canonical();
         let mut full = Post::transfer(rig.clone());
-        let mut half = Post::new(
-            rig.clone(),
-            PostOptions {
-                style: 0.5,
-                ..transfer_options()
-            },
-        );
+        let mut half = Post::transfer(rig.clone());
         // Two frames, so there is a velocity to deform from.
         let mut a = frame(&rig, rest_pose(&rig), 0, 1.0 / 60.0);
         let mut b = a.clone();
@@ -524,10 +545,9 @@ mod tests {
         // A small step: large accelerations saturate the channels at their rig bounds, and a
         // saturated channel cannot scale linearly with `s`.
         b.pose.root_position = add(a.pose.root_position, [0.0003, -0.0005, 0.0]);
-        for p in [&mut full, &mut half] {
-            p.process(&a);
-        }
-        let (x, y) = (full.process(&b), half.process(&b));
+        full.process(&a, 1.0);
+        half.process(&a, 0.5);
+        let (x, y) = (full.process(&b, 1.0), half.process(&b, 0.5));
         assert!(!x.pose.channels.is_empty(), "nothing was written");
         for (k, v) in &x.pose.channels {
             let w = y.pose.channels.get(k).copied().unwrap_or(0.0);
@@ -536,31 +556,99 @@ mod tests {
         a.pose.channels.clear();
     }
 
+    /// Step 1's guarantee, at every temperature: a contact that was down is pinned where it
+    /// was, which is what takes the residual skate out. Run at `s = 0` and `s = 1` because the
+    /// style is now per call (`DMN-11`) — the IK re-application is not a function of it, and a
+    /// pass that only de-skated when it was styling would be useless to the realism path.
     #[test]
     fn foot_skate_does_not_increase() {
         let rig = Rig::canonical();
+        for style in [0.0, 1.0] {
+            let mut post = Post::transfer(rig.clone());
+            let mut rng = Lcg(2024);
+            let base = random_pose(&rig, &mut rng, 0.25);
+            let contacts = planted(&rig, &base);
+            let mut a = frame(&rig, base.clone(), 0, 1.0 / 60.0);
+            a.contacts = contacts.clone();
+            post.process(&a, style);
+            // The next frame drifts the whole body sideways while still claiming the feet are
+            // planted where they were: exactly the residual skate this step exists to remove.
+            let mut drifted = base.clone();
+            drifted.root_position = add(drifted.root_position, [0.04, 0.0, 0.03]);
+            let mut b = frame(&rig, drifted, 1, 1.0 / 60.0);
+            b.contacts = contacts.clone();
+            let out = post.process(&b, style);
+            let r = post.report().clone();
+            assert!(
+                r.skate_before > 0.02,
+                "the fixture must skate: {r:?} at {style}"
+            );
+            assert!(r.skate <= r.skate_before, "{r:?} at {style}");
+            assert!(r.skate < 0.5 * r.skate_before, "{r:?} at {style}");
+            // The locked point is where the first frame planted it, not where frame 2 said.
+            for (a, b) in out.contacts.iter().zip(&contacts) {
+                assert_eq!(a.position, b.position, "{} at {style}", a.effector);
+            }
+        }
+    }
+
+    /// The pass at `s = 0` is the *unstyled post-processed* frame, not a no-op: steps 1 and 2
+    /// still run. This is what the daemon's `s = 0` baseline is (`DMN-11`), so it has to be
+    /// something rather than nothing.
+    #[test]
+    fn at_style_zero_the_pass_still_locks_contacts_and_cleans_up() {
+        let rig = Rig::canonical();
         let mut post = Post::transfer(rig.clone());
-        let mut rng = Lcg(2024);
+        let mut rng = Lcg(4242);
         let base = random_pose(&rig, &mut rng, 0.25);
         let contacts = planted(&rig, &base);
         let mut a = frame(&rig, base.clone(), 0, 1.0 / 60.0);
         a.contacts = contacts.clone();
-        post.process(&a);
-        // The next frame drifts the whole body sideways while still claiming the feet are
-        // planted where they were: exactly the residual skate this step exists to remove.
+        post.process(&a, 0.0);
         let mut drifted = base.clone();
         drifted.root_position = add(drifted.root_position, [0.04, 0.0, 0.03]);
-        let mut b = frame(&rig, drifted, 1, 1.0 / 60.0);
+        let mut b = frame(&rig, drifted.clone(), 1, 1.0 / 60.0);
         b.contacts = contacts.clone();
-        let out = post.process(&b);
-        let r = post.report().clone();
-        assert!(r.skate_before > 0.02, "the fixture must skate: {r:?}");
-        assert!(r.skate <= r.skate_before, "{r:?}");
-        assert!(r.skate < 0.5 * r.skate_before, "{r:?}");
-        // The locked point is where the first frame planted it, not where frame 2 said.
-        for (a, b) in out.contacts.iter().zip(&contacts) {
-            assert_eq!(a.position, b.position, "{}", a.effector);
+        let out = post.process(&b, 0.0);
+        assert_ne!(
+            out.pose, drifted,
+            "at s = 0 the IK re-apply and the cleanup must still have done something"
+        );
+        assert!(post.report().skate < post.report().skate_before);
+        // And nothing it did was a deformation channel.
+        assert!(
+            out.pose.channels.values().all(|v| *v == 0.0),
+            "{:?}",
+            out.pose.channels
+        );
+    }
+
+    /// The API change itself: one `Post`, a style that moves between frames. A temperature
+    /// fixed at construction could not do this, which is why the daemon had no post pass.
+    #[test]
+    fn one_post_follows_a_style_that_changes_between_frames() {
+        let rig = Rig::canonical();
+        let mut post = Post::transfer(rig.clone());
+        let mut hot = 0;
+        for i in 0..6u64 {
+            let mut f = frame(&rig, rest_pose(&rig), i, 1.0 / 60.0);
+            // A small, steady drop, so there is an acceleration for the axial channels.
+            f.pose.root_position[1] -= 0.0004 * i as f32;
+            f.pose.root_position[0] += 0.0003 * i as f32;
+            let style = if i % 2 == 0 { 0.0 } else { 1.0 };
+            let out = post.process(&f, style);
+            if style == 0.0 {
+                for (k, v) in &out.pose.channels {
+                    assert_eq!(*v, 0.0, "{k} at frame {i}: exactly zero, not merely small");
+                }
+            } else if out.pose.channels.values().any(|v| *v != 0.0) {
+                hot += 1;
+            }
         }
+        assert!(
+            hot > 0,
+            "no frame was ever styled, so the test proves nothing"
+        );
     }
 
     #[test]
@@ -571,17 +659,17 @@ mod tests {
         let contacts = planted(&rig, &pose);
         let mut a = frame(&rig, pose.clone(), 0, 1.0 / 60.0);
         a.contacts = contacts.clone();
-        post.process(&a);
+        post.process(&a, 1.0);
         // Frame 2: nothing is down.
         let b = frame(&rig, pose.clone(), 1, 1.0 / 60.0);
-        post.process(&b);
+        post.process(&b, 1.0);
         assert!(post.locks.is_empty(), "{:?}", post.locks);
         // Frame 3 plants it somewhere else, and that is where it locks.
         let mut moved = contacts.clone();
         moved[0].position = add(moved[0].position, [0.3, 0.0, 0.0]);
         let mut c = frame(&rig, pose, 2, 1.0 / 60.0);
         c.contacts = moved.clone();
-        let out = post.process(&c);
+        let out = post.process(&c, 1.0);
         assert_eq!(out.contacts[0].position, moved[0].position);
     }
 
@@ -649,7 +737,7 @@ mod tests {
         let mut pose = rest_pose(&rig);
         pose.root_position[1] -= 0.4;
         let f = frame(&rig, pose.clone(), 0, 1.0 / 60.0);
-        let out = post.process(&f);
+        let out = post.process(&f, 0.0);
         assert!(
             post.report().ground_penetration > 0.35,
             "{:?}",
@@ -662,6 +750,80 @@ mod tests {
         );
     }
 
+    /// The checks are measurement: switching them off changes no pose, bitwise, and only
+    /// empties the two numbers they fill. This is what lets a Live session skip the per-frame
+    /// walk over every collidable pair (`DMN-11`).
+    #[test]
+    fn the_penetration_checks_cost_the_output_nothing_when_switched_off() {
+        let rig = Rig::canonical();
+        let mut checked = Post::transfer(rig.clone());
+        let mut unchecked = Post::new(
+            rig.clone(),
+            PostOptions {
+                checks: false,
+                ..transfer_options()
+            },
+        );
+        let mut rng = Lcg(606);
+        for i in 0..3u64 {
+            let pose = random_pose(&rig, &mut rng, 0.25);
+            let mut f = frame(&rig, pose, i, 1.0 / 60.0);
+            // Sunk into the ground, with the feet claimed where they now are: a pose with
+            // something for both checks to read, and contacts so the IK re-solve runs too.
+            f.pose.root_position[1] -= 0.3;
+            f.contacts = planted(&rig, &f.pose);
+            assert_eq!(
+                checked.process(&f, 1.0),
+                unchecked.process(&f, 1.0),
+                "frame {i} must be bit-identical, not merely close"
+            );
+        }
+        assert!(checked.report().ground_penetration > 0.0);
+        assert_eq!(unchecked.report().ground_penetration, 0.0);
+        assert_eq!(unchecked.report().self_penetration, 0.0);
+    }
+
+    /// Step 1 switched off: no rotation is written by it, the contacts arrive untouched, and
+    /// the skate is still measured — so a caller that cannot afford the solve can see the
+    /// residual it is leaving in (`DMN-11`: a Live session is that caller).
+    #[test]
+    fn step_one_switched_off_leaves_the_contacts_and_measures_the_skate_anyway() {
+        let rig = Rig::canonical();
+        let mut post = Post::new(
+            rig.clone(),
+            PostOptions {
+                reapply_ik: false,
+                jitter: 0.0,
+                pop: 0.0,
+                clamp_limits: false,
+                ..transfer_options()
+            },
+        );
+        let mut rng = Lcg(77);
+        let base = random_pose(&rig, &mut rng, 0.25);
+        let contacts = planted(&rig, &base);
+        let mut a = frame(&rig, base.clone(), 0, 1.0 / 60.0);
+        a.contacts = contacts.clone();
+        post.process(&a, 0.0);
+        let mut drifted = base.clone();
+        drifted.root_position = add(drifted.root_position, [0.04, 0.0, 0.03]);
+        let mut b = frame(&rig, drifted.clone(), 1, 1.0 / 60.0);
+        b.contacts = contacts.clone();
+        let out = post.process(&b, 0.0);
+        // With every other pose-changing step off too, the frame comes through untouched.
+        assert_eq!(out.pose.rotations, drifted.rotations);
+        assert_eq!(out.pose.root_position, drifted.root_position);
+        for (x, y) in out.contacts.iter().zip(&contacts) {
+            assert_eq!(x.position, y.position, "contacts must arrive as they were");
+        }
+        assert_eq!(post.report().solve, SolveReport::default(), "no solve ran");
+        assert!(
+            post.report().skate_before > 0.02,
+            "the skate is still measured: {:?}",
+            post.report()
+        );
+    }
+
     #[test]
     fn reset_forgets_the_take() {
         let rig = Rig::canonical();
@@ -669,7 +831,7 @@ mod tests {
         let pose = rest_pose(&rig);
         let mut a = frame(&rig, pose.clone(), 0, 1.0 / 60.0);
         a.contacts = planted(&rig, &pose);
-        post.process(&a);
+        post.process(&a, 1.0);
         assert!(post.previous.is_some());
         assert!(!post.locks.is_empty());
         post.reset();
@@ -685,7 +847,7 @@ mod tests {
         let pose = rest_pose(&rig);
         let mut f = frame(&rig, pose, 0, 1.0 / 60.0);
         f.contacts = planted(&rig, &f.pose);
-        let out = post.process(&f);
+        let out = post.process(&f, 1.0);
         assert_eq!(out.frame_index, 0);
         assert_eq!(
             post.report().skate_before,
@@ -728,6 +890,5 @@ mod tests {
     fn the_live_budget_is_smaller_than_the_transfer_one() {
         assert!(live_options().solve.iterations < transfer_options().solve.iterations);
         assert!(live_options().jitter < transfer_options().jitter);
-        assert_eq!(live_options().style, transfer_options().style);
     }
 }

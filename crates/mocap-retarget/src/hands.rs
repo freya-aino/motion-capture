@@ -6,6 +6,10 @@
 //! tip target is the source tip expressed in the source wrist's frame, scaled by the finger
 //! ratio and put back in the target wrist's frame.
 //!
+//! [`transfer_hands_in`] is the same stage in the retarget-*in* direction: both share
+//! `solve_digits`, which takes the source and the receiving side as a `(rig, bone lookup)`
+//! pair each, so neither direction has a loop of its own.
+//!
 //! `ik::finger` clamps every phalanx to its hard limits, which is the pose-space guard against
 //! the fingers interpenetrating. That clamping also makes the solver lossy, so a digit whose tip
 //! is already on target is left alone ([`TIP_TOLERANCE`]): stage 1 transfers finger rotations
@@ -22,13 +26,18 @@ use mocap_rig::rig::{Group, Rig};
 /// A digit whose tip is already this close (metres) to its target is not re-solved.
 pub const TIP_TOLERANCE: f32 = 1e-4;
 
-/// Target phalanx indices (base to tip) of one digit, if all three are mapped.
-pub fn digit(target: &TargetRig, name: &str, side: &str) -> Option<[usize; 3]> {
+/// Phalanx indices (base to tip) of one digit, through a bone-name lookup.
+fn chain_of(at: impl Fn(&str) -> Option<usize>, name: &str, side: &str) -> Option<[usize; 3]> {
     let mut out = [0usize; 3];
     for (k, o) in out.iter_mut().enumerate() {
-        *o = target.bone(&format!("{name}_{}_{side}", k + 1))?;
+        *o = at(&format!("{name}_{}_{side}", k + 1))?;
     }
     Some(out)
+}
+
+/// Target phalanx indices (base to tip) of one digit, if all three are mapped.
+pub fn digit(target: &TargetRig, name: &str, side: &str) -> Option<[usize; 3]> {
+    chain_of(|n| target.bone(n), name, side)
 }
 
 /// The five digit chains of one hand, in `mocap_core::topology::DIGITS` order.
@@ -52,42 +61,79 @@ pub fn transfer_hands_into(
     out: &mut Pose,
     wt: &mut WorldPose,
 ) -> usize {
-    let ratio = target.group_ratio(canonical, Group::Finger);
+    solve_digits(
+        (canonical, |n: &str| canonical.index(n)),
+        w,
+        (&target.rig, |n: &str| target.bone(n)),
+        out,
+        wt,
+        target.group_ratio(canonical, Group::Finger),
+    )
+}
+
+/// The same stage in the retarget-*in* direction (see [`crate::incoming`]): the foreign rig is
+/// the source and the canonical rig the receiving side, so the two lookups swap sides and the
+/// finger ratio is inverted. `w` is the *foreign* world pose.
+pub fn transfer_hands_in(
+    canonical: &Rig,
+    source: &TargetRig,
+    w: &WorldPose,
+    out: &mut Pose,
+) -> usize {
+    let ratio = source.group_ratio(canonical, Group::Finger);
+    let mut wt = fk(canonical, out);
+    solve_digits(
+        (&source.rig, |n: &str| source.bone(n)),
+        w,
+        (canonical, |n: &str| canonical.index(n)),
+        out,
+        &mut wt,
+        if ratio > 1e-6 { 1.0 / ratio } else { 1.0 },
+    )
+}
+
+/// The digit loop both directions share: `(rig, lookup)` for the source and for the receiving
+/// side, with `ratio` the receiving side's finger length over the source's.
+fn solve_digits(
+    src: (&Rig, impl Fn(&str) -> Option<usize>),
+    w: &WorldPose,
+    dst: (&Rig, impl Fn(&str) -> Option<usize>),
+    out: &mut Pose,
+    wt: &mut WorldPose,
+    ratio: f32,
+) -> usize {
+    let ((src_rig, src_at), (dst_rig, dst_at)) = (src, dst);
     let mut solved = 0;
     for side in SIDES {
         let (Some(sw), Some(tw)) = (
-            canonical.index(&format!("hand_{side}")),
-            target.bone(&format!("hand_{side}")),
+            src_at(&format!("hand_{side}")),
+            dst_at(&format!("hand_{side}")),
         ) else {
             continue;
         };
         for (k, name) in DIGITS.iter().enumerate() {
-            let Some(chain) = digit(target, name, side) else {
+            let Some(chain) = chain_of(&dst_at, name, side) else {
                 continue;
             };
-            let Some(st) = canonical.index(&format!("{name}_3_{side}")) else {
+            let Some(st) = src_at(&format!("{name}_3_{side}")) else {
                 continue;
             };
             let tip = tip_target(
-                canonical,
+                src_rig,
                 w,
-                (
-                    sw,
-                    canonical.index(&format!("{name}_1_{side}")).unwrap_or(st),
-                    st,
-                ),
+                (sw, src_at(&format!("{name}_1_{side}")).unwrap_or(st), st),
                 wt,
                 (tw, chain[0]),
                 ratio,
             );
-            if mocap_core::math::distance(wt.tail(&target.rig, chain[2]), tip) <= TIP_TOLERANCE {
+            if mocap_core::math::distance(wt.tail(dst_rig, chain[2]), tip) <= TIP_TOLERANCE {
                 continue;
             }
-            ik::finger(&target.rig, out, wt, chain, k == 0, tip, 1.0);
+            ik::finger(dst_rig, out, wt, chain, k == 0, tip, 1.0);
             solved += 1;
         }
     }
-    fk_into(&target.rig, out, wt);
+    fk_into(dst_rig, out, wt);
     solved
 }
 
@@ -99,7 +145,7 @@ pub fn transfer_hands_into(
 ///
 /// `src` is `(wrist, digit base, last phalanx)` on the source, `dst` is `(wrist, digit base)`.
 fn tip_target(
-    canonical: &Rig,
+    src_rig: &Rig,
     w: &WorldPose,
     src: (usize, usize, usize),
     wt: &WorldPose,
@@ -110,7 +156,7 @@ fn tip_target(
     let (wrist, base) = dst;
     let local = w.rotations[src_wrist]
         .inverse()
-        .rotate(sub(w.tail(canonical, src_tip), w.heads[src_base]));
+        .rotate(sub(w.tail(src_rig, src_tip), w.heads[src_base]));
     add(
         wt.heads[base],
         wt.rotations[wrist].rotate(scale(local, ratio)),

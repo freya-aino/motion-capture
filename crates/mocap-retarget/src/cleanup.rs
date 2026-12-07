@@ -11,15 +11,22 @@
 //! - **Penetration never increases.** The penetration relaxation is a propose-and-accept loop:
 //!   a candidate is kept only if it is no deeper than what it replaces, in self-penetration
 //!   ([`crate::collision::self_penetration`]) *and* in ground penetration
-//!   (`mocap_physics::metrics::penetration_depth`). A pass that would trade one for the other
-//!   is dropped, which is why a relaxation that cannot converge degrades to doing nothing.
+//!   ([`crate::collision::ground_penetration`]) - both of them `mocap_physics::metrics`,
+//!   since `RET-6`, so the stage is judged by the workspace's own definitions. A pass that
+//!   would trade one for the other is dropped, which is why a relaxation that cannot
+//!   converge degrades to doing nothing.
 //!
 //! What counts as penetration to relieve is the depth *the retarget added*, not the depth the
 //! pose has: `budget` is the source's own self-penetration, measured with the same stand-ins
-//! on [`crate::collision::source_body`], and the relaxation runs only above it. Two measured
-//! facts force this (see `collision`'s module docs and SPEC.md): a legal canonical pose with
-//! crossed legs already reads up to 0.136 m, and the canonical body stands 0.053 m inside the
-//! floor at rest. Relieving either would be stage 6 second-guessing the input - and at equal
+//! on [`crate::collision::source_body`], and the relaxation runs only above it. The measured
+//! fact that forces this (see `collision`'s module docs and SPEC.md): a legal canonical pose
+//! with crossed legs already reads up to 0.136 m of self-penetration, which is `PHY-2`. Ground
+//! penetration at rest was the second such fact at 0.053 m and is one no longer - `PHY-1` fixed
+//! the body - but the absolute gate that buys is `RET-2`'s ground half only: `RIG-8` closed its
+//! self half as unreachable, because no limit box makes a legal pose penetration-free (0.17220 m
+//! over the whole legal box, 0.11526 m for a named legal tuck). So the stage asserts
+//! non-increasing depth because that is what the measure supports, not until an item lands. Relieving the source's own depth would be
+//! stage 6 second-guessing the input - and at equal
 //! proportions the two measurements are identical, so the budget is exactly met and the stage
 //! is a no-op, which is what keeps the identity exact.
 //!
@@ -58,9 +65,12 @@ pub fn transfer_options() -> CleanupOptions {
         relief: 1.0,
         ground_y: 0.0,
         // The root is pinned hard here. Stage 6 untangles limbs; it must not translate the
-        // body, or a self-penetration win is paid for by sinking the feet into the floor
-        // (measured: without this the arms-through-torso fixture trades 15 mm of overlap for
-        // 7 mm of extra ground penetration, and the accept test rightly throws it away).
+        // body, or a self-penetration win is paid for by sinking the feet into the floor.
+        // Re-measured for `PHY-1`, with the root prior back at the solver's own 0.01: the
+        // arms-through-torso fixture's first candidate trades 14.6 mm of overlap (79.6 mm down
+        // to 65.0 mm) for 8.9 mm of ground penetration from zero, the accept test throws it
+        // away, and the stage returns having accepted no pass at all. It read 15 mm for 7 mm
+        // before `PHY-1`, when the body stood 4.7 cm inside the floor to begin with.
         solve: SolveOptions {
             iterations: 8,
             prior_weight: 0.05,
@@ -175,7 +185,7 @@ pub fn cleanup(
     report.clamped = clamped;
 
     let mut w = fk(&target.rig, out);
-    report.self_before = collision::self_penetration(body, &w, pairs);
+    report.self_before = collision::self_penetration(body, out, pairs);
     report.ground_before = collision::ground_penetration(body, out, opts.ground_y);
     report.self_after = report.self_before;
     report.ground_after = report.ground_before;
@@ -226,7 +236,7 @@ pub fn cleanup(
         clamp_to_limits(target, opts.soft, &mut candidate);
         let cw = fk(&target.rig, &candidate);
         let (sp, gp) = (
-            collision::self_penetration(body, &cw, pairs),
+            collision::self_penetration(body, &candidate, pairs),
             collision::ground_penetration(body, &candidate, opts.ground_y),
         );
         // Accept only a strict improvement that costs nothing on the ground, so the stage can
@@ -284,8 +294,7 @@ mod tests {
     impl Setup {
         /// Stage 6 with the budget measured off the source pose, as `IkRetarget` does it.
         fn run(&mut self, contacts: &[Contact], source: &Pose, out: &mut Pose) -> CleanupReport {
-            let budget =
-                collision::self_penetration(&self.source, &fk(&self.rig, source), &self.pairs);
+            let budget = collision::self_penetration(&self.source, source, &self.pairs);
             cleanup(
                 &self.rig,
                 &self.target,
@@ -422,9 +431,9 @@ mod tests {
                     report.ground_before,
                     report.ground_after
                 );
-                let w = fk(&s.target.rig, &out);
                 assert!(
-                    (collision::self_penetration(&s.body, &w, &s.pairs) - report.self_after).abs()
+                    (collision::self_penetration(&s.body, &out, &s.pairs) - report.self_after)
+                        .abs()
                         < 1e-6,
                     "the report must describe the pose it returned"
                 );

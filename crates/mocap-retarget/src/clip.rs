@@ -17,12 +17,21 @@
 //!   rotations), so a dropped frame is one the player reconstructs within tolerance by
 //!   definition rather than by hope. The first and last frames are always keys.
 //!
+//! [`Curve`] and [`ReduceOptions`] themselves live in [`mocap_core::clip`] and are re-exported
+//! here, because [`mocap_core::protocol`]'s `Command::Bake` and `Event::BakeKeys` have to name
+//! them and the protocol may not depend on this crate. The *algorithm* did not move: `reduce`,
+//! `settle`, [`Reduced`] and the layer partition are still here, and the properties the move
+//! could have broken are re-asserted below: the fixed point on the re-exported options, and
+//! [`angle`]'s f64 accumulation, which is the thing a tolerance of 1e-3 rad depends on.
+//!
 //! The reduction is a fixed point, which is the sense in which it is idempotent: [`reduce`]
 //! fits forward greedily and then *settles* the result ([`settle`]) so that no key is redundant
 //! and no frame is missing one, so [`Reduced::again`] (the operator applied to its own output)
 //! returns it unchanged. Re-reducing the *reconstruction* is a different question with a
 //! different answer, because the reconstruction is smoother than the take; the tests measure
 //! that too, so the distinction cannot quietly rot.
+
+pub use mocap_core::clip::{Curve, ReduceOptions};
 
 use mocap_core::math::{Quat, Vec3, distance, lerp};
 use mocap_core::pose::{Pose, PoseFrame};
@@ -53,19 +62,6 @@ impl Layer {
             Layer::Deformation => "deformation",
         }
     }
-}
-
-/// One animatable curve of a clip.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Curve {
-    /// The skeleton's root translation.
-    Root,
-    /// A bone's local rotation, by joint index on the clip's skeleton.
-    Bone(usize),
-    /// One face weight, by index in the face set.
-    Face(usize),
-    /// One deformation-layer channel, by name.
-    Channel(String),
 }
 
 /// The value of a curve on one frame.
@@ -103,9 +99,16 @@ impl Sample {
 /// Angle between two rotations in radians, accumulated in `f64`.
 ///
 /// Not `Quat::angle_to`, and the difference decides whether a reduction can work at all: that
-/// is `2 * acos` of an `f32` dot product, so it cannot resolve below ~7e-4 rad (SPEC.md,
-/// "Measurement notes"). A 1e-3 rad keyframe tolerance is right at that floor, so a reduction
-/// measured through it would read "exact" for frames that are a millirad out and drop them.
+/// is `2 * acos` of an `f32` dot product, so near the identity it does not have a floor so much
+/// as a *quantum* — its readings are the `f32`-representable dot products and nothing in
+/// between. Measured here, in
+/// `the_reduction_still_measures_rotations_below_quat_angle_tos_noise_floor`: a true
+/// separation of **1e-4 rad reads as exactly 0.0**, the first non-zero reading is
+/// **6.9053395e-4** (which is also what two rotations one `f32` ulp apart read), and the next is
+/// **9.765625e-4**, which is what a true 1e-3 rad reads. The ~7e-4 this used to call the floor
+/// is that first step, not a floor (SPEC.md, "Measurement notes"). A 1e-3 rad keyframe tolerance
+/// lands inside those first two steps, so a reduction measured through `angle_to` would read
+/// "exact" for frames that are a millirad out and drop them.
 pub fn angle(a: Quat, b: Quat) -> f32 {
     let norm = |q: &Quat| {
         (0..4)
@@ -119,47 +122,6 @@ pub fn angle(a: Quat, b: Quat) -> f32 {
         return 0.0;
     }
     (2.0 * (d / n).abs().clamp(0.0, 1.0).acos()) as f32
-}
-
-/// Per-kind reduction tolerance; a curve may drop a frame the player reconstructs this closely.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ReduceOptions {
-    /// Root translation, in metres.
-    pub position: f32,
-    /// Bone rotation, in radians.
-    pub rotation: f32,
-    /// Face weights and deformation channels, unitless.
-    pub weight: f32,
-}
-
-impl Default for ReduceOptions {
-    /// The house tolerance: 1 mm, 1 mrad, and 1/1000 of a weight's range.
-    fn default() -> ReduceOptions {
-        ReduceOptions {
-            position: 1e-3,
-            rotation: 1e-3,
-            weight: 1e-3,
-        }
-    }
-}
-
-impl ReduceOptions {
-    pub fn tolerance(&self, c: &Curve) -> f32 {
-        match c {
-            Curve::Root => self.position,
-            Curve::Bone(_) => self.rotation,
-            Curve::Face(_) | Curve::Channel(_) => self.weight,
-        }
-    }
-
-    /// Everything keyed on every frame: a reduction that drops nothing.
-    pub fn lossless() -> ReduceOptions {
-        ReduceOptions {
-            position: 0.0,
-            rotation: 0.0,
-            weight: 0.0,
-        }
-    }
 }
 
 /// A retargeted take: the dense frames, on one skeleton.
@@ -567,6 +529,95 @@ mod tests {
     }
 
     /// Why `again` and not "reduce the reconstruction": measured, so the reason stays on file.
+    /// Re-asserted because the types moved: `Curve` and `ReduceOptions` are now
+    /// `mocap-core`'s, and this is the property that would break silently if the move had left
+    /// the reduction measuring rotations with anything else.
+    ///
+    /// `Quat::angle_to` is `2 * acos` of an `f32` dot product, so near the identity it does not
+    /// resolve the house tolerance at all. It has a quantum rather than a floor, and this test
+    /// measures it (`RET-9`, re-measured in this crate rather than taken from `CORE-7`): a true
+    /// separation of 1e-4 rad reads as **exactly 0.0**, the first non-zero reading is
+    /// **6.9053395e-4** — the same reading two rotations one `f32` ulp apart give, which is the
+    /// ~7e-4 this crate used to call the floor — and the next one up is **9.765625e-4**, which
+    /// is what a true 1e-3 rad reads. A reduction measured through it would call a frame a
+    /// millirad out "exact" and drop it, so `ReduceOptions::lossless()` would not be lossless.
+    /// [`angle`] accumulates the dot product and the norms in `f64` instead.
+    #[test]
+    fn the_reduction_still_measures_rotations_below_quat_angle_tos_noise_floor() {
+        let a = Quat::IDENTITY;
+        for true_angle in [1e-4f32, 5e-4, 1e-3] {
+            let b = Quat::from_rotation_vector([true_angle, 0.0, 0.0]);
+            assert!(
+                (angle(a, b) - true_angle).abs() < 1e-6,
+                "angle read {} for {true_angle}",
+                angle(a, b)
+            );
+        }
+        // The quantum itself, measured rather than asserted from memory: the readings are
+        // exact, so they are compared exactly and a change in them is a named failure.
+        let one_tenth_mrad = Quat::from_rotation_vector([1e-4, 0.0, 0.0]);
+        assert_eq!(
+            a.angle_to(one_tenth_mrad),
+            0.0,
+            "angle_to cannot see a tenth of a millirad at all"
+        );
+        // One f32 ulp of dot product is the first step above zero, and it is the ~7e-4 that
+        // used to be written down here as the floor.
+        let one_ulp = Quat([0.0, 0.0, 0.0, f32::from_bits(1.0f32.to_bits() - 1)]);
+        assert_eq!(a.angle_to(one_ulp), 6.9053395e-4);
+        assert_eq!(
+            a.angle_to(Quat::from_rotation_vector([5e-4, 0.0, 0.0])),
+            6.9053395e-4,
+            "a true 5e-4 reads as the first step"
+        );
+        assert_eq!(
+            a.angle_to(Quat::from_rotation_vector([1e-3, 0.0, 0.0])),
+            9.765625e-4,
+            "and the house tolerance itself reads as the second"
+        );
+
+        // The consequence, through the reduction itself: a middle frame a tenth of a millirad
+        // off its chord is a key at zero tolerance, which it would not be through `angle_to`.
+        let bent = Quat::from_rotation_vector([1e-4, 0.0, 0.0]);
+        let end = Quat::from_rotation_vector([2e-4, 0.0, 0.0]);
+        let values = vec![
+            Sample::Rotation(a),
+            Sample::Rotation(bent * bent),
+            Sample::Rotation(end),
+        ];
+        assert_eq!(
+            reduce_curve(&values, 0.0),
+            vec![0, 1, 2],
+            "a lossless reduction must keep a frame that is off its chord at all"
+        );
+    }
+
+    /// The other property the move could have broken: `reduce` returns the fixed point, with the
+    /// tolerances now coming from `mocap_core::clip`. Asserted here on the re-exported path and
+    /// on the core type by its full name, so a future divergence between the two is a compile
+    /// error rather than a silent second definition.
+    #[test]
+    fn the_moved_tolerances_are_mocap_cores_own_and_reduce_is_still_their_fixed_point() {
+        let rig = Rig::canonical();
+        let dense = clip(&rig, 90);
+        let opts: mocap_core::clip::ReduceOptions = ReduceOptions::default();
+        assert_eq!(opts, mocap_core::clip::ReduceOptions::default());
+        assert_eq!(opts.tolerance(&mocap_core::clip::Curve::Root), 1e-3);
+        let once = reduce(&dense, &rig, &opts);
+        assert_eq!(once.again(&dense, &rig, &opts), once, "still a fixed point");
+        // And with the lossless tolerances, where the f64 angle is what makes it exact.
+        let lossless = reduce(&dense, &rig, &ReduceOptions::lossless());
+        assert_eq!(
+            lossless.again(&dense, &rig, &ReduceOptions::lossless()),
+            lossless
+        );
+        assert_eq!(
+            lossless.keys_of(&Curve::Bone(rig.idx("forearm_l"))).len(),
+            dense.len(),
+            "lossless keeps every frame of a moving bone"
+        );
+    }
+
     #[test]
     fn re_reducing_the_reconstruction_lands_elsewhere_and_no_further() {
         let rig = Rig::canonical();

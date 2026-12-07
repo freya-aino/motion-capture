@@ -19,12 +19,16 @@
 //! The learned residual itself is not implemented; its seam is [`Residual`] / [`NoResidual`],
 //! and [`Pipeline<NoResidual>`] is the deterministic baseline and fallback.
 //!
+//! [`incoming`] is the hub's other spoke, retarget-IN: a *foreign* skeleton onto the Canonical
+//! Rig, through the same description, the same stages and the same solver, with the rest
+//! offsets and the proportion ratios applied the other way round.
+//!
 //! A target skeleton is described by [`TargetRig`], built from a canonical-to-target bone
 //! [`mapping`] (auto-mapped by [`mapping::automap`]) and checked by [`conformance::conformance`].
 //!
-//! Index note: a target rig is normally a renamed skeleton, so this crate never calls
-//! `Rig::index`/`Rig::idx` on a target (that lookup table belongs to the canonical names it was
-//! loaded with). [`joint_index`] scans `Rig::joints` instead.
+//! Index note: a target rig is a renamed, dropped-and-inserted clone of the Canonical Rig, so
+//! every derivation here repairs its own name index (`Rig::reindex`, `RIG-9`) and name lookups
+//! on a target are ordinary `Rig::index` calls.
 
 pub mod align;
 pub mod cleanup;
@@ -34,6 +38,7 @@ pub mod conformance;
 pub mod effectors;
 pub mod face;
 pub mod hands;
+pub mod incoming;
 pub mod mapping;
 pub mod post;
 pub mod root;
@@ -45,6 +50,7 @@ mod fixture;
 
 pub use conformance::{Report, conformance};
 pub use face::{FaceMap, map_face};
+pub use incoming::{IkRetargetIn, RetargetIn};
 pub use mapping::automap;
 pub use target::TargetRig;
 
@@ -70,11 +76,6 @@ pub enum RetargetError {
     FaceSet { got: String, want: String },
     #[error("{0}")]
     Invalid(String),
-}
-
-/// Index of `name` in `rig.joints`, by scanning (see the index note in the module docs).
-pub fn joint_index(rig: &Rig, name: &str) -> Option<usize> {
-    rig.joints.iter().position(|j| j.name == name)
 }
 
 /// The retarget-out seam: Canonical Motion in, character pose out.
@@ -255,8 +256,7 @@ impl IkRetarget {
         // The learned residual stage sits here, between the IK re-solve and the cleanup.
         residual(&mut out);
         // 6. Limits and cleanup, against the contact track already in the target's world.
-        let budget =
-            collision::self_penetration(&self.source_body, &self.world, &self.source_pairs);
+        let budget = collision::self_penetration(&self.source_body, &p.pose, &self.source_pairs);
         self.cleanup_report = cleanup::cleanup(
             &self.canonical,
             &self.target,
@@ -315,6 +315,13 @@ pub struct Pipeline<R: Residual = NoResidual> {
     residual: R,
     /// The last [`WINDOW`] *post-processed* source frames, oldest first.
     window: Vec<PoseFrame>,
+    /// Style temperature the post-processing pass is run at.
+    ///
+    /// `post::Post::process` takes `s` per call (`DMN-11`), and [`RetargetOut::retarget`] has
+    /// nowhere to carry it, so a pipeline holds the temperature a take is baked at. 1.0 is the
+    /// temperature `PostOptions::style` used to default to, so a bake's output is unchanged.
+    /// A caller whose `s` moves per frame calls [`Pipeline::set_style`] between frames.
+    style: f32,
 }
 
 impl<R: Residual> Pipeline<R> {
@@ -324,6 +331,7 @@ impl<R: Residual> Pipeline<R> {
             ik,
             residual,
             window: Vec::with_capacity(WINDOW),
+            style: 1.0,
         }
     }
 
@@ -343,6 +351,16 @@ impl<R: Residual> Pipeline<R> {
         &self.post
     }
 
+    /// The style temperature the post-processing pass runs at.
+    pub fn style(&self) -> f32 {
+        self.style
+    }
+
+    /// Sets it, for a caller whose `s` changes between frames.
+    pub fn set_style(&mut self, style: f32) {
+        self.style = style;
+    }
+
     pub fn ik(&self) -> &IkRetarget {
         &self.ik
     }
@@ -360,7 +378,7 @@ impl<R: Residual> Pipeline<R> {
 
 impl<R: Residual> RetargetOut for Pipeline<R> {
     fn retarget(&mut self, p: &PoseFrame) -> PoseFrame {
-        let pre = self.post.process(p);
+        let pre = self.post.process(p, self.style);
         let Pipeline {
             ik,
             residual,
@@ -460,8 +478,10 @@ mod tests {
     /// Round trip (SPEC.md, "Verification"): canonical -> a 1.2x-leg character -> canonical.
     ///
     /// The way back is just another retarget-out whose source happens to be the character: a
-    /// proportioned clone meets the Canonical spec, so the hub-and-spoke rule is not bent
-    /// (retarget-*in* from a foreign skeleton is still not implemented).
+    /// proportioned clone meets the Canonical spec, so the hub-and-spoke rule is not bent.
+    /// This is the *baseline* round trip, the one with no information loss in it; the trip
+    /// through a genuinely foreign skeleton is [`incoming`]'s, and it reads 0.033 rad rather
+    /// than 1e-3.
     ///
     /// Measured with stage 6's penetration relaxation off, because that step is not invertible
     /// by design: longer legs carry proportionally fatter capsules, so they genuinely overlap
@@ -550,9 +570,41 @@ mod tests {
             input.timestamp = i as f64 / 60.0;
             input.pose = mocap_rig::testutil::random_pose(&rig, &mut rng, 0.3);
             let a = with.retarget(&input);
-            let b = ik.retarget(&post.process(&input));
+            let b = ik.retarget(&post.process(&input, 1.0));
             assert_eq!(a, b, "frame {i} must be bit-identical, not merely close");
         }
+    }
+
+    /// `DMN-11`: the post-processing style is per call, so a pipeline carries the temperature
+    /// it bakes at. The default is 1.0 — the value `PostOptions::style` used to be constructed
+    /// with — so a bake is unchanged, and `set_style(0.0)` leaves the deformation channels
+    /// exactly zero.
+    #[test]
+    fn a_pipelines_post_processing_style_defaults_to_one_and_can_be_set() {
+        let rig = Rig::canonical();
+        let target = || TargetRig::automapped(&rig, rig.clone()).expect("conforms");
+        let mut hot = Pipeline::transfer(rig.clone(), target(), NoResidual);
+        assert_eq!(hot.style(), 1.0, "a bake's temperature must not have moved");
+        let mut cold = Pipeline::transfer(rig.clone(), target(), NoResidual);
+        cold.set_style(0.0);
+        assert_eq!(cold.style(), 0.0);
+        let mut written = 0;
+        for i in 0..6u64 {
+            let mut input = frame();
+            input.frame_index = i;
+            input.timestamp = i as f64 / 60.0;
+            input.pose = Pose::rest(rig.len(), [0.0003 * i as f32, 1.0 - 0.0004 * i as f32, 0.0]);
+            let a = hot.retarget(&input);
+            let b = cold.retarget(&input);
+            written += a.pose.channels.values().filter(|v| **v != 0.0).count();
+            for (k, v) in &b.pose.channels {
+                assert_eq!(*v, 0.0, "{k} at frame {i}: exactly zero at s = 0");
+            }
+        }
+        assert!(
+            written > 0,
+            "nothing was ever styled, so the test proves nothing"
+        );
     }
 
     /// A residual test double: counts its calls and records the window it was handed.
@@ -599,13 +651,5 @@ mod tests {
             "reset starts a new take"
         );
         assert_eq!(p.residual().calls, frames + 1);
-    }
-
-    #[test]
-    fn joint_index_finds_canonical_bones_and_rejects_unknown_ones() {
-        let rig = Rig::canonical();
-        assert_eq!(joint_index(&rig, "pelvis"), Some(0));
-        assert_eq!(joint_index(&rig, "hand_l"), Some(rig.idx("hand_l")));
-        assert_eq!(joint_index(&rig, "twist_forearm_l"), None);
     }
 }

@@ -236,7 +236,7 @@ fn topology_pass(
         .enumerate()
         .filter_map(|(s, j)| {
             out.get(&j.name)
-                .and_then(|t| crate::joint_index(target, t))
+                .and_then(|t| target.index(t))
                 .map(|t| (s, t))
         })
         .collect();
@@ -260,7 +260,7 @@ fn topology_pass(
         for &c in &canonical.joints[s].children {
             if let Some(known) = out
                 .get(&canonical.joints[c].name)
-                .and_then(|n| crate::joint_index(target, n))
+                .and_then(|n| target.index(n))
             {
                 queue.push((c, known));
                 continue;
@@ -353,7 +353,7 @@ mod tests {
         let target = fixture::mixamo(&rig);
         let m = automap(&rig, &target);
         for n in required(&rig) {
-            let i = crate::joint_index(&rig, n).expect("canonical bone");
+            let i = rig.index(n).expect("canonical bone");
             assert_eq!(m.get(n), Some(&target.joints[i].name), "{n}");
         }
     }
@@ -365,13 +365,9 @@ mod tests {
         let m = automap(&rig, &target);
         for n in required(&rig) {
             let t = m.get(n).unwrap_or_else(|| panic!("{n} unmapped"));
-            let i = crate::joint_index(&target, t).expect("mapped bone exists");
+            let i = target.index(t).expect("mapped bone exists");
             // The structural match must land on the bone that *is* that canonical bone.
-            assert_eq!(
-                i,
-                crate::joint_index(&rig, n).expect("canonical bone"),
-                "{n}"
-            );
+            assert_eq!(i, rig.index(n).expect("canonical bone"), "{n}");
         }
     }
 
@@ -389,7 +385,7 @@ mod tests {
             let values: BTreeSet<&String> = m.values().collect();
             assert_eq!(values.len(), m.len(), "target {}", target.len());
             for v in values {
-                assert!(crate::joint_index(&target, v).is_some(), "{v}");
+                assert!(target.index(v).is_some(), "{v}");
             }
         }
     }

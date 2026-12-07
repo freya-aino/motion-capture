@@ -159,7 +159,7 @@ mod tests {
         let rig = Rig::canonical();
         let armature = fixture::with_helper(&rig, "twist_forearm_l", "forearm_l");
         let dst = TargetRig::automapped(&rig, armature).expect("conforms");
-        let helper = crate::joint_index(&dst.rig, "twist_forearm_l").expect("helper");
+        let helper = dst.rig.index("twist_forearm_l").expect("helper");
         let mut rng = Lcg(9);
         let mut out = rest_pose(&dst.rig);
         for _ in 0..5 {
@@ -176,7 +176,7 @@ mod tests {
     fn a_rest_rotated_target_bone_is_corrected_by_its_rest_offset() {
         let rig = Rig::canonical();
         let mut armature = rig.clone();
-        let i = crate::joint_index(&armature, "upper_arm_l").expect("bone");
+        let i = armature.index("upper_arm_l").expect("bone");
         let turn = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.5);
         armature.joints[i].rest_rotation = (turn * armature.joints[i].rest_rotation).normalized();
         let dst = TargetRig::automapped(&rig, armature).expect("conforms");
