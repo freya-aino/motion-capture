@@ -15,12 +15,14 @@
 //! - [`kinematic`]: [`KinematicBackend`], the dependency-free CI backend. **Not** a multibody
 //!   solver; see its own documentation.
 //! - [`actuator`]: the PD actuator model.
+//! - [`grounding`]: the one definition of *grounded*, which every consumer calls.
 //! - [`metrics`]: foot skate, penetration, support-polygon margin, fall detection.
 
 pub mod actuator;
 pub mod backend;
 pub mod body;
 pub mod desc;
+pub mod grounding;
 pub mod kinematic;
 pub mod metrics;
 pub mod state;
@@ -29,14 +31,28 @@ pub use actuator::pd_torque;
 pub use backend::PhysicsBackend;
 pub use body::{ActuatedJoint, Body, Link, MassProperties, Shape};
 pub use desc::{ActuatorDesc, BodyDesc, SegmentDesc, ShapeDesc, Subject};
+pub use grounding::{ground, ground_offset};
 pub use kinematic::{KinematicBackend, KinematicConfig};
-pub use metrics::{FallOptions, fallen, foot_skate, penetration_depth, support_polygon_margin};
+pub use metrics::{
+    FallOptions, collidable_pairs, fallen, foot_skate, penetration_depth, self_penetration,
+    support_polygon_margin,
+};
 pub use state::{Action, BodyState, ContactPoint};
 
 use mocap_rig::Group;
 
 /// Body description schema version this crate reads.
 pub const BODY_SCHEMA: u32 = 1;
+
+/// Version of the **action parameterisation**: what a normalised triple means
+/// ([`state::normalise`] / [`state::denormalise`]).
+///
+/// It is part of [`Body::desc_hash`], so a checkpoint recorded under one mapping is refused
+/// on a body built under another. The description alone cannot carry this: the mapping is
+/// code, and `1` — which mapped `±1` to the *raw* limit bound — and `2` disagree about the
+/// target of the same action at the shoulders without differing by one byte of data
+/// (`PHY-8`). Bump it whenever an action's meaning changes.
+pub const ACTION_SCHEMA: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PhysicsError {

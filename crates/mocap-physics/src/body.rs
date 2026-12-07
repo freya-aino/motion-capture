@@ -211,6 +211,18 @@ impl Body {
         h.bytes(&desc.hash_with(s).to_le_bytes());
         h.str(&rig.name);
         h.f32(rig_height(&rig));
+        // The action parameterisation, which no part of the description above can speak for:
+        // its version, and the limit boxes it normalises against. Those boxes are the rig's
+        // data, and the rig name does not change when they do, so a policy trained against
+        // one shoulder range would otherwise load silently against another (`PHY-8`).
+        h.bytes(&crate::ACTION_SCHEMA.to_le_bytes());
+        for a in &joints {
+            let l = &rig.joints[a.joint].hard;
+            for r in [l.x, l.z, l.twist] {
+                h.f32(r[0]);
+                h.f32(r[1]);
+            }
+        }
         Ok(Body {
             rig,
             links,
@@ -600,6 +612,42 @@ mod tests {
         )
         .expect("builds");
         assert_ne!(a.desc_hash, tall.desc_hash);
+    }
+
+    /// The hash covers the **action parameterisation** as well as the description: its
+    /// version, and the limit boxes `state::normalise`/`denormalise` normalise against.
+    ///
+    /// Without that, `PHY-8`'s reparameterisation would have been invisible to a checkpoint
+    /// — the same body, the same subject, the same rig name, the same hash, and a different
+    /// target for the same action at the shoulders. Nothing was in fact invalidated, because
+    /// no policy has ever been trained against either mapping; the hazard is for the next one.
+    #[test]
+    fn the_hash_follows_the_action_parameterisation() {
+        let rig = Rig::canonical();
+        let desc = BodyDesc::canonical();
+        let a = Body::build(&rig, &desc, &Subject::default()).expect("builds");
+        // A limit box is rig data, and the rig's name does not change when it does.
+        let mut narrow = rig.clone();
+        let shoulder = narrow.idx("upper_arm_l");
+        narrow.joints[shoulder].hard.x[1] = 1.0;
+        let b = Body::build(&narrow, &desc, &Subject::default()).expect("builds");
+        assert_eq!(narrow.name, rig.name);
+        assert_ne!(a.desc_hash, b.desc_hash);
+        // And the mapping's own version is in there, so a future change to what an action
+        // means refuses old checkpoints by bumping `ACTION_SCHEMA` alone.
+        let mut h = Fnv::new();
+        h.bytes(&desc.hash_with(&Subject::default()).to_le_bytes());
+        h.str(&rig.name);
+        h.f32(rig_height(&rig));
+        h.bytes(&(crate::ACTION_SCHEMA + 1).to_le_bytes());
+        for j in &a.joints {
+            let l = &rig.joints[j.joint].hard;
+            for r in [l.x, l.z, l.twist] {
+                h.f32(r[0]);
+                h.f32(r[1]);
+            }
+        }
+        assert_ne!(a.desc_hash, h.finish());
     }
 
     #[test]

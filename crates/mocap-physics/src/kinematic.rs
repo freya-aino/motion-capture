@@ -178,22 +178,26 @@ impl KinematicBackend {
         Ok(())
     }
 
-    /// Ground contact: find the deepest overlap with the plane, lift the whole body out of it
-    /// by that much and stop it approaching. Inelastic, with no restitution and no solver.
+    /// Ground contact: ground the body through [`crate::grounding`] — lift it by exactly the
+    /// offset that puts its lowest collision shape on the plane, when that offset is a lift at
+    /// all — and stop it approaching. Inelastic, with no restitution and no solver.
     fn resolve_ground(&mut self, env: usize) {
         let cfg = self.config;
         let pose = self.states[env].to_pose(&self.body);
         fk_into(&self.body.rig, &pose, &mut self.scratch);
 
+        // One definition of how deep the body is in the plane: `grounding`'s, clamped at zero,
+        // which is the lift that grounds it (`grounding`, DEC-1).
+        let deepest =
+            crate::grounding::ground_offset_world(&self.body, &self.scratch, cfg.ground_y).max(0.0);
+
         let contacts = &mut self.contacts[env];
         contacts.clear();
-        let mut deepest = 0.0f32;
         for (link, l) in self.body.links.iter().enumerate() {
             for (c, r) in l.shape.contact_spheres(l.com_local) {
                 let p = self.scratch.point(l.joint, c);
                 let depth = cfg.ground_y + r - p[1];
                 if depth > -1e-3 {
-                    deepest = deepest.max(depth);
                     contacts.push(ContactPoint {
                         link,
                         position: [p[0], p[1] - r, p[2]],

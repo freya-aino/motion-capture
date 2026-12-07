@@ -113,7 +113,13 @@ gyration = [0.628, 0.401, 0.513]
 shape = { kind = "capsule", radius_ratio = 0.40 }
 
 [[segment]]
-# de Leva thigh
+# de Leva thigh. The capsule radius is 0.19 of the thigh bone, 0.0904 m at the reference
+# subject, which is a 0.568 m mid-thigh circumference against an adult male's roughly 0.55 m
+# (de Leva's table carries no girths; that is a norm from elsewhere, quoted as a check). It
+# is deliberately left alone: D2 (a legal in-limit pose reading 0.134 m of self-penetration in
+# the legs) is admitted by the hips' +/-45 degree adduction limit in the rig description, not
+# by this radius, and reaching the 1 mm criterion from this side would need 0.0084 m — a thigh
+# as thick as a finger. `PHY-2` in SPEC.md has the measurement; the fix is the proposed RIG-8.
 bones = ["thigh_l"]
 group = "leg"
 mass_fraction = 0.1416
@@ -122,7 +128,8 @@ gyration = [0.329, 0.149, 0.329]
 shape = { kind = "capsule", radius_ratio = 0.19 }
 
 [[segment]]
-# de Leva shank
+# de Leva shank. 0.14 of the shin bone is 0.0564 m, a 0.354 m calf circumference; left alone
+# for the same reason as the thigh above.
 bones = ["shin_l"]
 group = "leg"
 mass_fraction = 0.0433
@@ -131,22 +138,32 @@ gyration = [0.255, 0.103, 0.249]
 shape = { kind = "capsule", radius_ratio = 0.14 }
 
 [[segment]]
-# de Leva foot, less the toe
+# de Leva foot, less the toe. The box's half extents are the collision shape only; the
+# inertia above is de Leva's and does not read them. `half[1]` is along the ankle-to-toe
+# bone, which in the rest pose tilts about 32 degrees down from the horizontal, so both it
+# and the thickness `half[2]` reach below the ankle — and the shipped pair reached 4.7 cm
+# below the plane the rest pose stands on, 6.2 cm below the rig's own lowest joint, which
+# is D1 (`PHY-1`). They now span the bone (2 * 0.032 H = 0.111 m at the reference subject,
+# against a 0.115 m bone) at a 0.045 m thickness, which puts the lowest corner 0.18 mm
+# above the plane.
 bones = ["foot_l"]
 group = "foot"
 mass_fraction = 0.0118
 com_ratio = 0.440
 gyration = [0.257, 0.124, 0.245]
-shape = { kind = "box", half = [0.026, 0.072, 0.020] }
+shape = { kind = "box", half = [0.026, 0.032, 0.013] }
 
 [[segment]]
-# slender-capsule gyration; taken out of de Leva's foot
+# slender-capsule gyration; taken out of de Leva's foot. The toe bone is horizontal in the
+# rest pose, so only `half[2]` reaches below it; at the shipped 0.014 H the toe box dipped
+# 9.6 mm under the plane, the same defect as the foot's and fixed in the same change. At
+# 0.0085 H its lowest corners sit 0.013 mm above it, which is the body's lowest point.
 bones = ["toe_l"]
 group = "foot"
 mass_fraction = 0.0019
 com_ratio = 0.500
 gyration = [0.316, 0.177, 0.316]
-shape = { kind = "box", half = [0.026, 0.020, 0.014] }
+shape = { kind = "box", half = [0.026, 0.020, 0.0085] }
 
 [[segment]]
 # slender-capsule gyration; share of de Leva's hand
@@ -324,22 +341,32 @@ gyration = [0.255, 0.103, 0.249]
 shape = { kind = "capsule", radius_ratio = 0.14 }
 
 [[segment]]
-# de Leva foot, less the toe
+# de Leva foot, less the toe. The box's half extents are the collision shape only; the
+# inertia above is de Leva's and does not read them. `half[1]` is along the ankle-to-toe
+# bone, which in the rest pose tilts about 32 degrees down from the horizontal, so both it
+# and the thickness `half[2]` reach below the ankle — and the shipped pair reached 4.7 cm
+# below the plane the rest pose stands on, 6.2 cm below the rig's own lowest joint, which
+# is D1 (`PHY-1`). They now span the bone (2 * 0.032 H = 0.111 m at the reference subject,
+# against a 0.115 m bone) at a 0.045 m thickness, which puts the lowest corner 0.18 mm
+# above the plane.
 bones = ["foot_r"]
 group = "foot"
 mass_fraction = 0.0118
 com_ratio = 0.440
 gyration = [0.257, 0.124, 0.245]
-shape = { kind = "box", half = [0.026, 0.072, 0.020] }
+shape = { kind = "box", half = [0.026, 0.032, 0.013] }
 
 [[segment]]
-# slender-capsule gyration; taken out of de Leva's foot
+# slender-capsule gyration; taken out of de Leva's foot. The toe bone is horizontal in the
+# rest pose, so only `half[2]` reaches below it; at the shipped 0.014 H the toe box dipped
+# 9.6 mm under the plane, the same defect as the foot's and fixed in the same change. At
+# 0.0085 H its lowest corners sit 0.013 mm above it, which is the body's lowest point.
 bones = ["toe_r"]
 group = "foot"
 mass_fraction = 0.0019
 com_ratio = 0.500
 gyration = [0.316, 0.177, 0.316]
-shape = { kind = "box", half = [0.026, 0.020, 0.014] }
+shape = { kind = "box", half = [0.026, 0.020, 0.0085] }
 
 [[segment]]
 # slender-capsule gyration; share of de Leva's hand

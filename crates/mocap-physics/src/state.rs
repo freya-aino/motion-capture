@@ -114,7 +114,8 @@ impl BodyState {
 /// Each triple is `(swing x, swing z, twist)` normalised to `[-1, 1]` of that joint's **hard**
 /// limit, so the action space is a bounded box (what PPO needs) and a target outside the
 /// joint's limits is unrepresentable. The mapping is exact at `0` (the rest rotation) and at
-/// `±1` (the limit), and linear in between; [`limits::compose`] turns it back into a rotation.
+/// `±1` (the furthest *attainable* coordinate in that direction — see [`normalise`]), and
+/// linear along each swing ray in between; [`limits::compose`] turns it back into a rotation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Action(pub Vec<[f32; 3]>);
 
@@ -186,33 +187,69 @@ fn denormalise_component(n: f32, r: [f32; 2]) -> f32 {
     if n >= 0.0 { n * r[1] } else { -n * r[0] }
 }
 
-/// Swing/twist components of `q` normalised to `limits`.
+/// How far the swing ray through `d` reaches inside the raw range box, as a swing radius.
+///
+/// Every limit range contains zero (`mocap_rig::rig` enforces it for the channels, and the
+/// ranges are written about the rest pose), so the box is star-shaped about the origin of the
+/// chart and the ray through any point leaves it exactly once. `0` for `d` at the origin,
+/// where there is no direction to ask about.
+fn box_reach(d: [f32; 2], x: [f32; 2], z: [f32; 2]) -> f32 {
+    let r = (d[0] * d[0] + d[1] * d[1]).sqrt();
+    if r <= 0.0 {
+        return 0.0;
+    }
+    let mut reach = f32::INFINITY;
+    for (c, range) in [(d[0] / r, x), (d[1] / r, z)] {
+        if c > 0.0 {
+            reach = reach.min(range[1] / c);
+        } else if c < 0.0 {
+            reach = reach.min(range[0] / c);
+        }
+    }
+    reach
+}
+
+/// The factor taking the raw box's swing ray onto the **attainable** one, so that `±1` on a
+/// swing axis means the furthest legal coordinate in that direction rather than a raw bound
+/// that may not be a rotation at all.
+///
+/// The legal swing set is the range box intersected with the disc of radius
+/// [`limits::MAX_SWING`] — the image of [`Limits::project_components`]. Both sets are
+/// star-shaped about the origin, so along a ray the intersection ends at
+/// `min(box_reach, MAX_SWING)` and rescaling radially by this factor is a *bijection* from the
+/// raw box onto it. That is the whole of the reparameterisation: nothing is clipped, so
+/// distinct actions keep distinct targets (`PHY-8`).
+fn attainable_scale(d: [f32; 2], x: [f32; 2], z: [f32; 2]) -> f32 {
+    let reach = box_reach(d, x, z);
+    if reach > limits::MAX_SWING {
+        limits::MAX_SWING / reach
+    } else {
+        1.0
+    }
+}
+
+/// Swing/twist components of `q` normalised to the **attainable** part of `limits`.
 pub fn normalise(limits: &Limits, q: Quat) -> [f32; 3] {
-    let a = limits::decompose(q);
+    let mut a = limits::decompose(q);
+    // Undo the radial squeeze `denormalise` applies, so that the two are inverses over the
+    // whole action box and not only where the box already fits inside the swing disc.
+    let s = attainable_scale([a[0], a[1]], limits.x, limits.z);
+    a[0] /= s;
+    a[1] /= s;
     let r = [limits.x, limits.z, limits.twist];
     std::array::from_fn(|i| normalise_component(a[i], r[i]))
 }
-
-/// Largest swing [`limits::compose`] and [`limits::decompose`] still invert: beyond a rotation
-/// vector of π the swing wraps to the opposite sign, so a target there would decode as a
-/// *different* rotation, outside the joint's limits. Some limit boxes (the shoulder, say) have
-/// corners past it; a target aimed at one is pulled back along the swing direction.
-pub const MAX_SWING: f32 = std::f32::consts::PI - 0.01;
 
 /// Inverse of [`normalise`]: the rotation a normalised target stands for. Always decomposes
 /// back inside `limits`, so an action outside the joint's range is unrepresentable.
 pub fn denormalise(limits: &Limits, n: [f32; 3]) -> Quat {
     let r = [limits.x, limits.z, limits.twist];
     let mut a: [f32; 3] = std::array::from_fn(|i| denormalise_component(n[i], r[i]));
-    // Shrinking the swing towards zero keeps each component inside its own range, because
-    // every range contains zero (mocap_rig::rig enforces that for the channels and the
-    // limits are symmetric about the rest pose).
-    let swing = (a[0] * a[0] + a[1] * a[1]).sqrt();
-    if swing > MAX_SWING {
-        let s = MAX_SWING / swing;
-        a[0] *= s;
-        a[1] *= s;
-    }
+    // Radially onto the attainable set. Shrinking the swing towards zero keeps each component
+    // inside its own range, because every range contains zero.
+    let s = attainable_scale([a[0], a[1]], limits.x, limits.z);
+    a[0] *= s;
+    a[1] *= s;
     limits::compose(a)
 }
 
@@ -331,6 +368,134 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `normalise`/`denormalise` are inverses over the **whole** action box, which before
+    /// `PHY-8` they were not: `±1` meant the raw limit bound, the shoulders' box corner is at
+    /// a swing radius of 192.4° and so not a rotation at all, and the radial squeeze onto the
+    /// old `MAX_SWING` threw away which action it had been handed.
+    ///
+    /// Measured over a 21³ grid of the full box at every one of the 51 actuated joints
+    /// (486 081 round trips): worst **0.0672** of the action range before, at `upper_arm_l`
+    /// and `upper_arm_r` and nowhere else (2 joints of 51 over 1e-4), **1.73e-6** after. The
+    /// residue is `limits::compose`/`decompose`'s own f32 round trip — it is the same 1.73e-6
+    /// on `forearm_l`, whose box fits inside the ball, before and after — and not the mapping.
+    #[test]
+    fn the_action_round_trips_over_every_joints_whole_box() {
+        let body = Body::canonical();
+        let grid: Vec<f32> = (0..21).map(|i| -1.0 + i as f32 * 0.1).collect();
+        let mut worst = 0.0f32;
+        let mut worst_shoulder = 0.0f32;
+        for j in &body.joints {
+            let hard = body.rig.joints[j.joint].hard;
+            let name = &body.rig.joints[j.joint].name;
+            let shoulder = name == "upper_arm_l" || name == "upper_arm_r";
+            for &x in &grid {
+                for &z in &grid {
+                    for &t in &grid {
+                        let n = [x, z, t];
+                        let back = normalise(&hard, denormalise(&hard, n));
+                        let d = (0..3).map(|i| (back[i] - n[i]).abs()).fold(0.0, f32::max);
+                        assert!(d < 1e-4, "{name} {n:?} -> {back:?}");
+                        worst = worst.max(d);
+                        if shoulder {
+                            worst_shoulder = worst_shoulder.max(d);
+                        }
+                    }
+                }
+            }
+        }
+        // The two numbers the SPEC quotes, pinned so they move by failing.
+        assert!(worst < 2e-6, "worst over the box {worst}");
+        assert!(
+            worst_shoulder < 1e-6,
+            "worst at the shoulders {worst_shoulder}"
+        );
+    }
+
+    /// The corners that used to collide: `[1, 1, 0]` and `[0.95, 0.95, 0]` at the shoulder
+    /// were the *same* rotation to the last bit (component difference 0e0), because both were
+    /// shrunk radially onto one arc. Now they are 7.8e-2 per quaternion component apart, and
+    /// the mapping is strictly monotone along that ray: no two actions 0.001 apart on it
+    /// decode closer than 1.6e-3 per component.
+    #[test]
+    fn distinct_actions_decode_to_distinct_targets_at_the_shoulders_corner() {
+        let body = Body::canonical();
+        for name in ["upper_arm_l", "upper_arm_r"] {
+            let hard = body.rig.joints[body.rig.idx(name)].hard;
+            let corner = denormalise(&hard, [1.0, 1.0, 0.0]);
+            let inside = denormalise(&hard, [0.95, 0.95, 0.0]);
+            let d = component_error(corner, inside);
+            assert!((d - 0.0785).abs() < 1e-3, "{name}: {d}");
+            // Monotone, not merely distinct at one pair: the separation never collapses.
+            let mut min_step = f32::INFINITY;
+            let mut prev = denormalise(&hard, [0.9, 0.9, 0.0]);
+            for i in 1..=100 {
+                let t = 0.9 + 0.001 * i as f32;
+                let q = denormalise(&hard, [t, t, 0.0]);
+                min_step = min_step.min(component_error(prev, q));
+                prev = q;
+            }
+            assert!(min_step > 1e-3, "{name}: {min_step}");
+            // And the target is still legal, which is what the policy relies on.
+            assert!(hard.excess(corner) < 2e-3, "{name}");
+        }
+    }
+
+    /// `±1` on a swing axis is the furthest **attainable** coordinate in that direction: the
+    /// point where the ray leaves `limits::project_components`' image, the range box
+    /// intersected with the swing disc. At the shoulder's corner direction that is
+    /// (159.08°, 84.22°) — the figure `mocap-rig`'s SPEC quotes for the same boundary — and
+    /// it is a fixed point of `project_components`, which is what makes it attainable rather
+    /// than merely nearby.
+    #[test]
+    fn plus_one_on_a_swing_axis_is_the_furthest_attainable_coordinate() {
+        let body = Body::canonical();
+        let hard = body.rig.joints[body.rig.idx("upper_arm_l")].hard;
+        let a = limits::decompose(denormalise(&hard, [1.0, 1.0, 0.0]));
+        let deg = [a[0].to_degrees(), a[1].to_degrees()];
+        assert!((deg[0] - 159.08).abs() < 0.1, "{deg:?}");
+        assert!((deg[1] - 84.22).abs() < 0.1, "{deg:?}");
+        let p = hard.project_components(a);
+        let d = (0..3).map(|i| (a[i] - p[i]).abs()).fold(0.0, f32::max);
+        assert!(
+            d == 0.0,
+            "the attainable bound is not fixed by the projection: {d}"
+        );
+        // A joint whose own box fits inside the ball is not rescaled at all: there `±1` is
+        // the raw bound, as it always was.
+        let elbow = body.rig.joints[body.rig.idx("forearm_l")].hard;
+        let e = limits::decompose(denormalise(&elbow, [1.0, 1.0, 1.0]));
+        for (v, r) in e.iter().zip([elbow.x, elbow.z, elbow.twist]) {
+            assert!((v - r[1]).abs() < 1e-4, "{e:?}");
+        }
+    }
+
+    /// One swing limit in the workspace. `state` used to carry its own copy at π − 0.01,
+    /// 0.01 rad coarser than `mocap_rig::limits::MAX_SWING` (π − 1e-5); the saturated swing
+    /// radius is now the rig's constant, which is 1e-3 beyond anything the old copy could
+    /// produce and so would fail if a second one came back.
+    #[test]
+    fn the_only_swing_limit_is_the_rigs_own() {
+        let body = Body::canonical();
+        let hard = body.rig.joints[body.rig.idx("upper_arm_l")].hard;
+        let a = limits::decompose(denormalise(&hard, [1.0, 1.0, 0.0]));
+        let radius = (a[0] * a[0] + a[1] * a[1]).sqrt();
+        assert!(
+            (radius - mocap_rig::limits::MAX_SWING).abs() < 1e-4,
+            "{radius} against {}",
+            mocap_rig::limits::MAX_SWING
+        );
+    }
+
+    /// Largest absolute difference between two quaternions' components, with the sign
+    /// ambiguity resolved: `Quat::angle_to` is `2 * acos` of an f32 dot and has a noise floor
+    /// near 9e-4 rad, which is coarser than what is being measured here.
+    fn component_error(a: Quat, b: Quat) -> f32 {
+        let (a, b) = (a.normalized().canonical(), b.normalized().canonical());
+        (0..4)
+            .map(|i| (a.0[i] - b.0[i]).abs())
+            .fold(0.0f32, f32::max)
     }
 
     #[test]
