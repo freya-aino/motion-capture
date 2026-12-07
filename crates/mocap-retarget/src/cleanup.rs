@@ -15,6 +15,18 @@
 //!   since `RET-6`, so the stage is judged by the workspace's own definitions. A pass that
 //!   would trade one for the other is dropped, which is why a relaxation that cannot
 //!   converge degrades to doing nothing.
+//! - **On the ground, that comes out absolute.** Handed a legal, grounded pose on a
+//!   conformant target, the stage returns one standing on the floor to within a millimetre -
+//!   measured **1.17346644e-7 m** over 48 such poses on four conformant fixtures and
+//!   **exactly 0** on the arms-through-torso fixture with 16 relaxation passes accepted
+//!   (`RET-2`;
+//!   `stage_six_holds_a_grounded_conformant_target_within_a_millimetre_of_the_floor`). It is a
+//!   *conformance* assertion and not a runtime one, because of the two properties above: the
+//!   stage is a no-op on clean input and it pins the root, so it has no means to lift a pose
+//!   that arrives sunk and no licence to try. Such a pose gets the non-increasing rule and the
+//!   report's `ground_before`/`ground_after` instead of a panic - sunk by the 0.053 m the body
+//!   stood inside the floor before `PHY-1`, it comes back at 0.053000093 m
+//!   (`a_sunk_target_exceeds_the_ground_bound_and_stage_six_does_not_rescue_it`).
 //!
 //! What counts as penetration to relieve is the depth *the retarget added*, not the depth the
 //! pose has: `budget` is the source's own self-penetration, measured with the same stand-ins
@@ -22,10 +34,13 @@
 //! fact that forces this (see `collision`'s module docs and SPEC.md): a legal canonical pose
 //! with crossed legs already reads up to 0.136 m of self-penetration, which is `PHY-2`. Ground
 //! penetration at rest was the second such fact at 0.053 m and is one no longer - `PHY-1` fixed
-//! the body - but the absolute gate that buys is `RET-2`'s ground half only: `RIG-8` closed its
-//! self half as unreachable, because no limit box makes a legal pose penetration-free (0.17220 m
-//! over the whole legal box, 0.11526 m for a named legal tuck). So the stage asserts
-//! non-increasing depth because that is what the measure supports, not until an item lands. Relieving the source's own depth would be
+//! the body - and the absolute gate that bought is the ground bound above, `RET-2`'s ground
+//! half and the whole of what is left of it: `RIG-8` closed its self half as unreachable,
+//! because no limit box makes a legal pose penetration-free (0.17220 m over the whole legal
+//! box, 0.11526 m for a named legal tuck), and a measure that reads zero on a deep crossing
+//! cannot carry a *below-x* promise anyway. So in self-penetration the stage asserts
+//! non-increasing depth because that is what the measure supports, not until an item lands, and
+//! no self bound is set at any figure. Relieving the source's own depth would be
 //! stage 6 second-guessing the input - and at equal
 //! proportions the two measurements are identical, so the budget is exactly met and the stage
 //! is a no-op, which is what keeps the identity exact.
@@ -444,15 +459,7 @@ mod tests {
     #[test]
     fn deep_self_penetration_is_actually_relieved() {
         let mut s = setup(Rig::canonical());
-        // Both arms driven hard across the chest: the forearms end up inside the torso.
-        let mut out = rest_pose(&s.target.rig);
-        for side in ["l", "r"] {
-            let u = s.target.bone(&format!("upper_arm_{side}")).expect("arm");
-            let f = s.target.bone(&format!("forearm_{side}")).expect("forearm");
-            let sign = if side == "l" { -1.0f32 } else { 1.0 };
-            out.rotations[u] = Quat::from_rotation_vector([0.0, 0.0, sign * 1.5]);
-            out.rotations[f] = Quat::from_rotation_vector([sign * 0.3, 0.0, sign * 1.2]);
-        }
+        let mut out = arms_through_torso(&s);
         let report = s.run_strict(&[], &mut out);
         assert!(report.self_before > 0.01, "{report:?}");
         assert!(report.accepted > 0, "{report:?}");
@@ -511,6 +518,117 @@ mod tests {
             out.rotations[0],
             Quat::from_rotation_vector([0.0, 3.0, 0.0])
         );
+    }
+
+    /// Both arms driven hard across the chest: the forearms end up inside the torso. The
+    /// fixture the self-penetration relaxation is measured on.
+    fn arms_through_torso(s: &Setup) -> Pose {
+        let mut out = rest_pose(&s.target.rig);
+        for side in ["l", "r"] {
+            let u = s.target.bone(&format!("upper_arm_{side}")).expect("arm");
+            let f = s.target.bone(&format!("forearm_{side}")).expect("forearm");
+            let sign = if side == "l" { -1.0f32 } else { 1.0 };
+            out.rotations[u] = Quat::from_rotation_vector([0.0, 0.0, sign * 1.5]);
+            out.rotations[f] = Quat::from_rotation_vector([sign * 0.3, 0.0, sign * 1.2]);
+        }
+        out
+    }
+
+    /// `RET-2`'s ground half: handed a legal, grounded pose on a conformant target, stage 6
+    /// returns one standing on the floor to within a millimetre - absolutely, not merely no
+    /// deeper than it was handed. Measured, printed and asserted as a figure; the self half of
+    /// that gate is closed as unreachable (`RIG-8`) and stays the non-increasing rule.
+    #[test]
+    fn stage_six_holds_a_grounded_conformant_target_within_a_millimetre_of_the_floor() {
+        const BOUND: f32 = 1e-3;
+        let rig = Rig::canonical();
+        let (mut worst, mut worst_deep) = (0.0f32, 0.0f32);
+        let (mut accepted, mut deep_accepted) = (0usize, 0usize);
+        for armature in [
+            rig.clone(),
+            fixture::mixamo(&rig),
+            fixture::proportioned(&rig, Group::Leg, 1.2),
+            fixture::proportioned(&rig, Group::Arm, 0.7),
+        ] {
+            let mut s = setup(armature);
+            let mut rng = Lcg(2021);
+            for _ in 0..12 {
+                // Amount 1.6 folds limbs through each other, which is the case stage 6 is for.
+                let pose = random_pose(&s.rig, &mut rng, 1.6);
+                let mut out = rest_pose(&s.target.rig);
+                transfer_rotations(&s.rig, &s.target, &pose, &mut out);
+                crate::root::scale_root(&s.rig, &s.target, &pose, &mut out);
+                // Legal on the target and standing on the floor: the pose a conformant target
+                // hands over. Stage 6's own clamp is then a no-op, so the bound measures the
+                // relaxation rather than the clamp re-posing a body that was grounded before it.
+                clamp_to_limits(&s.target, transfer_options().soft, &mut out);
+                mocap_physics::grounding::ground(&s.body, &mut out, transfer_options().ground_y);
+                let report = s.run(&[], &pose, &mut out);
+                assert_eq!(report.clamped, 0, "already legal: {report:?}");
+                accepted += report.accepted;
+                worst = worst.max(report.ground_after);
+                assert!(
+                    (collision::ground_penetration(&s.body, &out, transfer_options().ground_y)
+                        - report.ground_after)
+                        .abs()
+                        < 1e-9,
+                    "the report must describe the pose it returned"
+                );
+            }
+            // And the case that actually exercises the relaxation: deep self-penetration to
+            // relieve, which is where the accept rule's ground term earns the bound.
+            let mut out = arms_through_torso(&s);
+            mocap_physics::grounding::ground(&s.body, &mut out, transfer_options().ground_y);
+            let report = s.run_strict(&[], &mut out);
+            assert!(report.self_after < report.self_before, "{report:?}");
+            deep_accepted += report.accepted;
+            worst_deep = worst_deep.max(report.ground_after);
+        }
+        println!(
+            "worst ground penetration out of stage 6: {worst:e} m over 48 legal poses \
+             ({accepted} passes accepted), {worst_deep:e} m on the arms-through-torso fixture \
+             ({deep_accepted} passes accepted)"
+        );
+        assert!(worst <= BOUND, "ground penetration {worst} m is over 1 mm");
+        assert!(
+            worst_deep <= BOUND,
+            "ground penetration {worst_deep} m is over 1 mm with the relaxation running"
+        );
+    }
+
+    /// The bound is not vacuous, and it is a statement about a *conformant, grounded* target
+    /// rather than about the stage: handed the same poses sunk by the 0.053 m the body stood
+    /// inside the floor before `PHY-1`, stage 6 comes nowhere near 1 mm and does not try to -
+    /// it pins the root, so all it owes such a pose is the non-increasing rule, which holds.
+    #[test]
+    fn a_sunk_target_exceeds_the_ground_bound_and_stage_six_does_not_rescue_it() {
+        let mut s = setup(Rig::canonical());
+        let mut rng = Lcg(2021);
+        let mut worst = 0.0f32;
+        for _ in 0..12 {
+            let pose = random_pose(&s.rig, &mut rng, 1.6);
+            let mut out = rest_pose(&s.target.rig);
+            transfer_rotations(&s.rig, &s.target, &pose, &mut out);
+            crate::root::scale_root(&s.rig, &s.target, &pose, &mut out);
+            clamp_to_limits(&s.target, transfer_options().soft, &mut out);
+            mocap_physics::grounding::ground(&s.body, &mut out, transfer_options().ground_y);
+            out.root_position[1] -= 0.053;
+            let report = s.run(&[], &pose, &mut out);
+            worst = worst.max(report.ground_after);
+            assert!(report.ground_before > 1e-3, "{report:?}");
+            assert!(
+                report.ground_after > 1e-3,
+                "stage 6 must not translate the body: {report:?}"
+            );
+            assert!(
+                report.ground_after <= report.ground_before + collision::TOLERANCE,
+                "ground penetration {} -> {}",
+                report.ground_before,
+                report.ground_after
+            );
+        }
+        println!("worst ground penetration on a target sunk by 53 mm: {worst} m");
+        assert!(worst > 1e-3);
     }
 
     #[test]

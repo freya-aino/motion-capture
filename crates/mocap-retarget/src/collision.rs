@@ -55,12 +55,15 @@
 //! ankle stood above the floor. `PHY-1` fixed the body and gave the workspace one definition
 //! of grounded, in `mocap_physics::grounding`; this crate has never carried its own, and the
 //! rest-pose figure is now zero, with 1.49e-5 m of clearance under the toe box. The absolute
-//! gate stage 6 could then assert is `RET-2`, and only its ground half is left: `RIG-8` closed
-//! the self half as unreachable, having measured that no limit box makes a legal pose
-//! penetration-free (whole legal box 0.17220 m on the canonical body and 0.19142 m on this
-//! crate's fixture, a named legal tuck 0.11526 m / 0.12996 m, 63 of 1326 link pairs overlapping
-//! at rest). So this stage asserts non-increasing depth not until something lands, but because
-//! that is the strongest thing the measure supports.
+//! gate that bought is in [`crate::cleanup`] and is `RET-2`'s ground half, the whole of what
+//! was left of it: a legal, grounded pose on a conformant target comes out of stage 6 within a
+//! millimetre of the floor, measured 1.17346644e-7 m. `RIG-8` closed the self half as
+//! unreachable, having measured that no limit box makes a legal pose penetration-free (whole
+//! legal box 0.17220 m on the canonical body and 0.19142 m on this crate's fixture, a named
+//! legal tuck 0.11526 m / 0.12996 m, 63 of 1326 link pairs overlapping at rest), and the
+//! stand-in above reads zero on a deep crossing in any case. So in self-penetration this stage
+//! asserts non-increasing depth not until something lands, but because that is the strongest
+//! thing the measure supports.
 
 use crate::TargetRig;
 use mocap_core::math::{Vec3, add, distance, scale, sub};
