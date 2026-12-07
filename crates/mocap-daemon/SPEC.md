@@ -247,6 +247,10 @@ measures three fixtures, because the cost depends on whether the solve is *reach
 | hopping (root drifts 4 mm/frame, feet lift, locks release) | 0.056 ms | **4.52 ms** | **18.0 ms** | 0.9 | 7.0e-7 m | **3.57e-2 → 4.00e-3 m** |
 | planted-while-drifting (contacts never lift) | 0.055 ms | 18.0 ms | 19.0 ms | 3.7 | **5.93 m** | 5.41 → 6.87 m |
 
+The third row's skate is a **pre-`DMN-17`** figure: those frames are now refused, and the same
+fixture reports **1.101e-1 → 8.706e-2 m** instead — re-measured below. The other two rows are
+unchanged by the guard, which refuses nothing on either.
+
 So, against the per-frame budget of 33.3 ms at 30 Hz and 16.7 ms at 60 Hz:
 
 - **The 415 ms figure was a debug artefact.** On the physical fixture the step costs **4.52 ms**
@@ -284,21 +288,16 @@ race. Only the `realtime` row is stable, and it is also the only one that corres
 capture.
 
 So **nothing measured now supports the exclusion**, and what is left is a judgement, recorded in
-the `DMN-15` row rather than acted on here: the step should go into Live *after* `DMN-17`, because
-enabling a solve that answers an unreachable task with metres of nonsense, by default, on every
-session, is worse than the skate it removes. The rate matters too — 4.52 ms of a 33.3 ms budget at
-30 Hz is comfortable, while the 18.0 ms p95 does not fit 60 Hz.
+the `DMN-15` row rather than acted on here: the step goes into Live only with a divergence guard
+in front of it, because enabling a solve that answers an unreachable task with metres of nonsense,
+by default, on every session, is worse than the skate it removes. That guard is `DMN-17`, and it
+has landed (below). The rate matters too — 4.52 ms of a 33.3 ms budget at 30 Hz is comfortable,
+while the 18.0 ms p95 does not fit 60 Hz.
 
-**And a robustness finding.** On the third fixture — all four contacts planted for the whole clip
-while the root translates, i.e. a stuck contact gate — the solve is handed an unreachable task
-(hold the feet 44 cm behind the body) and **diverges**: `strict_max` **5.93 m**, and the reported
-skate gets *worse* rather than better (5.41 → 6.87 m). There is no divergence guard: nothing
-rejects a task set the solver cannot reach, and nothing bounds how far a solve may move the pose.
-The input is unphysical, so this is garbage-in — but a stuck gate is a plausible way to produce
-it, and today the pass would answer with metres of nonsense rather than refusing. Second, the two **penetration checks**, which are
-measurement and not correction: `post` records ground and self-penetration in its report and
-corrects neither, and the self-penetration measure walks every collidable sphere pair of the body
-on every frame (`PHY-1`'s 1263 pairs for the canonical rig) for a number no session reads.
+Second, the two **penetration checks**, which are measurement and not correction: `post` records
+ground and self-penetration in its report and corrects neither, and the self-penetration measure
+walks every collidable sphere pair of the body on every frame (`PHY-1`'s 1263 pairs for the
+canonical rig) for a number no session reads.
 `PostOptions::checks` and `PostOptions::reapply_ik` make both optional,
 `stages::session_post_options` switches both off, and the checks being off is asserted — in both
 crates — to leave the output bitwise identical.
@@ -307,6 +306,61 @@ crates — to leave the output bitwise identical.
 slew-rate limit, the limit clamp — and the deformation channels, with the contacts passed through
 as the solver produced them. That is less than `post` is specified to do, and it is the part that
 fits a causal per-frame budget at all.
+
+### A solve that cannot reach its tasks is refused (`DMN-17`)
+On the third fixture — all four contacts planted for the whole clip while the root translates,
+i.e. a stuck contact gate — the solve is handed an unreachable task (hold the feet 44 cm behind
+the body) and **diverges**: `strict_max` **5.93 m**, and the reported skate used to get *worse*
+rather than better (5.41 → 6.87 m). Nothing rejected a task set the solver cannot reach and
+nothing bounded how far a solve could move the pose, so the pass reported a number no consumer
+could tell from a real one. The input is unphysical, so this is garbage-in — but a stuck contact
+gate is a plausible way to produce it, and the pass answered with metres of nonsense rather than
+refusing.
+
+`post` now declares the bound it will accept, `post::MAX_SOLVE_STRICT_ERROR`, and a solve whose
+`strict_max` exceeds it — or is not a number — is **refused**: the pose is restored *bitwise* to
+what step 1 was handed, and `PostReport::solve_refused` says so beside the solver's own report, so
+a consumer can see both that the number was thrown away and what it was. The contact locks are not
+released: this guard refuses a solve, it does not diagnose whatever produced an unreachable task
+set.
+
+**The bound is `pose::CONTACT_ENTER_HEIGHT`, 0.03 m**, and it is that figure rather than a round
+one because step 1's strict tasks *are* contact tasks: each asks one effector to be at one point,
+and an effector left further from that point than the height at which it would not have been
+judged to be in contact at all has not been placed. The measurements above bracket it on both
+sides — the converging hopping fixture reports **7.0e-7 m** (4.3e4 below the bound) and the
+standing one **3.2e-7 m**, while the diverging fixture reports **5.93 m** (198× above it) — and
+there is nothing to tune in between: on the diverging fixture the error grows smoothly to
+**8.4e-3 m** on frame 36 and then jumps to **1.04 m** on frame 37, a factor of 123 in one frame,
+with the bound in that gap.
+
+Asserted on the fixture that found it.
+`a_diverging_ik_re_apply_is_refused_and_leaves_the_pose_alone` (`src/stages.rs`) runs 44 frames of
+the planted-while-drifting clip with step 1 as the only pose-writing step, and pins that frames
+0–36 are applied and move the pose while every frame from 37 is refused, comes back **bitwise**
+the plain canonical solve's pose, and no longer has its skate made worse.
+`the_divergence_bound_does_not_fire_on_a_converging_ik_re_apply` runs the hopping fixture through
+the same guarded profile: no frame refused, worst `strict_max` **4.3e-7 m**, and the skate still
+**3.569e-2 → 4.000e-3 m** against the 3.213e-2 m the shipped step-off profile leaves in — so the
+bound does not fire on the work the step exists to do.
+`mocap-retarget`'s `a_solve_that_cannot_reach_its_tasks_is_refused_and_leaves_the_pose_alone` is
+the same contract on the pass itself, with the feet claimed 6 m apart.
+
+**What the guard changes on the measurement above**, from `post_cost_of_the_ik_re_apply` re-run in
+release with a refusal count added to it: on the planted-while-drifting fixture **36 of the 110
+frames are refused**, `strict_max` still reaches **5.933 m** on them (the guard reports the
+solver's number, it does not shrink it), and the reported skate goes from **5.41 → 6.87 m** to
+**1.101e-1 → 8.706e-2 m** — no longer made worse, and two orders of magnitude smaller, because the
+body is no longer being flung metres on the frames in between. The hopping and standing fixtures
+refuse **0** frames and report the same `strict_max` (6.955e-7 m, 3.218e-7 m) and the same skate
+as before. The timing columns are **not** re-measured here: that run was taken on a loaded machine
+and its millisecond figures are not comparable with the table's.
+
+**The shipped Live path is unchanged**, and provably so rather than by inspection: the step is off
+in `session_post_options`, so there is no solve for the guard to refuse —
+`the_live_profile_leaves_the_ik_re_apply_out` asserts `solve_refused` is false there alongside the
+empty `SolveReport` — and the bitwise `s = 0` assertions and the causality gate at tolerance
+**exactly zero**, including the clip that plants contacts, are untouched.
 
 ### What this does not establish
 **There is no physics alignment for this pass to follow.** `post` is specified to run on a
@@ -699,10 +753,10 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
+| `DMN-18` | **The worker-thread tests fail as silence under load.** `jobs.rs`'s three `outbox.pop_timeout(Duration::from_secs(30))` sites and `tests/protocol.rs`'s 10 s `wait_for` report a thread that was not scheduled in time as `panic!("silent")` — indistinguishable from a job that really went silent. Five tests (`a_retarget_job_writes_a_clip`, `a_bake_job_streams_the_requested_range_and_completes`, `transfer_jobs_are_reproducible`, `a_zero_step_is_clamped`, `take_replay_is_recorded_identically`) failed this way on 2026-12-07 at load average 20–60 on 12 cores, and all pass standalone and at HEAD. A timeout-shaped flake is worth its own item in a suite whose honesty rests on determinism: it trains a reader to discount exactly the failures that would also report a real deadlock. Found by `RL-9` and `DMN-17`. | A job that reports nothing is distinguished from a job that was not scheduled — by a deadline scaled to observed progress, by a thread-liveness signal, or by making the fixtures synchronous — and the message says which happened. No test asserts a wall-clock duration as a proxy for an outcome. | — | P3 |
 | `DMN-6` | **No client-supplied render camera reaches a session from the shipped client.** The daemon half landed (`DMN-14`: it prefers `Style::view`'s geometry over the calibration lookup), so what remains is the *client* sending geometry — the addon still sends a scene camera's name only, which no capture calibration holds. The camera the staging operator is *meant* for is the client's scene camera (Blender's active camera), which is in no calibration, so a session told only its *name* still abstains — correctly, and inertly. | The addon converts its camera pointer's position, look-at and lens into `Style::view` and sends it (`ADD-2`). The protocol addition this row proposed, `CORE-6`, is in, and so is the daemon side: geometry **alongside** the name in `Style` — `Option<CameraView { position: Vec3, target: Vec3, focal_length_mm: f32, sensor_width_mm: f32 }>`, `#[serde(default)]`, in mocap-core conventions (Y-up, metres), the client converting from its own axes. One optional field rather than a camera-registry command: no new daemon state, no lifetime or invalidation question, and the style pass stays a pure function of the `Style` message. The daemon side was one change at `camera::CameraTable::resolve`'s call site — prefer the message's geometry, fall back to the calibration — and is done; until the addon sends what its camera pointer already knows, nothing in the product stages. | `ADD-2` | P3 |
-| `DMN-15` | **Whether Live takes the IK re-apply, now that neither figure that excluded it survives.** Both halves are re-measured in release (*The post-processing pass* above): the step costs **4.52 ms/frame p50** (not 415 ms) and removes **35.7 mm → 4.0 mm** of skate on a moving subject (not ~1e-5 m), and back-pressure at the source's own rate is **unchanged** — 30 frames in, 30 out, 0 dropped, the same 59 engine samples (not zero). The remaining reason not to ship it is `DMN-17`: a solve with no divergence guard, on by default, answers a stuck contact gate with metres of nonsense. | `DMN-17` lands first; then `session_post_options` carries the step for a source at or below 30 Hz, the existing bitwise and causality assertions still hold, and this SPEC records the 60 Hz p95 overrun as the stated limit — or records the measured reason Live still cannot. | `DMN-17` | P3 |
+| `DMN-15` | **Whether Live takes the IK re-apply, now that neither figure that excluded it survives.** Both halves are re-measured in release (*The post-processing pass* above): the step costs **4.52 ms/frame p50** (not 415 ms) and removes **35.7 mm → 4.0 mm** of skate on a moving subject (not ~1e-5 m), and back-pressure at the source's own rate is **unchanged** — 30 frames in, 30 out, 0 dropped, the same 59 engine samples (not zero). The reason not to ship it was `DMN-17`, a solve with no divergence guard; that has landed (*A solve that cannot reach its tasks is refused* above), so what is left is the rate: 4.52 ms of a 33.3 ms budget at 30 Hz against an **18.0 ms p95** that does not fit 60 Hz. | `session_post_options` carries the step for a source at or below 30 Hz, the existing bitwise and causality assertions still hold, and this SPEC records the 60 Hz p95 overrun as the stated limit — or records the measured reason Live still cannot. | — | P3 |
 | `DMN-16` | **An undecodable command closes the connection instead of refusing it.** `ADD-7` found this by running a real client: a `StreamKind` in the wrong case (`"poses"` for `"Poses"`) drops the connection mid-request. The daemon survives and other connections are unaffected, but the client gets no `Refused`, no `RefusalKind` and no reason — which is exactly the diagnosis problem `CORE-1` existed to end, reappearing one layer down. A hand-written client (the addon's codec is hand-written) will hit this on any spelling mistake. | A message that fails to decode is answered with `Refused` carrying a kind and the decode error, and the connection survives; a test drives it from a real client with a deliberately misspelled variant. Note the length-prefixed framing already makes recovery possible — the bytes of the bad message are skippable (`CORE-7` asserts exactly that for an unknown *event*). | `ADD-7`, `CORE-1` | P3 |
-| `DMN-17` | **A diverging IK re-apply answers with metres of nonsense.** Found by `DMN-15`: given contacts that never lift while the root translates (a stuck contact gate), `post`'s step 1 is handed an unreachable task and diverges — `strict_max` **5.93 m**, and the reported skate gets *worse* (5.41 → 6.87 m). Nothing rejects a task set the solver cannot reach and nothing bounds how far a solve may move the pose, so the pass reports a number no consumer could tell from a real one. | A solve whose `strict_max` exceeds a declared bound leaves the pose as it found it and says so in the report, asserted on the planted-while-drifting fixture; the shipped Live path is unchanged at tolerance zero. | — | P3 |
 | `DMN-3` | **The process model and runtime decided.** One process versus separate extraction and mapper processes, and threads versus an async runtime, are both still open while the implementation has already chosen. | Recorded as decided (recommendation: one process, threads plus bounded channels, matching what landed), with the condition that would reopen it — the shared GPU submission queue. | DEC-9 | P3 |
 | — | **Remote daemon support** and its security implications. | Out of scope until asked for; non-loopback addresses stay refused. | decision | P4 |
 

@@ -6,7 +6,9 @@
 //! 1. **Re-apply IK** to the physically aligned pose: foot locks, remaining skate and hand
 //!    contacts, as strict tasks on the canonical rig's own system-bone effectors. A contact
 //!    that was already down last frame is pinned to where it was *then*, which is what takes
-//!    the residual skate out rather than merely measuring it.
+//!    the residual skate out rather than merely measuring it. A solve that does not reach its
+//!    strict tasks is **refused** rather than applied: see [`MAX_SOLVE_STRICT_ERROR`]
+//!    (`DMN-17`).
 //! 2. **Temporal cleanup**: residual jitter (exponential smoothing against the previous
 //!    processed frame), pops (a slew-rate limit on each joint), joint-limit hits (clamped to
 //!    the canonical rig's limits), and the ground and self-penetration *checks*, which are
@@ -121,6 +123,42 @@ pub fn live_options() -> PostOptions {
     }
 }
 
+/// Largest strict-task error, in metres, that step 1's solve may leave behind and still be
+/// applied to the pose (`DMN-17`).
+///
+/// # Why this figure
+///
+/// It is [`mocap_core::pose::CONTACT_ENTER_HEIGHT`], the height band inside which an effector
+/// counts as being in contact with the ground at all. Step 1's strict tasks *are* contact tasks:
+/// each asks one effector to be at one point. A solve that leaves an effector further from that
+/// point than the distance at which the effector would have been judged not to be in contact has
+/// not placed the contact — whatever it returns is an answer to a different question, and its
+/// `strict_max` is no longer a residual but a failure.
+///
+/// The two measured ends of the range this has to separate are in
+/// [mocap-daemon](../../mocap-daemon/SPEC.md), *The post-processing pass*, measured by
+/// `post_cost_of_the_ik_re_apply`:
+///
+/// - **Converged**, on the hopping fixture whose feet lift so the locks release:
+///   `strict_max` **7.0e-7 m** at 0.9 solver iterations a frame — a factor of **4.3e4** below
+///   this bound, so the guard cannot fire on the work the step exists to do (and 3.2e-7 m on the
+///   standing fixture, a factor of 9.4e4).
+/// - **Diverged**, on the planted-while-drifting fixture (a stuck contact gate: the feet are held
+///   44 cm behind the body): `strict_max` **5.93 m** at 3.7 iterations a frame — **198×** above
+///   this bound.
+///
+/// So the bound sits roughly two orders of magnitude below the divergence and four above the
+/// convergence, and it is a physical length rather than a tuned one: it is the contact band
+/// itself, and it moves if and only if that definition does.
+///
+/// There is also nothing to tune *between* those ends, which is the measurement that made a
+/// single bound enough: on the planted-while-drifting fixture the error grows smoothly to
+/// **8.4e-3 m** on frame 36 and then jumps to **1.04 m** on frame 37, a factor of 123 in one
+/// frame (`mocap-daemon`'s `a_diverging_ik_re_apply_is_refused_and_leaves_the_pose_alone`). This
+/// bound falls in that gap, 3.6× above the largest error a converging solve on that fixture ever
+/// reported and 35× below the smallest a diverged one did.
+pub const MAX_SOLVE_STRICT_ERROR: f32 = mocap_core::pose::CONTACT_ENTER_HEIGHT;
+
 /// Everything the pass measured on the frame it last processed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PostReport {
@@ -136,6 +174,17 @@ pub struct PostReport {
     pub ground_penetration: f32,
     pub self_penetration: f32,
     pub solve: SolveReport,
+    /// Step 1's solve was **refused**: its `solve.strict_max` exceeded
+    /// [`MAX_SOLVE_STRICT_ERROR`] (or was not a number), so the pose was restored bitwise to what
+    /// step 1 was handed and nothing the solve produced reached the output (`DMN-17`).
+    ///
+    /// `solve` is still the report of the refused solve, because the number a consumer needs in
+    /// order to see *why* it was refused is the one the solver gave; this flag is what says that
+    /// number describes a solve that was thrown away rather than the residual of the frame. The
+    /// contact locks are not released — the guard refuses the solve, it does not diagnose
+    /// whatever produced an unreachable task set — so the skate the pass goes on to report is
+    /// the skate of the unsolved frame.
+    pub solve_refused: bool,
 }
 
 /// The post-processing pass, with the state the causal steps need (previous frame, contact
@@ -228,7 +277,9 @@ impl Post {
             report.skate_before = skate(&self.body, &prev.pose, &out.pose, &points);
         }
         if self.opts.reapply_ik {
-            report.solve = self.reapply_ik(&out.contacts.clone(), &mut out.pose);
+            let (solve, refused) = self.reapply_ik(&out.contacts.clone(), &mut out.pose);
+            report.solve = solve;
+            report.solve_refused = refused;
         }
 
         // 2. Temporal cleanup.
@@ -280,7 +331,16 @@ impl Post {
 
     /// Strict IK on the canonical rig's effectors, with the incoming pose as warm start and
     /// prior. No contacts means nothing to re-apply, so the pose is left untouched.
-    fn reapply_ik(&mut self, contacts: &[Contact], pose: &mut Pose) -> SolveReport {
+    ///
+    /// Returns the solve's report and whether it was **refused**: a solve that ends further than
+    /// [`MAX_SOLVE_STRICT_ERROR`] from its strict tasks did not reach them, and a pose moved by
+    /// a solve that did not reach its tasks is worth less than the pose it was handed — the
+    /// diverging case moves the body metres and makes the skate it was asked to remove *worse*.
+    /// So the warm start, which is already held as the prior, is put back bitwise, and the
+    /// caller records the refusal. A NaN `strict_max` is refused too, since a solve that left
+    /// the pose unusable without its error ever being *large* is no more applicable than one
+    /// that diverged.
+    fn reapply_ik(&mut self, contacts: &[Contact], pose: &mut Pose) -> (SolveReport, bool) {
         let mut tasks = Vec::with_capacity(contacts.len());
         for c in contacts {
             if let Some((j, point)) = crate::effectors::source_point(&self.rig, &c.effector) {
@@ -288,10 +348,10 @@ impl Post {
             }
         }
         if tasks.is_empty() {
-            return SolveReport::default();
+            return (SolveReport::default(), false);
         }
         let prior = pose.clone();
-        self.solver.solve(
+        let report = self.solver.solve(
             &self.rig,
             pose,
             &tasks,
@@ -300,7 +360,12 @@ impl Post {
                 confidence: &[],
             }),
             &self.opts.solve,
-        )
+        );
+        if report.strict_max.is_nan() || report.strict_max > MAX_SOLVE_STRICT_ERROR {
+            *pose = prior;
+            return (report, true);
+        }
+        (report, false)
     }
 
     /// The style-dependent deformation channels (SPEC.md, "Squash and stretch").
@@ -460,6 +525,7 @@ mod tests {
     use super::*;
     use mocap_core::math::{Quat, distance};
     use mocap_rig::kinematics::rest_pose;
+    use mocap_rig::solver::Point;
     use mocap_rig::testutil::{Lcg, random_pose};
 
     fn frame(rig: &Rig, pose: Pose, index: u64, dt: f64) -> PoseFrame {
@@ -821,6 +887,114 @@ mod tests {
             post.report().skate_before > 0.02,
             "the skate is still measured: {:?}",
             post.report()
+        );
+    }
+
+    /// Every contact pivot the canonical contact gate plants, at the point its effector really
+    /// acts on: heel and toe of both feet, which is the four-contact task set a planted frame
+    /// carries (`mocap-rig`'s `PIVOT_NAMES`). `planted` above pins two effectors by their bone
+    /// heads, which is enough for the skate tests and is not the solver's own task set.
+    fn pivots(rig: &Rig, pose: &Pose) -> Vec<Contact> {
+        let w = fk(rig, pose);
+        ["ik_heel_l", "ik_toe_l", "ik_heel_r", "ik_toe_r"]
+            .iter()
+            .filter_map(|e| {
+                let (j, point) = crate::effectors::source_point(rig, e)?;
+                let position = match point {
+                    Point::Head => w.heads[j],
+                    Point::Tail => w.tail(rig, j),
+                    Point::Local(l) => w.point(j, l),
+                };
+                Some(Contact {
+                    effector: (*e).into(),
+                    position,
+                    confidence: 1.0,
+                })
+            })
+            .collect()
+    }
+
+    /// `DMN-17`: a solve that does not reach its strict tasks is **refused** — the pose comes out
+    /// exactly as step 1 found it, bitwise, and [`PostReport::solve_refused`] says so.
+    ///
+    /// The fixture pulls the two feet apart while the body stays where it is, which past about a
+    /// metre is a task no body of this height reaches: claimed **6 m apart**, the solve ends
+    /// **4.37 m** from its tasks, over 100× [`MAX_SOLVE_STRICT_ERROR`]. The reachable half is the
+    /// same fixture at **1 m apart**, which the solver does reach — **3.6e-7 m**, five orders
+    /// under the bound — and which is therefore applied, so neither half can pass vacuously.
+    ///
+    /// `lock_contacts` is off because the lock would discard the claim being made: with it on,
+    /// frame 2's contacts are replaced by frame 1's, which the pose already satisfies. The
+    /// divergence the *locked* path produces needs the contact gate upstream of it and is
+    /// measured where that gate is, in `mocap-daemon`'s
+    /// `a_diverging_ik_re_apply_is_refused_and_leaves_the_pose_alone`.
+    ///
+    /// Everything else that writes a pose is switched off — `style = 0` for step 3, the three
+    /// cleanup steps by option — so the frame that comes out is step 1's answer and nothing else,
+    /// which is what lets this be a bitwise assertion rather than a tolerance.
+    #[test]
+    fn a_solve_that_cannot_reach_its_tasks_is_refused_and_leaves_the_pose_alone() {
+        let rig = Rig::canonical();
+        let base = rest_pose(&rig);
+        let planted = pivots(&rig, &base);
+
+        // `half` metres outwards per foot, so the feet are claimed `2 * half` apart.
+        let run = |half: f32| -> (PoseFrame, PostReport) {
+            let mut post = Post::new(
+                rig.clone(),
+                PostOptions {
+                    jitter: 0.0,
+                    pop: 0.0,
+                    clamp_limits: false,
+                    checks: false,
+                    lock_contacts: false,
+                    ..transfer_options()
+                },
+            );
+            let mut a = frame(&rig, base.clone(), 0, 1.0 / 60.0);
+            a.contacts = planted.clone();
+            post.process(&a, 0.0);
+            let mut b = frame(&rig, base.clone(), 1, 1.0 / 60.0);
+            b.contacts = planted
+                .iter()
+                .cloned()
+                .map(|mut c| {
+                    let sign = if c.effector.ends_with("_l") {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    c.position[0] += sign * half;
+                    c
+                })
+                .collect();
+            let out = post.process(&b, 0.0);
+            let report = post.report().clone();
+            (out, report)
+        };
+
+        let (out, r) = run(3.0);
+        assert!(r.solve_refused, "6 m apart is not reachable: {r:?}");
+        assert!(
+            r.solve.strict_max > MAX_SOLVE_STRICT_ERROR,
+            "and refused on its own number: {r:?}"
+        );
+        assert_eq!(
+            out.pose, base,
+            "a refused solve must leave the pose bitwise as step 1 found it"
+        );
+
+        // 1 m apart is inside this body's reach, so that solve is applied and moves the pose.
+        let (out, r) = run(0.5);
+        assert!(!r.solve_refused, "1 m apart is reachable: {r:?}");
+        assert!(r.solve.strict_max <= MAX_SOLVE_STRICT_ERROR, "{r:?}");
+        assert!(
+            r.solve.strict_max < 1e-5,
+            "it converges, it does not merely squeeze under the bound: {r:?}"
+        );
+        assert_ne!(
+            out.pose, base,
+            "the baseline must not be vacuous: a reachable solve must move the pose"
         );
     }
 

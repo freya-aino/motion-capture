@@ -1096,6 +1096,30 @@ mod tests {
             .collect()
     }
 
+    /// `DMN-15`'s hopping fixture, the one the IK re-apply **converges** on: the same 4 mm a
+    /// frame of root drift as [`planted_clip`], plus 12 cm of root height on a 20-frame cycle,
+    /// which carries the feet above `mocap_core::pose::CONTACT_RELEASE_HEIGHT` so the contact
+    /// locks release and re-plant instead of holding the feet behind a walking body.
+    ///
+    /// The same parameters `post_cost_of_the_ik_re_apply` measures, so the figures the guard is
+    /// asserted against below are the figures this crate's SPEC quotes.
+    fn hopping_clip(rig: &Rig, n: u64) -> Vec<Frame> {
+        let rest = rest_pose(rig);
+        (0..n)
+            .map(|i| {
+                let mut p = rest.clone();
+                p.root_position[0] += 0.004 * i as f32;
+                let phase = (i % 20) as f32 / 20.0;
+                p.root_position[1] += 0.12 * (std::f32::consts::TAU * phase).sin().max(0.0);
+                let mut f = Frame::new("hopping", i, i as f64 / 30.0);
+                let mut subject = mocap_core::stream::Subject::new(1);
+                subject.body = Some(observe(rig, &p, true));
+                f.subjects.push(subject);
+                f
+            })
+            .collect()
+    }
+
     /// A clip whose observations twitch: three joints re-drawn per frame, which is the residual
     /// jitter the temporal cleanup exists for.
     fn jittery_clip(rig: &Rig, n: u64) -> Vec<Frame> {
@@ -1211,6 +1235,13 @@ mod tests {
                 mocap_rig::solver::SolveReport::default(),
                 "no IK solve may have run"
             );
+            // And `DMN-17`'s guard is inert here, because there is no solve for it to refuse:
+            // the shipped path cannot reach it at all, which is why the bitwise and causality
+            // assertions above and in `tests/causality.rs` are unchanged by it.
+            assert!(
+                !report.solve_refused,
+                "nothing was solved, so nothing was refused"
+            );
             assert_eq!(out[0].contacts.len(), 4, "the fixture must stay planted");
             // Passed through, not re-locked: the contacts are the solver's own, untouched.
             assert_eq!(out[0].contacts, bare.map(f, &hot)[0].contacts);
@@ -1253,6 +1284,158 @@ mod tests {
         }
         assert!(before > 0.0, "nothing slid");
         assert!(after <= before, "worst skate {after} vs {before}");
+    }
+
+    /// The step-1 profile with everything else that writes a pose switched off, so what comes
+    /// out of the pass is the IK re-apply's answer and nothing else: `s = 0` for the deformation
+    /// channels, and the three cleanup steps by option. That is what lets the test below compare
+    /// poses **bitwise** against a mapper that runs no post pass at all.
+    fn step_one_only(rig: &Rig) -> PostMapper<CanonicalMapper> {
+        PostMapper::with_options(
+            CanonicalMapper::new(rig.clone()),
+            rig.clone(),
+            PostOptions {
+                reapply_ik: true,
+                lock_contacts: true,
+                jitter: 0.0,
+                pop: 0.0,
+                clamp_limits: false,
+                ..session_post_options(Mode::Live)
+            },
+        )
+    }
+
+    /// `DMN-17`: a solve that does not reach its tasks **leaves the pose as it found it** and
+    /// says so in the report.
+    ///
+    /// The fixture is the one `DMN-15` found this on: contacts that never lift while the root
+    /// translates 4 mm a frame — a stuck contact gate — so the locks hold both feet at frame 0
+    /// while the body walks away from them. Measured over 44 frames, in this order:
+    ///
+    /// - Frames 0–36 **converge** and are applied: the error grows smoothly from 5.4e-8 m to
+    ///   8.4e-3 m, all of it under `post::MAX_SOLVE_STRICT_ERROR`, and the pose that comes out
+    ///   is not the input pose.
+    /// - Frame 37 **diverges**: 1.04 m, a jump of 123× in one frame, and from there every frame
+    ///   is refused, reaching **5.93 m** on frame 42 — the figure in this crate's SPEC and the
+    ///   `DMN-17` row.
+    /// - Every refused frame comes back **bitwise** the pose the step was handed, which here is
+    ///   the plain canonical solve's, and its skate is no longer made *worse* — the behaviour the
+    ///   row named, where the diverged solve took 5.41 m of reported skate to 6.87 m.
+    ///
+    /// The frame numbers are measurements, not assertions: what is asserted is that the clip has
+    /// a long converging run **and** a refused tail, so neither half can pass vacuously.
+    #[test]
+    fn a_diverging_ik_re_apply_is_refused_and_leaves_the_pose_alone() {
+        let rig = Rig::canonical();
+        let frames = planted_clip(&rig, 44);
+        let cold = Style::default();
+        assert_eq!(cold.s, 0.0, "step 3 must be exactly off");
+        let mut guarded = step_one_only(&rig);
+        let mut bare = unstyled(&rig);
+        let (mut refused, mut applied, mut worst) = (0, 0, 0.0f32);
+        for f in &frames {
+            let out = guarded.map(f, &cold);
+            let untouched = bare.map(f, &cold);
+            let r = guarded
+                .report(1)
+                .expect("the track has been processed")
+                .clone();
+            worst = worst.max(r.solve.strict_max);
+            let i = f.frame_index;
+            if r.solve_refused {
+                refused += 1;
+                assert!(
+                    r.solve.strict_max > post::MAX_SOLVE_STRICT_ERROR,
+                    "frame {i} was refused without exceeding the bound: {r:?}"
+                );
+                assert_eq!(
+                    out[0].pose, untouched[0].pose,
+                    "frame {i}: a refused solve must leave the pose bitwise as it found it"
+                );
+                assert!(
+                    r.skate <= r.skate_before,
+                    "frame {i}: the refusal must not make the skate worse: {r:?}"
+                );
+            } else {
+                assert!(
+                    r.solve.strict_max <= post::MAX_SOLVE_STRICT_ERROR,
+                    "frame {i} exceeded the bound and was applied anyway: {r:?}"
+                );
+                if out[0].pose != untouched[0].pose {
+                    applied += 1;
+                }
+            }
+        }
+        assert!(
+            applied > 20,
+            "the step must have done real work before it diverged: {applied} frames"
+        );
+        assert!(refused >= 3, "nothing diverged, so nothing was guarded");
+        assert!(
+            worst > 1.0,
+            "the divergence must be the metres-scale one the row names: {worst}"
+        );
+    }
+
+    /// And the bound does not fire on real work: the fixture whose locks release converges, so
+    /// every frame of it is applied and the skate still comes down.
+    ///
+    /// Measured over 30 frames of [`hopping_clip`], which is `DMN-15`'s hopping fixture: worst
+    /// `strict_max` **4.3e-7 m**, five orders of magnitude under the bound, no frame refused, and
+    /// the worst reported skate falls **3.569e-2 → 4.000e-3 m** where the same clip through the
+    /// shipped step-off profile only reaches 3.213e-2 m. Those are the SPEC's figures for this
+    /// fixture, reproduced here with the guard in the path.
+    #[test]
+    fn the_divergence_bound_does_not_fire_on_a_converging_ik_re_apply() {
+        let rig = Rig::canonical();
+        let frames = hopping_clip(&rig, 30);
+        let hot = Style {
+            s: 1.0,
+            ..Style::default()
+        };
+        let mut guarded = PostMapper::with_options(
+            CanonicalMapper::new(rig.clone()),
+            rig.clone(),
+            PostOptions {
+                reapply_ik: true,
+                lock_contacts: true,
+                ..session_post_options(Mode::Live)
+            },
+        );
+        let mut shipped = unstyled_live(&rig);
+        let (mut worst_strict, mut before, mut after) = (0.0f32, 0.0f32, 0.0f32);
+        let mut left_in = 0.0f32;
+        for f in &frames {
+            guarded.map(f, &hot);
+            shipped.map(f, &hot);
+            let r = guarded.report(1).expect("processed");
+            assert!(
+                !r.solve_refused,
+                "frame {}: a converging solve must not be refused: {r:?}",
+                f.frame_index
+            );
+            worst_strict = worst_strict.max(r.solve.strict_max);
+            before = before.max(r.skate_before);
+            after = after.max(r.skate);
+            left_in = left_in.max(shipped.report(1).expect("processed").skate);
+        }
+        assert!(
+            worst_strict < 1e-5,
+            "the solve converges on this fixture: {worst_strict}"
+        );
+        assert!(
+            worst_strict < post::MAX_SOLVE_STRICT_ERROR,
+            "and nowhere near the bound"
+        );
+        assert!(
+            (before - 3.569e-2).abs() < 1e-4,
+            "the fixture must skate: {before}"
+        );
+        assert!(after < 5e-3, "and the step must take it out: {after}");
+        assert!(
+            left_in > 3e-2,
+            "the baseline must not be vacuous: the shipped profile leaves {left_in} in"
+        );
     }
 
     /// The Live profile's exclusion: the two penetration *checks* are off, which cannot change
@@ -1843,6 +2026,8 @@ mod tests {
             strict_max: f32,
             skate_before: f32,
             skate: f32,
+            /// Frames whose solve `DMN-17`'s bound refused, leaving the pose as it was.
+            refused: usize,
         }
 
         let measure = |frames: &[Frame], opts: PostOptions| -> Run {
@@ -1850,6 +2035,7 @@ mod tests {
                 PostMapper::with_options(CanonicalMapper::new(rig.clone()), rig.clone(), opts);
             let mut per_frame = Vec::with_capacity(frames.len());
             let (mut iters, mut strict, mut before, mut after) = (0usize, 0.0f32, 0.0f32, 0.0f32);
+            let mut refused = 0usize;
             for (i, f) in frames.iter().enumerate() {
                 let t = Instant::now();
                 let out = m.map(f, &hot);
@@ -1863,6 +2049,7 @@ mod tests {
                 strict = strict.max(r.solve.strict_max);
                 before = before.max(r.skate_before);
                 after = after.max(r.skate);
+                refused += usize::from(r.solve_refused);
             }
             let (p50, p95, mean) = stats(per_frame);
             Run {
@@ -1873,6 +2060,7 @@ mod tests {
                 strict_max: strict,
                 skate_before: before,
                 skate: after,
+                refused,
             }
         };
 
@@ -1914,8 +2102,15 @@ mod tests {
             ] {
                 let r = measure(&frames, opts);
                 println!(
-                    "    {what:<18} p50 {:8.3} ms  p95 {:8.3} ms  mean {:8.3} ms  iters/frame {:6.1}  strict_max {:9.3e} m  skate {:9.3e} -> {:9.3e} m",
-                    r.p50, r.p95, r.mean, r.iterations, r.strict_max, r.skate_before, r.skate
+                    "    {what:<18} p50 {:8.3} ms  p95 {:8.3} ms  mean {:8.3} ms  iters/frame {:6.1}  strict_max {:9.3e} m  skate {:9.3e} -> {:9.3e} m  refused {:3}",
+                    r.p50,
+                    r.p95,
+                    r.mean,
+                    r.iterations,
+                    r.strict_max,
+                    r.skate_before,
+                    r.skate,
+                    r.refused
                 );
             }
         }
