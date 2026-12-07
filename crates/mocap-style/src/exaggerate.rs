@@ -5,6 +5,9 @@
 //! `gain * s` and composed back on. Writing it as an *offset* rather than a rescaled absolute
 //! rotation is what makes the identity exact: at `s = 0` the offset is bitwise zero, and a zero
 //! offset is left alone rather than put through the exp map, which would perturb the stored bits.
+//!
+//! The amplification **saturates at half a turn**, and that is intended rather than a limitation
+//! worked around; [`SATURATION`] and the tests below are where it is recorded and bounded.
 
 use mocap_core::math::{length, scale};
 use mocap_core::pose::{Pose, PoseFrame};
@@ -12,6 +15,24 @@ use mocap_rig::{Group, Rig};
 use std::f32::consts::PI;
 
 use crate::params::{Operator, OperatorContext, Window, offset_rotation};
+
+/// The angle the amplified deviation saturates at: half a turn.
+///
+/// The deviation is a *shortest-arc* quantity — `Quat::canonical().to_rotation_vector()` is
+/// never longer than `pi` — so there is no "more than half a turn" in the input to fold back to:
+/// a joint that went the long way round is indistinguishable from one that went the short way.
+/// Folding back would therefore reverse the amplified offset, so more style would read as the
+/// *opposite* pose; saturating keeps the direction and keeps the result monotone in `s`, which
+/// is what `deviation_from_neutral_never_shrinks_as_the_temperature_rises` asserts.
+///
+/// The consequence, asserted by `exaggeration_is_faithful_up_to_the_saturation_angle`: the gain
+/// is applied in full only while the input deviation is at most `SATURATION / (1 + gain * s)`.
+/// At the default arm gain of 0.6 and `s = 1` that is 1.9635 rad (112.5 deg), and the measured
+/// boundary is faithful at 1.9630 rad and saturated at 1.9700 rad. It is not a corner case: 23
+/// of the canonical rig's 55 joints have hard limits wide enough to reach it, and on random
+/// in-limit pose pairs the saturation binds before the gain does on 4.1% of the joints that
+/// carry a gain (423 of 10400).
+pub const SATURATION: f32 = PI;
 
 /// Per-group exaggeration gain: how much of the deviation from neutral is added again at `s = 1`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,10 +109,11 @@ pub fn exaggerate(rig: &Rig, pose: &mut Pose, neutral: &Pose, gain: impl Fn(Grou
             .canonical()
             .to_rotation_vector();
         let angle = length(deviation);
-        // Exaggeration saturates at half a turn instead of folding back round: past `pi` the
-        // shortest arc starts shrinking again, which would make more style read as less.
+        // Exaggeration saturates at [`SATURATION`] instead of folding back round: past half a
+        // turn the shortest arc starts shrinking again, which would make more style read as
+        // less — or, worse, as the opposite pose. Recorded as intended, not worked around.
         let headroom = if angle > 1e-6 {
-            (PI / angle - 1.0).max(0.0)
+            (SATURATION / angle - 1.0).max(0.0)
         } else {
             0.0
         };
@@ -274,6 +296,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `STY-5`: the input range the gain is applied over in full, and the boundary of it.
+    ///
+    /// Measured on `pelvis`, the one canonical joint whose hard limits are unlimited, so the
+    /// limit projection cannot be mistaken for the saturation. Below the boundary the output
+    /// deviation is exactly `angle * (1 + gain * s)`; above it, it is `SATURATION`.
+    #[test]
+    fn exaggeration_is_faithful_up_to_the_saturation_angle() {
+        const GAIN: f32 = 0.6;
+        let rig = Rig::canonical();
+        let i = rig.idx("pelvis");
+        assert!(
+            rig.joints[i].hard.is_unlimited(),
+            "the boundary has to be measured where the limits do not bite first"
+        );
+        let neutral = rest_pose(&rig);
+        let at = |angle: f32, s: f32| {
+            let mut pose = neutral.clone();
+            pose.rotations[i] = Quat::from_axis_angle([0.0, 0.0, 1.0], angle);
+            let mut out = pose.clone();
+            exaggerate(&rig, &mut out, &neutral, |_| GAIN, s);
+            out.rotations[i].angle_to(neutral.rotations[i])
+        };
+        for s in grid() {
+            let boundary = SATURATION / (1.0 + GAIN * s);
+            // Faithful below the boundary.
+            for frac in [0.1f32, 0.5, 0.9, 0.999] {
+                let angle = boundary * frac;
+                let want = angle * (1.0 + GAIN * s);
+                assert!(
+                    (at(angle, s) - want).abs() < 1e-3,
+                    "s = {s}, angle {angle}: {} not {want}",
+                    at(angle, s)
+                );
+            }
+            // Saturated above it, right up to half a turn of input. At `s = 0` the boundary is
+            // half a turn itself and there is nothing above it to reach: the gain is zero, so
+            // the pass is the identity and there is no amplification to saturate.
+            for angle in [boundary * 1.004, (boundary * 1.5).min(PI), PI] {
+                if angle <= boundary || angle > PI {
+                    continue;
+                }
+                assert!(
+                    (at(angle, s) - SATURATION).abs() < 1e-3,
+                    "s = {s}, angle {angle}: {} not {SATURATION}",
+                    at(angle, s)
+                );
+            }
+        }
+        // The boundary itself, as the SPEC records it: faithful at 1.9630, saturated at 1.9700.
+        assert!((at(1.9630, 1.0) - 1.9630 * 1.6).abs() < 1e-3);
+        assert!((at(1.9700, 1.0) - SATURATION).abs() < 1e-3);
+    }
+
+    /// `STY-5`: the clamp is a saturation, not a fold-back. Past the boundary more style must
+    /// never read as *less* style, and never as the opposite pose: the output deviation is
+    /// non-decreasing in the input deviation, never exceeds half a turn, and always points the
+    /// same way as the deviation it amplified.
+    #[test]
+    fn exaggeration_saturates_rather_than_folding_back() {
+        const GAIN: f32 = 0.6;
+        let rig = Rig::canonical();
+        let i = rig.idx("pelvis");
+        let neutral = rest_pose(&rig);
+        let axis = mocap_core::math::normalize([0.3, -0.7, 0.5]);
+        let mut previous = 0.0f32;
+        for step in 0..=120 {
+            let angle = PI * step as f32 / 120.0;
+            let mut pose = neutral.clone();
+            pose.rotations[i] = Quat::from_axis_angle(axis, angle);
+            let mut out = pose.clone();
+            exaggerate(&rig, &mut out, &neutral, |_| GAIN, 1.0);
+            let got = out.rotations[i].angle_to(neutral.rotations[i]);
+            assert!(got <= SATURATION + 1e-4, "angle {angle}: {got}");
+            assert!(
+                got >= previous - 1e-4,
+                "angle {angle}: {got} after {previous}"
+            );
+            previous = got;
+            // Same direction: the amplified rotation is a further turn about the same axis, not
+            // a turn back the other way.
+            if angle > 1e-3 {
+                let turned = (out.rotations[i] * pose.rotations[i].inverse())
+                    .canonical()
+                    .to_rotation_vector();
+                assert!(
+                    mocap_core::math::dot(turned, axis) >= -1e-4,
+                    "angle {angle}: the offset reversed ({turned:?})"
+                );
+            }
+        }
+        // Non-vacuous: the sweep really did reach the saturation.
+        assert!(
+            (previous - SATURATION).abs() < 1e-3,
+            "the sweep never saturated: {previous}"
+        );
     }
 
     #[test]

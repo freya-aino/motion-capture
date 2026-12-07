@@ -63,8 +63,9 @@ impl Lens {
 /// The camera a style pass is staged for (SPEC.md, "Camera-referenced staging").
 ///
 /// Only the geometry the staging work needs: where the camera is, what it looks at and how wide
-/// it sees. Carried through the operator context so an operator can measure the pose in view
-/// space; the staging operators themselves are deferred (see SPEC.md).
+/// it sees. It reaches an operator through [`OperatorContext::camera`] and nowhere else, so that
+/// a pass has exactly one view: the caller resolves its camera and builds the context with it
+/// ([`OperatorContext::with_camera`]).
 #[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Camera {
     pub position: Vec3,
@@ -98,27 +99,36 @@ impl Camera {
 /// [`Style`] is the wire form; this is what the operators read. The latent is held here rather
 /// than on the wire type: the text encoder that fills it is deferred, and widening the protocol
 /// for a field nothing writes yet would freeze a layout we cannot honour.
+///
+/// The pass's *camera* is deliberately not here. It is geometry the caller resolves — from the
+/// wire type's [`Style::view`], or from its camera *name* against the session `Calibration`, as
+/// `mocap-daemon` does — and it reaches the operators through [`OperatorContext::camera`]. A
+/// second copy on the controls would be a second seam with no rule for which of the two wins.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
+// Every field optional, but no field this type does not have: a preset is written by hand, so a
+// key nothing reads -- `camera`, which lives on the operator context and not here -- is a
+// mistake to report rather than to ignore in silence.
+#[serde(default, deny_unknown_fields)]
 pub struct StyleParams {
     /// Style temperature in `[0, 1]`.
     pub s: f32,
     /// Style latent; empty means "no text guidance", which reads as zeros.
     pub latent: Vec<f32>,
-    pub camera: Option<Camera>,
     /// Whether the deformation operators may write squash/stretch channels.
     pub squash_stretch: bool,
 }
 
 impl StyleParams {
     /// Style controls from the wire type. The latent is zero-filled: the text encoder that would
-    /// fill it from [`Style::text`] is deferred, and the camera name cannot be resolved to
-    /// geometry here (the client sends the transform separately).
+    /// fill it from [`Style::text`] is deferred. Neither of the wire type's camera fields is
+    /// read here: [`Style::camera`] is a *name*, which only the caller holding the session's
+    /// cameras can resolve, and [`Style::view`] is geometry the caller prefers over that name.
+    /// Both end up in the same place, and it is not here — a camera reaches an operator through
+    /// [`OperatorContext::camera`] and nowhere else.
     pub fn from_protocol(style: &Style) -> StyleParams {
         StyleParams {
             s: style.s,
             latent: vec![0.0; LATENT_DIMS],
-            camera: None,
             squash_stretch: style.squash_stretch,
         }
     }
@@ -245,7 +255,15 @@ mod tests {
         let style = Style {
             s: 0.75,
             text: Some("bouncy".into()),
+            // Both camera seams of the wire type are set, and neither reaches the controls:
+            // the camera is the caller's to resolve and lives on the operator context.
             camera: Some("Camera".into()),
+            view: Some(mocap_core::protocol::CameraView {
+                position: [0.0, 1.3, 4.0],
+                target: [0.0, 1.1, 0.0],
+                focal_length_mm: 50.0,
+                sensor_width_mm: 36.0,
+            }),
             squash_stretch: true,
         };
         let p = StyleParams::from_protocol(&style);
@@ -299,11 +317,6 @@ mod tests {
         let p = StyleParams {
             s: 0.6,
             latent: vec![0.5; LATENT_DIMS],
-            camera: Some(Camera::new(
-                [0.0, 1.6, -3.0],
-                [0.0, 1.0, 0.0],
-                Lens::default(),
-            )),
             squash_stretch: true,
         };
         let text = toml::to_string(&p).expect("serialisable");

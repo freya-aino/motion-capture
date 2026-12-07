@@ -9,10 +9,18 @@
 //!
 //! Every warp is `u + s * f(u)`, so at `s = 0` it is the identity function exactly and
 //! [`resample`] returns the frames it was given, bitwise.
+//!
+//! These are the only operators that invent a pose no input frame equals — they interpolate, and
+//! at the window's ends they extrapolate — so they are the only ones that can carry a joint
+//! outside the rig's hard limits from an input that was inside them. [`resample`] therefore
+//! clamps, by the same rule the rest of the crate uses: a joint whose rotation this pass did not
+//! change is not re-clamped, which is what keeps the identity at `s = 0` exact for a pose the
+//! limits do not contain.
 
 use crate::params::{Operator, OperatorContext, Window};
 use mocap_core::math::distance;
 use mocap_core::pose::{Pose, PoseFrame};
+use mocap_rig::Rig;
 
 /// A sample position this close to an existing frame *is* that frame, and the frame is taken
 /// whole instead of interpolated. At 1e-4 of a frame interval (1.7 microseconds at 60 Hz) this
@@ -40,7 +48,12 @@ const HOLD_MAX: f32 = 0.3;
 /// segment. Each output frame keeps its own identity — index, timestamp, contacts — and takes
 /// only its pose from the warped position, so the window stays on the frame grid the rest of the
 /// pipeline expects.
-pub fn resample(w: &Window, warp: impl Fn(f32) -> f32) -> Window {
+///
+/// A rotation the warp actually moved is clamped to the joint's hard limits, because an
+/// extrapolated pose is a pose no input frame held and the body still has to be able to hold it
+/// ([`crate::validity`]); a rotation the warp left alone is not touched, so a window the limits
+/// do not contain comes back as it went in.
+pub fn resample(rig: &Rig, w: &Window, warp: impl Fn(f32) -> f32) -> Window {
     let n = w.len();
     if n < 2 {
         return w.clone();
@@ -53,7 +66,7 @@ pub fn resample(w: &Window, warp: impl Fn(f32) -> f32) -> Window {
             // A warp that returns a non-finite value is a bug in the warp, not a reason to
             // corrupt the motion; fall back to this frame's own time.
             let v = if v.is_finite() { v } else { u };
-            sample(w, v * last, i)
+            sample(rig, w, v * last, i)
         })
         .collect();
     Window {
@@ -63,7 +76,7 @@ pub fn resample(w: &Window, warp: impl Fn(f32) -> f32) -> Window {
 }
 
 /// The frame at `at`, showing the pose at the (possibly fractional) frame position `pos`.
-fn sample(w: &Window, pos: f32, at: usize) -> PoseFrame {
+fn sample(rig: &Rig, w: &Window, pos: f32, at: usize) -> PoseFrame {
     let last = w.len() - 1;
     let pos = pos.clamp(-MAX_OVERSHOOT, last as f32 + MAX_OVERSHOOT);
     // The segment whose ends the sample is taken from; the end segments carry the extrapolation.
@@ -77,6 +90,14 @@ fn sample(w: &Window, pos: f32, at: usize) -> PoseFrame {
     } else {
         w.frames[j].pose.interpolate(&w.frames[j + 1].pose, t)
     };
+    // Only the rotations this sample actually moved: an untouched joint is not re-clamped.
+    let held = &w.frames[at].pose.rotations;
+    let n = rig.len().min(out.pose.rotations.len()).min(held.len());
+    for (k, joint) in rig.joints.iter().enumerate().take(n) {
+        if out.pose.rotations[k] != held[k] {
+            out.pose.rotations[k] = joint.hard.clamp(out.pose.rotations[k]);
+        }
+    }
     out
 }
 
@@ -115,8 +136,8 @@ impl Operator for Ease {
         "ease"
     }
 
-    fn apply(&mut self, _ctx: &OperatorContext, w: &mut Window, s: f32) {
-        *w = resample(w, |u| u + s * (smoothstep(u) - u));
+    fn apply(&mut self, ctx: &OperatorContext, w: &mut Window, s: f32) {
+        *w = resample(ctx.rig, w, |u| u + s * (smoothstep(u) - u));
     }
 }
 
@@ -130,14 +151,14 @@ impl Operator for Hold {
         "hold"
     }
 
-    fn apply(&mut self, _ctx: &OperatorContext, w: &mut Window, s: f32) {
+    fn apply(&mut self, ctx: &OperatorContext, w: &mut Window, s: f32) {
         let uc = w.centre_normalised();
         let h = s * HOLD_MAX;
         let a = (uc - h * 0.5).max(0.0);
         let b = (uc + h * 0.5).min(1.0);
         // A key pose at the very edge of the window has no room either side to pay for a hold.
         let room = a > 0.0 && b < 1.0;
-        *w = resample(w, |u| {
+        *w = resample(ctx.rig, w, |u| {
             if !room {
                 u
             } else if u < a {
@@ -161,10 +182,10 @@ impl Operator for TimeWarp {
         "time_warp"
     }
 
-    fn apply(&mut self, _ctx: &OperatorContext, w: &mut Window, s: f32) {
+    fn apply(&mut self, ctx: &OperatorContext, w: &mut Window, s: f32) {
         let n = w.len();
         if n < 3 {
-            *w = resample(w, |u| u);
+            *w = resample(ctx.rig, w, |u| u);
             return;
         }
         // Dwell weight per segment: large where little happens.
@@ -183,7 +204,7 @@ impl Operator for TimeWarp {
         }
         *out.last_mut().expect("n >= 3") = 1.0;
         let last = (n - 1) as f32;
-        *w = resample(w, |u| {
+        *w = resample(ctx.rig, w, |u| {
             // Invert the map: find the source frame span holding the output time `u`.
             let k = out.iter().rposition(|y| *y <= u).unwrap_or(0).min(n - 2);
             let span = out[k + 1] - out[k];
@@ -208,9 +229,9 @@ impl Operator for Anticipation {
         "anticipation"
     }
 
-    fn apply(&mut self, _ctx: &OperatorContext, w: &mut Window, s: f32) {
+    fn apply(&mut self, ctx: &OperatorContext, w: &mut Window, s: f32) {
         let reach = s * OVERSHOOT_FRAMES / (w.len().max(2) - 1) as f32;
-        *w = resample(w, |u| u - reach * ramp(u, RAMP));
+        *w = resample(ctx.rig, w, |u| u - reach * ramp(u, RAMP));
     }
 }
 
@@ -224,9 +245,9 @@ impl Operator for FollowThrough {
         "follow_through"
     }
 
-    fn apply(&mut self, _ctx: &OperatorContext, w: &mut Window, s: f32) {
+    fn apply(&mut self, ctx: &OperatorContext, w: &mut Window, s: f32) {
         let reach = s * OVERSHOOT_FRAMES / (w.len().max(2) - 1) as f32;
-        *w = resample(w, |u| u + reach * ramp(1.0 - u, RAMP));
+        *w = resample(ctx.rig, w, |u| u + reach * ramp(1.0 - u, RAMP));
     }
 }
 
@@ -506,14 +527,14 @@ mod tests {
     fn resampling_a_window_shorter_than_a_segment_is_a_copy() {
         let rig = Rig::canonical();
         let one = random_window(&rig, &mut Lcg(9), 1);
-        assert_eq!(resample(&one, |_| 0.7), one);
-        assert_eq!(resample(&Window::new(vec![]), |u| u).len(), 0);
+        assert_eq!(resample(&rig, &one, |_| 0.7), one);
+        assert_eq!(resample(&rig, &Window::new(vec![]), |u| u).len(), 0);
     }
 
     #[test]
     fn a_non_finite_warp_falls_back_to_the_frames_own_time() {
         let rig = Rig::canonical();
         let input = random_window(&rig, &mut Lcg(12), 7);
-        assert_eq!(resample(&input, |_| f32::NAN), input);
+        assert_eq!(resample(&rig, &input, |_| f32::NAN), input);
     }
 }

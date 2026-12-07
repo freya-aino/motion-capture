@@ -12,10 +12,14 @@ pub mod deform;
 pub mod exaggerate;
 pub mod params;
 pub mod stack;
+pub mod staging;
 pub mod timing;
+pub mod validity;
 
 pub use params::{Camera, LATENT_DIMS, Lens, Operator, OperatorContext, StyleParams, Window};
 pub use stack::Stack;
+pub use staging::{Silhouette, Stage, silhouette};
+pub use validity::{Invalid, Violation};
 
 /// Deterministic windows for the invariant tests, generated from the rig's own `testutil` so the
 /// poses obey *its* limit semantics rather than a copy of them.
@@ -23,8 +27,9 @@ pub use stack::Stack;
 pub(crate) mod testwin {
     use crate::params::Window;
     use mocap_core::math::Quat;
-    use mocap_core::pose::PoseFrame;
+    use mocap_core::pose::{Contact, PoseFrame};
     use mocap_rig::Rig;
+    use mocap_rig::kinematics::{fk, system_transforms};
     use mocap_rig::testutil::{Lcg, random_pose};
 
     /// A smooth window: two random keys inside the hard limits, interpolated across the frames.
@@ -65,5 +70,37 @@ pub(crate) mod testwin {
             }
         }
         w
+    }
+
+    /// The same window with both feet planted: one contact record per foot per frame, at the
+    /// effector's own position in that frame, so the contact is one the input pose satisfies.
+    /// The generated windows carry no contacts of their own, and a validity check that looks at
+    /// contacts has to be handed some or it passes by having nothing to look at.
+    pub(crate) fn planted(rig: &Rig, w: &Window) -> Window {
+        let mut out = w.clone();
+        let feet: Vec<(usize, &str)> = ["ik_foot_l", "ik_foot_r"]
+            .into_iter()
+            .map(|name| {
+                (
+                    rig.system
+                        .iter()
+                        .position(|b| b.name == name)
+                        .expect("the canonical rig has both foot effectors"),
+                    name,
+                )
+            })
+            .collect();
+        for f in &mut out.frames {
+            let placed = system_transforms(rig, &fk(rig, &f.pose), None);
+            f.contacts = feet
+                .iter()
+                .map(|(i, name)| Contact {
+                    effector: (*name).to_string(),
+                    position: placed[*i].translation,
+                    confidence: 1.0,
+                })
+                .collect();
+        }
+        out
     }
 }
