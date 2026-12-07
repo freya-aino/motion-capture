@@ -1,0 +1,227 @@
+//! `mocap serve`: run the daemon until it is shut down (`CLI-5`).
+//!
+//! [`mocap_daemon`] is a library, and before this subcommand **nothing in the repository
+//! started a daemon a client could connect to**: `record` *attaches* to one, and `replay`,
+//! `bake` and `bench` start one in this process on a loopback port of the kernel's choosing,
+//! which no other process can find. The Blender addon exists to talk to a daemon, so its launch
+//! path had nothing but a shell script to point at (`ADD-5`).
+//!
+//! **This is wiring, not policy.** Every decision it looks like it is making belongs to
+//! [`mocap_daemon`]: the default socket is [`DaemonConfig::default_socket`]
+//! (`$XDG_RUNTIME_DIR/mocap.sock`), the default TCP listener is loopback on the published
+//! [`mocap_daemon::DEFAULT_TCP_PORT`], non-loopback addresses are refused because remote daemons
+//! are out of scope, and the stages a session runs are [`DaemonConfig::stages`]' — the shipped
+//! factory, which styles (`DMN-7`). This module chooses none of them; it picks the listeners from
+//! the command line and blocks.
+//!
+//! **Shutdown.** [`mocap_daemon::Daemon::wait`] returns when a client sends the protocol's
+//! `Shutdown`, closes the sessions and removes the socket file, so the socket does not outlive
+//! the process. A signal is the one case it cannot cover — this crate has no signal handling and
+//! will not grow a dependency for one — so a daemon killed with Ctrl-C leaves its socket behind;
+//! the next daemon's bind clears a stale socket itself ([`mocap_daemon::Daemon::start`]), and the
+//! command says so rather than leaving a reader to find out.
+
+use mocap_daemon::{DEFAULT_TCP_PORT, Daemon, DaemonConfig};
+use mocap_rig::Rig;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// `mocap serve`: options as parsed from the command line.
+pub struct ServeOptions {
+    /// Unix socket to listen on; `None` means the per-user default, unless `--tcp` was given.
+    pub socket: Option<PathBuf>,
+    /// Loopback TCP address to listen on. Remote addresses are refused.
+    pub tcp: Option<SocketAddr>,
+}
+
+impl ServeOptions {
+    /// The one thing worth refusing before anything is bound. The daemon enforces the same rule
+    /// ([`mocap_daemon::server::ServeError::NotLoopback`]); checking it here means a bad request
+    /// costs nothing, names the flag the user typed, and creates no socket on the way out.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(a) = self.tcp
+            && !a.ip().is_loopback()
+        {
+            return Err(format!(
+                "--tcp {a} is not a loopback address: remote daemons are out of scope, so the \
+                 daemon refuses them (try 127.0.0.1:{DEFAULT_TCP_PORT})"
+            ));
+        }
+        if !cfg!(unix) && self.socket.is_some() {
+            return Err(
+                "--socket needs Unix domain sockets, which this platform does not have: use \
+                 --tcp instead"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Which listeners this run asks for: `(socket, tcp)`.
+    ///
+    /// A run that names neither gets the per-user socket, which is where every client looks by
+    /// default. `--tcp` alone means TCP alone: also opening the per-user socket behind the
+    /// user's back would collide with a daemon already holding it. Where there are no Unix
+    /// sockets the loopback transport is the only one, so the default is the published port.
+    pub fn listeners(&self) -> (Option<PathBuf>, Option<SocketAddr>) {
+        if !cfg!(unix) {
+            return (
+                None,
+                Some(self.tcp.unwrap_or_else(DaemonConfig::default_tcp)),
+            );
+        }
+        let socket = match (&self.socket, self.tcp) {
+            (Some(p), _) => Some(p.clone()),
+            (None, Some(_)) => None,
+            (None, None) => Some(DaemonConfig::default_socket()),
+        };
+        (socket, self.tcp)
+    }
+}
+
+/// Starts the daemon the options describe, without waiting for it.
+///
+/// Separated from [`serve`] so a test can start one, talk to it and shut it down; the command
+/// itself blocks.
+pub fn start(opts: &ServeOptions) -> Fallible<Daemon> {
+    opts.check()?;
+    let (socket, tcp) = opts.listeners();
+    // Everything else is the daemon's default, deliberately: the rig is the Canonical Rig, the
+    // budget is docs/modes.md's, and `stages` is the shipped factory (which styles, `DMN-7`).
+    let mut config = DaemonConfig::new(Rig::canonical());
+    config.socket = socket;
+    config.tcp = tcp;
+    Ok(Daemon::start(config)?)
+}
+
+/// Runs the daemon until a client shuts it down.
+pub fn serve(opts: &ServeOptions) -> Fallible<()> {
+    let daemon = start(opts)?;
+    if let Some(p) = &daemon.socket {
+        println!("listening on {}", p.display());
+    }
+    if let Some(a) = daemon.tcp_addr {
+        println!("listening on tcp {a}");
+    }
+    println!(
+        "stages  the daemon's shipped factory: pass-through extraction, the canonical solve \
+         behind the procedural style stack, an identity retarget, the engine resampler"
+    );
+    // Said on every run, because a daemon that is listening is not a motion capture system:
+    // nothing here pushes frames, and nothing here extracts anything from a camera.
+    println!(
+        "note    camera capture, calibration and clock sync are external to this workspace, so \
+         nothing pushes frames into this daemon: a Push session will sit idle until a capture \
+         client feeds it. A Take source (mocap record --from, mocap replay --socket) is the one \
+         source that exists here."
+    );
+    println!(
+        "shut down with the protocol's Shutdown command; the socket is removed then. A signal \
+         is not handled (no signal handling in this crate), so Ctrl-C leaves the socket behind \
+         and the next daemon's bind clears it."
+    );
+    // Blocks until `Shutdown`; closes the sessions and removes the socket file.
+    daemon.wait();
+    println!("daemon shut down");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mocap_core::protocol::{Command, Reply};
+    use mocap_daemon::Client;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mocap-cli-serve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir.join(name)
+    }
+
+    #[test]
+    fn a_run_that_names_nothing_listens_on_the_per_user_socket() {
+        let (socket, tcp) = ServeOptions {
+            socket: None,
+            tcp: None,
+        }
+        .listeners();
+        assert_eq!(tcp, None);
+        if cfg!(unix) {
+            assert_eq!(socket, Some(DaemonConfig::default_socket()));
+        } else {
+            assert!(socket.is_none());
+        }
+    }
+
+    #[test]
+    fn tcp_alone_does_not_also_open_the_per_user_socket() {
+        let addr: SocketAddr = "127.0.0.1:9510".parse().expect("loopback");
+        let opts = ServeOptions {
+            socket: None,
+            tcp: Some(addr),
+        };
+        opts.check().expect("loopback is allowed");
+        let (socket, tcp) = opts.listeners();
+        assert_eq!(socket, None, "the user asked for TCP only");
+        assert_eq!(tcp, Some(addr));
+    }
+
+    #[test]
+    fn a_non_loopback_address_is_refused_before_anything_is_bound() {
+        let opts = ServeOptions {
+            socket: Some(tmp("never-created.sock")),
+            tcp: Some("10.0.0.1:9510".parse().expect("address")),
+        };
+        let e = opts.check().expect_err("remote daemons are out of scope");
+        assert!(e.contains("--tcp"), "{e}");
+        assert!(e.contains("loopback"), "{e}");
+        // `start` refuses on the same check, so the socket it was also asked for is never made.
+        let socket = tmp("never-created.sock");
+        let _ = std::fs::remove_file(&socket);
+        assert!(start(&opts).is_err());
+        assert!(
+            !socket.exists(),
+            "nothing may be bound by a refused request"
+        );
+    }
+
+    /// The default port is part of the protocol contract, not a local choice: a client with no
+    /// way to be told a port (the addon's connection panel) defaults to it.
+    #[test]
+    fn the_default_tcp_listener_is_the_published_loopback_port() {
+        let a = DaemonConfig::default_tcp();
+        assert!(a.ip().is_loopback());
+        assert_eq!(a.port(), DEFAULT_TCP_PORT);
+    }
+
+    /// A served daemon is a daemon: a client connects to it over the socket it was given,
+    /// speaks the protocol, and shuts it down — after which the socket file is gone.
+    ///
+    /// Here the client is in this process; `tests/serve.rs` does the same thing from a *separate*
+    /// process against the real binary, which is the claim `CLI-5` is about.
+    #[cfg(unix)]
+    #[test]
+    fn a_served_daemon_answers_a_client_and_cleans_up_its_socket() {
+        let socket = tmp("serve-unit.sock");
+        let _ = std::fs::remove_file(&socket);
+        let daemon = start(&ServeOptions {
+            socket: Some(socket.clone()),
+            tcp: None,
+        })
+        .expect("serve");
+        assert_eq!(daemon.socket.as_deref(), Some(socket.as_path()));
+        assert!(socket.exists(), "the socket is bound before any client");
+        let mut c =
+            Client::connect(socket.to_str().expect("utf-8"), "serve test").expect("connect");
+        let Reply::Sessions(sessions) = c.request(Command::ListSessions).expect("list") else {
+            panic!("expected a session list");
+        };
+        assert!(sessions.is_empty(), "a fresh daemon has no sessions");
+        c.request(Command::Shutdown).expect("shutdown");
+        // The same wait the command blocks on: it returns on `Shutdown` and removes the socket.
+        daemon.wait();
+        assert!(!socket.exists(), "the socket must not outlive the daemon");
+    }
+}

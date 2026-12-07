@@ -488,6 +488,9 @@ fn measure(
             looped: false,
         },
         engine_rate_hz: None,
+        // The character is the daemon's, not this command's: `CORE-10`'s per-session
+        // target is for a client that names one, and no subcommand here does.
+        target: None,
     }))?
     else {
         return Err("expected a session".into());

@@ -5,6 +5,7 @@
 //! Swapping the DL framework only changes the `BurnTrainer` construction below.
 
 use mocap_burn::convnext::ConvNextConfig;
+use mocap_burn::fold::{FoldedWeights, Role, WeightDtype};
 use mocap_burn::model::{BackboneSpec, BoxParam};
 use mocap_burn::trainer::{BurnTrainer, TrainerConfig};
 use mocap_core::config::Config;
@@ -348,24 +349,30 @@ pub fn eval(spec_path: &std::path::Path, which: &str) -> Result<(), Box<dyn std:
 /// `mocap export <run.toml> --out <path>`: writes the inference artefact for a trained run.
 ///
 /// The artefact format, its metadata and the validity checks live in [`mocap_train::export`];
-/// this is the wiring from a run spec to a file on disk.
+/// this is the wiring from a run spec to a file on disk. The folding and the quantisation live
+/// in [`mocap_burn::fold`]. This crate is the only one that may depend on both, which is why the
+/// seam is here: `mocap-train` must never name `burn`, so the payload cannot be produced there.
 ///
-/// **What this export is not.** The payload is the checkpoint's state as the training backend
-/// reads it back, because that is the whole of what [`TrainBackend`] offers today. Nothing has
-/// folded the multi-branch training blocks into plain convolutions and nothing has quantised
-/// anything, so the metadata says so: `fused = false`, `precision = f32`. A Live artefact must be
-/// folded (`mocap-burn`'s SPEC owns the folding, and `Export::validate` refuses an unfolded Live
-/// export), so `--mode live` is refused here rather than mislabelled: it needs
-/// `BurnTrainer::export_weights() -> FoldedWeights` in `mocap-burn` first.
+/// **What the payload is, per mode.** A Live artefact goes to an engine, so its payload is
+/// [`BurnTrainer::export_weights`] — the re-parameterised, inference-only parameter set — at the
+/// precision `--precision` asked for. A Transfer artefact is the checkpoint's state round-tripped
+/// through the training backend, because [`TrainBackend`] offers nothing else and a Transfer
+/// artefact is not required to be fused; it is therefore `fused = false, precision = f32` and any
+/// other precision is refused rather than written as a label the payload does not carry.
+///
+/// **The metadata does not flatter the payload.** `fused` is set from what folding actually
+/// re-parameterised, and `precision` is read back off the payload's own manifest before the
+/// envelope is built, so a disagreement refuses the export instead of writing the file.
 pub fn export(
     spec_path: &std::path::Path,
     which: &str,
     tier: Tier,
     lookahead: usize,
+    precision: Precision,
     out: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Refused before the dataset is opened: an unfoldable tier is a property of the request.
-    export_is_possible(tier, lookahead)?;
+    // Refused before the dataset is opened: these are properties of the request alone.
+    export_request_is_possible(tier, lookahead, precision)?;
     let Prepared {
         spec,
         base,
@@ -379,21 +386,21 @@ pub fn export(
             .get(&key)
             .map_err(|e| format!("checkpoint {key}: {e}"))?,
     )?;
-    // Round-tripping the state through the backend is the one check available here that the
-    // checkpoint actually fits the model this run spec describes.
+    // Loading the state is also the one check available here that the checkpoint actually fits
+    // the model this run spec describes.
     backend.load_state(&ck.state)?;
-    let weights = backend.save_state()?;
+    let (weights, fused) = payload(&backend, tier, precision)?;
     let size = spec.model.input_size;
     let meta = ExportMeta {
         model: spec.run_name.clone(),
         backbone: spec.model.backbone.clone(),
         tier,
-        precision: Precision::F32,
+        precision,
         epoch: 0,
         input: [1, 3, size, size],
         max_boxes: spec.max_faces,
         box_param: spec.box_param.clone(),
-        fused: false,
+        fused,
         lookahead,
     }
     .at_checkpoint(&ck);
@@ -404,32 +411,112 @@ pub fn export(
     }
     std::fs::write(&path, &bytes)?;
     println!(
-        "exported {key} (epoch {}) to {} ({} bytes, unfused f32)",
+        "exported {key} (epoch {}) to {} ({} bytes, {} {})",
         ck.epoch,
         path.display(),
-        bytes.len()
+        bytes.len(),
+        if fused { "fused" } else { "unfused" },
+        precision.as_str()
     );
     Ok(())
 }
 
-/// Whether this crate can produce the requested artefact at all.
+/// The payload for a tier, and whether it may be declared `fused`.
 ///
-/// Separated out so the refusal is testable without a dataset, a config or a checkpoint.
-fn export_is_possible(tier: Tier, lookahead: usize) -> Result<(), String> {
-    match tier {
-        Tier::Live => Err(
-            "a Live export must have its multi-branch blocks folded into plain convolutions, \
-             and nothing here can fold them: that needs `BurnTrainer::export_weights()` in \
-             mocap-burn (its SPEC owns re-parameterisation). Export `--mode transfer` instead."
+/// Live folds; Transfer round-trips the training state. The precision is honoured by
+/// construction and then verified against the bytes that were actually written, because the
+/// whole point of this seam is that `precision = int8` in a header means the payload is int8.
+fn payload(
+    backend: &BurnTrainer,
+    tier: Tier,
+    precision: Precision,
+) -> Result<(Vec<u8>, bool), Box<dyn std::error::Error>> {
+    if tier == Tier::Transfer {
+        return Ok((backend.save_state()?, false));
+    }
+    let folded = backend.export_weights();
+    // A `fused` claim has to be true of this model, not of folding in general: a model with no
+    // foldable structure yields the training parameters verbatim.
+    if !fusion_claim_holds(&folded) {
+        return Err(Box::new(Unavailable(
+            "nothing in this model could be re-parameterised: it has no convolution/BatchNorm \
+             pair and no multi-branch block that folds (mocap-burn's `fold`), so a Live \
+             artefact from it would be the training parameters verbatim and \
+             `fused = true` would claim work nothing did. A re-parameterisable Live student is \
+             what brings it; export `--mode transfer`, or train with the `yolo` backbone."
                 .into(),
-        ),
+        )));
+    }
+    let wanted = weight_dtype(precision);
+    let quantised = folded.quantise(wanted);
+    let bytes = quantised.into_bytes();
+    // Read back rather than trust: the header is about to assert this dtype.
+    let written = FoldedWeights::from_bytes(&bytes)?;
+    if written.dtype() != wanted {
+        return Err(format!(
+            "the folded payload reads back as {} but `--precision {}` was asked for; refusing \
+             to write a mislabelled artefact",
+            written.dtype().as_str(),
+            precision.as_str()
+        )
+        .into());
+    }
+    Ok((bytes, true))
+}
+
+/// Whether folding re-parameterised anything at all. `Role::AsTrained` tensors are carried
+/// verbatim, so an artefact of nothing but those has been folded in name only.
+fn fusion_claim_holds(folded: &FoldedWeights) -> bool {
+    folded.count(Role::FoldedConv) + folded.count(Role::FoldedAffine) > 0
+}
+
+fn weight_dtype(precision: Precision) -> WeightDtype {
+    match precision {
+        Precision::F32 => WeightDtype::F32,
+        Precision::F16 => WeightDtype::F16,
+        Precision::Int8 => WeightDtype::Int8,
+    }
+}
+
+/// An export the workspace cannot produce yet, as opposed to a bad request. The CLI maps it to
+/// the exit code it reserves for declared-but-unavailable work, so that the one artefact that
+/// genuinely cannot be folded is still refused with an exit code a script can tell apart —
+/// which is what `--mode live` as a whole did before folding landed.
+#[derive(Debug)]
+pub struct Unavailable(pub String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+/// Whether the requested artefact is coherent at all, decidable from the request alone.
+///
+/// Separated out so the refusals are testable without a dataset, a config or a checkpoint.
+fn export_request_is_possible(
+    tier: Tier,
+    lookahead: usize,
+    precision: Precision,
+) -> Result<(), String> {
+    match tier {
         // `ExportMeta::lookahead` describes a causal, frame-wise Live model. Transfer sees the
         // whole clip, so a lookahead there is a sign the mode is wrong, not a tunable.
         Tier::Transfer if lookahead != 0 => Err(format!(
             "--lookahead {lookahead} is meaningless for a Transfer export, which sees the whole \
              clip; lookahead belongs to `--mode live`"
         )),
-        Tier::Transfer => Ok(()),
+        // Quantisation is part of producing inference weights, and only the Live path produces
+        // them: the Transfer payload is the training state as the backend writes it.
+        Tier::Transfer if precision != Precision::F32 => Err(format!(
+            "--precision {} is only available for `--mode live`: a Transfer export carries the \
+             checkpoint's training state, which nothing folds or quantises, so it can only be \
+             labelled f32",
+            precision.as_str()
+        )),
+        Tier::Transfer | Tier::Live => Ok(()),
     }
 }
 
@@ -445,34 +532,155 @@ fn destination(out: &std::path::Path, meta: &ExportMeta) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mocap_burn::convnext::ConvNextV2;
+    use mocap_nn::burn::tensor::Device;
+    use mocap_vision::config::HeadConfig;
 
+    /// 160 is the smallest input this head takes: the deepest map is 5x5 and `input_length` is
+    /// 25 (mocap-burn's `tests/fold.rs` uses the same figure for the same reason).
+    const SIZE: usize = 160;
+
+    fn head() -> HeadConfig {
+        HeadConfig {
+            input_dims: 32,
+            input_length: 25,
+            output_dims: 4,
+            output_length: 3,
+            num_heads: 2,
+        }
+    }
+
+    /// The default backbone is `yolo`, whose `ConvBlock`s are what folding re-parameterises.
+    fn trainer() -> BurnTrainer {
+        BurnTrainer::new(TrainerConfig::new(head()), Device::flex()).expect("a valid trainer")
+    }
+
+    fn live_meta(precision: Precision) -> ExportMeta {
+        ExportMeta {
+            model: "face-detector".into(),
+            backbone: "yolo".into(),
+            tier: Tier::Live,
+            precision,
+            epoch: 7,
+            input: [1, 3, SIZE, SIZE],
+            max_boxes: head().output_length,
+            box_param: "center_size".into(),
+            fused: true,
+            lookahead: 2,
+        }
+    }
+
+    /// `CLI-1`'s acceptance criterion: a Live artefact the envelope accepts, at every precision
+    /// the command offers, written to disk and read back as what was written.
     #[test]
-    fn a_live_export_is_refused_until_mocap_burn_can_fold() {
-        let e = export_is_possible(Tier::Live, 0).expect_err("live needs folding");
-        assert!(e.contains("export_weights"), "{e}");
-        assert!(e.contains("fold"), "{e}");
+    fn a_live_artefact_round_trips_through_a_file_at_every_precision() {
+        let t = trainer();
+        let dir = std::env::temp_dir().join(format!("mocap-export-{}", std::process::id()));
+        // `destination` reads the destination's kind off the filesystem, so the directory has
+        // to exist before it is asked.
+        std::fs::create_dir_all(&dir).expect("a writable temp directory");
+        let mut sizes = Vec::new();
+        for precision in [Precision::F32, Precision::F16, Precision::Int8] {
+            let (weights, fused) =
+                payload(&t, Tier::Live, precision).expect("the yolo backbone folds");
+            assert!(fused, "{}", precision.as_str());
+            let meta = live_meta(precision);
+            let e = Export::new(meta.clone(), weights).expect("a valid Live artefact");
+            let path = destination(&dir, &e.meta);
+            std::fs::write(&path, e.encode().expect("an encodable artefact")).expect("a write");
+
+            let read = Export::decode(&std::fs::read(&path).expect("a read")).expect("a decode");
+            assert_eq!(read.meta, meta, "{}", precision.as_str());
+            assert_eq!(read.weights, e.weights, "{}", precision.as_str());
+            read.validate()
+                .expect("the artefact that was written is valid");
+            assert_eq!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some(meta.file_name().as_str())
+            );
+            sizes.push(e.weights.len());
+            std::fs::remove_file(&path).expect("a cleanup");
+        }
+        std::fs::remove_dir(&dir).expect("a cleanup");
+        // The precision label is not decoration: a narrower dtype writes a smaller payload.
+        assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2], "{sizes:?}");
+    }
+
+    /// Transfer is unchanged: the training state as the backend writes it, unfused and f32.
+    #[test]
+    fn a_transfer_payload_is_the_unfused_training_state() {
+        let t = trainer();
+        let (weights, fused) =
+            payload(&t, Tier::Transfer, Precision::F32).expect("the transfer payload");
+        assert!(!fused);
+        assert_eq!(weights, t.save_state().expect("the training state"));
     }
 
     #[test]
     fn a_transfer_export_rejects_a_lookahead() {
-        export_is_possible(Tier::Transfer, 0).expect("no lookahead is the transfer case");
-        let e = export_is_possible(Tier::Transfer, 2).expect_err("transfer has no lookahead");
+        export_request_is_possible(Tier::Transfer, 0, Precision::F32)
+            .expect("no lookahead is the transfer case");
+        let e = export_request_is_possible(Tier::Transfer, 2, Precision::F32)
+            .expect_err("transfer has no lookahead");
         assert!(e.contains("whole clip"), "{e}");
+    }
+
+    /// Quantisation is part of producing inference weights, which only the Live path does, so
+    /// the combination is named rather than written as a label the payload does not carry.
+    #[test]
+    fn a_transfer_export_rejects_a_quantised_precision() {
+        for precision in [Precision::F16, Precision::Int8] {
+            let e = export_request_is_possible(Tier::Transfer, 0, precision)
+                .expect_err("transfer cannot quantise");
+            assert!(e.contains(precision.as_str()), "{e}");
+            assert!(e.contains("--mode live"), "{e}");
+        }
+        for precision in [Precision::F32, Precision::F16, Precision::Int8] {
+            export_request_is_possible(Tier::Live, 2, precision).expect("live takes every one");
+        }
+    }
+
+    /// The `fused` claim is a measurement. A module with no convolution/BatchNorm pair folds to
+    /// nothing, and the Live path refuses it rather than labelling a verbatim copy as fused.
+    #[test]
+    fn a_fused_claim_is_only_made_where_folding_did_something() {
+        let device = Device::flex();
+        assert!(fusion_claim_holds(&FoldedWeights::fold(
+            trainer().detector()
+        )));
+        assert!(!fusion_claim_holds(&FoldedWeights::fold(&ConvNextV2::new(
+            &ConvNextConfig::atto(),
+            &device
+        ))));
+    }
+
+    /// Why the refusal above cannot fire for any model this crate can export today: a
+    /// ConvNeXt backbone folds nothing itself (mocap-burn's `nothing_in_convnext_folds`), but
+    /// the detector's head carries `ConvBlock`s of its own, which do fold. The refusal stays
+    /// because the claim is read off the fold, not off the backbone's name.
+    #[test]
+    fn every_backbone_this_crate_exports_has_something_to_fold() {
+        let mut cfg = TrainerConfig::new(HeadConfig {
+            input_dims: 320,
+            input_length: 49,
+            ..head()
+        });
+        cfg.backbone = BackboneSpec::ConvNext {
+            cfg: ConvNextConfig::atto(),
+            pretrained: None,
+        };
+        let t = BurnTrainer::new(cfg, Device::flex()).expect("a valid trainer");
+        assert!(fusion_claim_holds(&FoldedWeights::fold(t.detector())));
     }
 
     #[test]
     fn a_directory_destination_takes_the_conventional_file_name() {
         let meta = ExportMeta {
-            model: "face-detector".into(),
-            backbone: "yolo".into(),
             tier: Tier::Transfer,
             precision: Precision::F32,
-            epoch: 7,
-            input: [1, 3, 224, 224],
-            max_boxes: 5,
-            box_param: "center_size".into(),
             fused: false,
             lookahead: 0,
+            ..live_meta(Precision::F32)
         };
         assert_eq!(meta.file_name(), "face-detector.transfer-f32.mexp");
         let dir = std::env::temp_dir();

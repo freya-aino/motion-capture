@@ -1,24 +1,31 @@
-//! Developer CLI: train, eval, export, record, replay, bench, check-config (see SPEC.md).
+//! Developer CLI: train, eval, export, record, replay, bake, bench, check-config (see SPEC.md).
 //!
 //! Every subcommand the spec defines is declared here from the start, so that each one lands by
-//! filling in its handler rather than by restructuring argument parsing. Subcommands whose
-//! milestone has not arrived yet exit with [`NOT_YET`] and name the milestone that brings them.
+//! filling in its handler rather than by restructuring argument parsing. A request this
+//! workspace cannot carry out yet — today only an export of a model nothing could fold — exits
+//! with [`NOT_YET`] and names the case, rather than being met with a file that overstates what
+//! was done.
 //!
 //! No logic beyond parsing and wiring lives here: training behaviour is specified in mocap-train
 //! and mocap-burn, Take handling in mocap-io, and session handling in mocap-daemon.
 
+mod bake;
 mod bench;
+mod gate;
+mod serve;
 mod session;
+mod target;
 mod train;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use mocap_core::config::Config;
 use mocap_core::mode::Mode;
-use mocap_train::export::Tier;
+use mocap_train::export::{Precision, Tier};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// Exit code for a subcommand that is declared but not implemented yet.
+/// Exit code for a request that is declared but cannot be carried out yet.
 const NOT_YET: u8 = 3;
 
 #[derive(Parser)]
@@ -72,6 +79,25 @@ impl ModeArg {
     }
 }
 
+/// Mirrors [`mocap_train::export::Precision`]; kept separate so the CLI owns its own value
+/// parsing, as it does for the mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum PrecisionArg {
+    F32,
+    F16,
+    Int8,
+}
+
+impl PrecisionArg {
+    fn precision(self) -> Precision {
+        match self {
+            PrecisionArg::F32 => Precision::F32,
+            PrecisionArg::F16 => Precision::F16,
+            PrecisionArg::Int8 => Precision::Int8,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Validate a config file.
@@ -108,6 +134,20 @@ enum Command {
         /// Frames of lookahead a Live model needs; a Transfer model has none.
         #[arg(long, default_value_t = 0)]
         lookahead: usize,
+        /// Numeric format of the exported weights. `f16` and `int8` are weight-only
+        /// quantisation of a Live artefact and move its output (mocap-burn's measurements);
+        /// the default is the lossless fold.
+        #[arg(long, value_enum, default_value_t = PrecisionArg::F32)]
+        precision: PrecisionArg,
+    },
+    /// Run the daemon until it is shut down.
+    Serve {
+        /// Unix socket to listen on; defaults to the per-user socket, unless `--tcp` is given.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Loopback TCP address to listen on. Remote addresses are refused.
+        #[arg(long)]
+        tcp: Option<SocketAddr>,
     },
     /// Record a session to a Take file.
     Record {
@@ -149,6 +189,21 @@ enum Command {
         #[arg(long)]
         realtime: bool,
     },
+    /// Bake a Take onto a target character as a glTF clip (the vertical slice).
+    Bake {
+        /// Take to bake.
+        take: PathBuf,
+        /// Target character description (a rig TOML).
+        #[arg(long)]
+        target: PathBuf,
+        /// Destination `.glb`.
+        #[arg(long)]
+        out: PathBuf,
+        /// Style temperature. `0`, the default, is physical realism and is bitwise the
+        /// unstyled path.
+        #[arg(long, default_value_t = 0.0)]
+        style: f32,
+    },
     /// Benchmark throughput and, with `--mode live`, the resource budget.
     Bench {
         /// Reference Take to run.
@@ -166,6 +221,17 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         warmup: usize,
     },
+    /// Assemble the full Live gate: the pose, trajectory and contact metrics, and the budget.
+    Gate {
+        /// Reference Take the budget benchmark runs.
+        take: PathBuf,
+        /// Camera rate in Hz to measure against; defaults to the Take's own rate.
+        #[arg(long)]
+        rate: Option<f64>,
+        /// Outputs to discard before measuring.
+        #[arg(long, default_value_t = 0)]
+        warmup: usize,
+    },
 }
 
 type Fallible = Result<(), Box<dyn std::error::Error>>;
@@ -179,8 +245,8 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
-        Err(Failure::NotYet(what, milestone)) => {
-            eprintln!("`mocap {what}` is not implemented yet (lands with {milestone})");
+        Err(Failure::Unavailable(reason)) => {
+            eprintln!("nothing written: {reason}");
             ExitCode::from(NOT_YET)
         }
     }
@@ -188,12 +254,18 @@ fn main() -> ExitCode {
 
 enum Failure {
     Error(Box<dyn std::error::Error>),
-    NotYet(&'static str, &'static str),
+    /// A well formed request this workspace cannot carry out yet, as opposed to a bad one. It
+    /// carries [`NOT_YET`]'s exit code, so a script can tell "not possible here" from a request
+    /// that was wrong.
+    Unavailable(String),
 }
 
 impl From<Box<dyn std::error::Error>> for Failure {
     fn from(e: Box<dyn std::error::Error>) -> Failure {
-        Failure::Error(e)
+        match e.downcast::<train::Unavailable>() {
+            Ok(u) => Failure::Unavailable(u.0),
+            Err(e) => Failure::Error(e),
+        }
     }
 }
 
@@ -202,30 +274,22 @@ fn dispatch(command: Command) -> Result<(), Failure> {
         Command::CheckConfig { config } => Ok(check_config(&config)?),
         Command::Train { spec } => Ok(train::run(&spec)?),
         Command::Eval { spec, checkpoint } => Ok(train::eval(&spec, checkpoint.as_str())?),
-        // A Live artefact must have its multi-branch blocks folded into plain convolutions before
-        // it can be exported at all, and nothing in this workspace folds them yet: that is
-        // `BurnTrainer::export_weights()` in mocap-burn, whose SPEC owns re-parameterisation.
-        // Exiting with NOT_YET and naming it beats writing a file labelled as engine-ready.
-        Command::Export {
-            mode: ModeArg::Live,
-            ..
-        } => Err(Failure::NotYet(
-            "export --mode live",
-            "mocap-burn's BurnTrainer::export_weights (fused Live artefacts)",
-        )),
         Command::Export {
             spec,
             out,
             checkpoint,
             mode,
             lookahead,
+            precision,
         } => Ok(train::export(
             &spec,
             checkpoint.as_str(),
             mode.tier(),
             lookahead,
+            precision.precision(),
             &out,
         )?),
+        Command::Serve { socket, tcp } => Ok(serve::serve(&serve::ServeOptions { socket, tcp })?),
         Command::Record {
             out,
             socket,
@@ -256,6 +320,17 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             mode: mode.mode(),
             realtime,
         })?),
+        Command::Bake {
+            take,
+            target,
+            out,
+            style,
+        } => Ok(bake::bake(&bake::BakeOptions {
+            take,
+            target,
+            out,
+            style,
+        })?),
         Command::Bench {
             take,
             mode,
@@ -269,6 +344,9 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             realtime,
             warmup,
         })?),
+        Command::Gate { take, rate, warmup } => {
+            Ok(gate::gate(&gate::GateOptions { take, rate, warmup })?)
+        }
     }
 }
 
@@ -305,7 +383,10 @@ mod tests {
             "export",
             "record",
             "replay",
+            "bake",
             "bench",
+            "serve",
+            "gate",
         ] {
             assert!(names.contains(&expected.to_string()), "{expected}");
         }
@@ -397,12 +478,15 @@ mod tests {
                 checkpoint,
                 mode,
                 lookahead,
+                precision,
             } => {
                 assert_eq!(spec, PathBuf::from("run.toml"));
                 assert_eq!(out, PathBuf::from("m.mexp"));
                 assert_eq!(checkpoint, Which::Best);
                 assert_eq!(mode, ModeArg::Transfer);
                 assert_eq!(lookahead, 0);
+                // The default is the lossless fold; quantisation is always asked for.
+                assert_eq!(precision, PrecisionArg::F32);
             }
             _ => panic!("expected export"),
         }
@@ -422,6 +506,8 @@ mod tests {
             "live",
             "--lookahead",
             "2",
+            "--precision",
+            "int8",
         ])
         .unwrap();
         match cli.command {
@@ -430,31 +516,48 @@ mod tests {
                 checkpoint,
                 mode,
                 lookahead,
+                precision,
                 ..
             } => {
                 assert_eq!(out, PathBuf::from("out/"));
                 assert_eq!(checkpoint.as_str(), "last");
                 assert_eq!(mode, ModeArg::Live);
                 assert_eq!(lookahead, 2);
+                assert_eq!(precision, PrecisionArg::Int8);
             }
             _ => panic!("expected export"),
         }
     }
 
-    /// A Live artefact has to be folded first, and nothing here folds it. The CLI says so and
-    /// names what would bring it, rather than writing a file that claims to be engine-ready.
+    /// `mocap export --mode live` no longer refuses up front: folding landed, so the request
+    /// goes through to the run spec like any other. Here the spec does not exist, so the
+    /// failure is an ordinary error rather than the exit-3 refusal it used to be.
     #[test]
-    fn a_live_export_reports_the_fusion_it_still_needs() {
+    fn a_live_export_is_no_longer_refused_before_it_is_tried() {
         let cli = Cli::try_parse_from([
-            "mocap", "export", "run.toml", "--out", "m.mexp", "--mode", "live",
+            "mocap",
+            "export",
+            "no-such-run.toml",
+            "--out",
+            "m.mexp",
+            "--mode",
+            "live",
         ])
         .unwrap();
         match dispatch(cli.command) {
-            Err(Failure::NotYet(what, milestone)) => {
-                assert_eq!(what, "export --mode live");
-                assert!(milestone.contains("export_weights"), "{milestone}");
-            }
-            _ => panic!("a live export must not silently succeed"),
+            Err(Failure::Error(_)) => {}
+            _ => panic!("a missing run spec is an ordinary error, not a refusal to try"),
+        }
+    }
+
+    /// The exit-3 path survives for the one case that is still unavailable: an artefact nothing
+    /// could fold. `train::Unavailable` is what the export raises for it.
+    #[test]
+    fn an_unavailable_export_keeps_the_not_yet_exit_code() {
+        let e: Box<dyn std::error::Error> = Box::new(train::Unavailable("nothing folds".into()));
+        match Failure::from(e) {
+            Failure::Unavailable(reason) => assert_eq!(reason, "nothing folds"),
+            _ => panic!("an unavailable export must not be an ordinary error"),
         }
     }
 
@@ -585,18 +688,137 @@ mod tests {
     }
 
     #[test]
+    fn bake_defaults_to_the_unstyled_path() {
+        let cli = Cli::try_parse_from([
+            "mocap", "bake", "i.take", "--target", "rig.toml", "--out", "o.glb",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Bake {
+                take,
+                target,
+                out,
+                style,
+            } => {
+                assert_eq!(take, PathBuf::from("i.take"));
+                assert_eq!(target, PathBuf::from("rig.toml"));
+                assert_eq!(out, PathBuf::from("o.glb"));
+                // `s = 0` is physical realism and the regression baseline, so it is the
+                // default: styling is always asked for.
+                assert_eq!(style, 0.0);
+            }
+            _ => panic!("expected bake"),
+        }
+    }
+
+    #[test]
+    fn bake_accepts_a_style_temperature() {
+        let cli = Cli::try_parse_from([
+            "mocap", "bake", "i.take", "--target", "rig.toml", "--out", "o.glb", "--style", "0.5",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Bake { style, .. } => assert_eq!(style, 0.5),
+            _ => panic!("expected bake"),
+        }
+    }
+
+    /// A style outside `[0, 1]` is a bad request, so it is an error rather than a refusal to
+    /// try: exit 1, and no daemon is started.
+    #[test]
+    fn a_bake_outside_the_style_range_is_refused() {
+        let cli = Cli::try_parse_from([
+            "mocap", "bake", "i.take", "--target", "rig.toml", "--out", "o.glb", "--style", "2",
+        ])
+        .unwrap();
+        match dispatch(cli.command) {
+            Err(Failure::Error(e)) => assert!(e.to_string().contains("--style"), "{e}"),
+            other => panic!("expected a refusal, got {}", describe(&other)),
+        }
+    }
+
+    #[test]
+    fn serve_defaults_to_the_per_user_socket_and_no_tcp_listener() {
+        let cli = Cli::try_parse_from(["mocap", "serve"]).unwrap();
+        match cli.command {
+            Command::Serve { socket, tcp } => assert_eq!((socket, tcp), (None, None)),
+            _ => panic!("expected serve"),
+        }
+    }
+
+    #[test]
+    fn serve_accepts_a_socket_and_a_loopback_address() {
+        let cli = Cli::try_parse_from([
+            "mocap",
+            "serve",
+            "--socket",
+            "/run/mocap.sock",
+            "--tcp",
+            "127.0.0.1:9510",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Serve { socket, tcp } => {
+                assert_eq!(socket, Some(PathBuf::from("/run/mocap.sock")));
+                assert_eq!(tcp, Some("127.0.0.1:9510".parse().unwrap()));
+            }
+            _ => panic!("expected serve"),
+        }
+    }
+
+    /// Remote daemons are out of scope, so a non-loopback address is a bad request: exit 1,
+    /// and nothing is bound on the way out (`serve`'s own tests).
+    #[test]
+    fn serving_a_non_loopback_address_is_refused() {
+        let cli = Cli::try_parse_from(["mocap", "serve", "--tcp", "10.0.0.1:9510"]).unwrap();
+        match dispatch(cli.command) {
+            Err(Failure::Error(e)) => assert!(e.to_string().contains("loopback"), "{e}"),
+            other => panic!("expected a refusal, got {}", describe(&other)),
+        }
+    }
+
+    #[test]
+    fn gate_takes_a_reference_take_a_rate_and_a_warmup() {
+        let cli = Cli::try_parse_from(["mocap", "gate", "t.take"]).unwrap();
+        match cli.command {
+            Command::Gate { take, rate, warmup } => {
+                assert_eq!(take, PathBuf::from("t.take"));
+                assert_eq!((rate, warmup), (None, 0));
+            }
+            _ => panic!("expected gate"),
+        }
+        let cli = Cli::try_parse_from([
+            "mocap", "gate", "t.take", "--rate", "59.94", "--warmup", "3",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Gate { rate, warmup, .. } => assert_eq!((rate, warmup), (Some(59.94), 3)),
+            _ => panic!("expected gate"),
+        }
+    }
+
+    #[test]
     fn an_unknown_subcommand_is_rejected() {
         assert!(Cli::try_parse_from(["mocap", "frobnicate"]).is_err());
     }
 
     #[test]
-    fn an_unknown_mode_or_checkpoint_is_rejected() {
+    fn an_unknown_mode_precision_or_checkpoint_is_rejected() {
         for args in [
             vec!["mocap", "bench", "t.take", "--mode", "sideways"],
             vec!["mocap", "record", "o.take", "--mode", "sideways"],
             vec!["mocap", "replay", "i.take", "--mode", "sideways"],
             vec![
                 "mocap", "export", "r.toml", "--out", "m", "--mode", "sideways",
+            ],
+            vec![
+                "mocap",
+                "export",
+                "r.toml",
+                "--out",
+                "m",
+                "--precision",
+                "bf16",
             ],
             vec!["mocap", "eval", "r.toml", "--checkpoint", "penultimate"],
             vec![
@@ -619,7 +841,13 @@ mod tests {
         for args in [
             vec!["mocap", "bench", "t.take", "--rate", "fast"],
             vec!["mocap", "bench", "t.take", "--warmup", "-1"],
+            vec!["mocap", "gate", "t.take", "--rate", "fast"],
+            vec!["mocap", "serve", "--tcp", "not-an-address"],
             vec!["mocap", "record", "o.take", "--frames", "many"],
+            vec![
+                "mocap", "bake", "i.take", "--target", "r.toml", "--out", "o.glb", "--style",
+                "warm",
+            ],
             vec!["mocap", "record", "o.take", "--seconds", "soon"],
             vec![
                 "mocap",
@@ -644,6 +872,11 @@ mod tests {
         assert!(Cli::try_parse_from(["mocap", "record"]).is_err());
         assert!(Cli::try_parse_from(["mocap", "replay"]).is_err());
         assert!(Cli::try_parse_from(["mocap", "bench"]).is_err());
+        assert!(Cli::try_parse_from(["mocap", "gate"]).is_err());
+        // `bake` needs the take, the target and the destination.
+        assert!(Cli::try_parse_from(["mocap", "bake"]).is_err());
+        assert!(Cli::try_parse_from(["mocap", "bake", "i.take"]).is_err());
+        assert!(Cli::try_parse_from(["mocap", "bake", "i.take", "--target", "rig.toml"]).is_err());
         // `export` needs both the run spec and a destination.
         assert!(Cli::try_parse_from(["mocap", "export"]).is_err());
         assert!(Cli::try_parse_from(["mocap", "export", "run.toml"]).is_err());
@@ -654,7 +887,7 @@ mod tests {
         match r {
             Ok(()) => "success".into(),
             Err(Failure::Error(e)) => format!("error: {e}"),
-            Err(Failure::NotYet(what, m)) => format!("{what} not yet ({m})"),
+            Err(Failure::Unavailable(reason)) => format!("nothing written: {reason}"),
         }
     }
 }

@@ -251,6 +251,9 @@ fn record_on(c: &mut Client, opts: &RecordOptions) -> Fallible<(String, u64, Sto
         tier: None,
         source: source(opts.from.as_deref(), opts.realtime),
         engine_rate_hz: None,
+        // The character is the daemon's, not this command's: `CORE-10`'s per-session
+        // target is for a client that names one, and no subcommand here does.
+        target: None,
     }))?)?;
     // Subscribing with no streams still delivers session-state events, which is all `record`
     // needs: the frames go to the Take, not over the wire.
@@ -264,6 +267,16 @@ fn record_on(c: &mut Client, opts: &RecordOptions) -> Fallible<(String, u64, Sto
     })?;
     c.request(Command::StartCapture { session })?;
     let why = wait_until_done(c, session, opts.frames, opts.seconds)?;
+    // A source that reached its end means the *reader* is done, not the pipeline: frames it
+    // already read can still be in flight, and they are recorded as the processing thread
+    // reaches them. Stopping here would write a Take short by however many were still moving,
+    // which on a loaded machine is not zero. So drain first, on the frame counts rather than on
+    // a clock -- the same wait `replay` ends on. Only for the source's own end: a frame or time
+    // limit stops a recording deliberately early, and the frames that never got recorded are
+    // the point rather than a loss.
+    if why == Stopped::SourceFinished {
+        settle(c, session)?;
+    }
     let (path, frames) = recorded(c.request(Command::StopRecording { session })?)?;
     c.request(Command::CloseSession { session })?;
     Ok((path, frames, why))
@@ -385,6 +398,9 @@ fn replay_on(c: &mut Client, opts: &ReplayOptions) -> Fallible<Replayed> {
             looped: false,
         },
         engine_rate_hz: None,
+        // The character is the daemon's, not this command's: `CORE-10`'s per-session
+        // target is for a client that names one, and no subcommand here does.
+        target: None,
     }))?)?;
     c.request(Command::Subscribe {
         session,
@@ -522,6 +538,10 @@ mod tests {
     }
 
     /// `record` attaches, so the test supplies the daemon the way a real run's would be supplied.
+    ///
+    /// Every frame of the source, not however many had made it through when the source's end
+    /// arrived: `record` drains the pipeline on the frame counts, which is what
+    /// `record_waits_for_the_pipeline_rather_than_a_clock` pins deliberately.
     #[cfg(unix)]
     #[test]
     fn record_attaches_to_a_running_daemon_and_writes_a_take() {
@@ -546,8 +566,80 @@ mod tests {
         d.wait();
         result.expect("record");
         let mut r = TakeReader::open(&out).expect("open recording");
+        // Every frame of the source: the count in the index and the frames that are there.
         assert_eq!(r.frames(), 24);
         assert_eq!(r.read_all().expect("read").len(), 24);
+    }
+
+    /// `record` ends on the frames, not on a clock.
+    ///
+    /// The source finishing means the *reader* is done: frames it already read are still in
+    /// flight, and the recorder is fed as the processing thread reaches them. Here the pipeline
+    /// is deliberately slower than the reader — a mapper that sleeps a second per frame, behind
+    /// a queue deep enough to take the whole Take at once — so the source finishes with the
+    /// recording seconds from complete, and the backlog outlives the five seconds the daemon's
+    /// own `stop_recording` gives its input queue. A `record` that stopped the recording when
+    /// the source finished loses whatever was still moving; this one waits until every frame is
+    /// accounted for, so what the Take holds does not depend on how loaded the machine is.
+    #[cfg(unix)]
+    #[test]
+    fn record_waits_for_the_pipeline_rather_than_a_clock() {
+        /// A stage like any other, slowed down. It wraps the mapper the shipped factory built,
+        /// so the pipeline under test is the shipped one with a delay in it.
+        struct Slow {
+            inner: Box<dyn mocap_daemon::pipeline::Mapper>,
+            per_frame: Duration,
+        }
+
+        impl mocap_daemon::pipeline::Mapper for Slow {
+            fn map(
+                &mut self,
+                frame: &Frame,
+                style: &mocap_core::protocol::Style,
+            ) -> Vec<mocap_core::pose::PoseFrame> {
+                std::thread::sleep(self.per_frame);
+                self.inner.map(frame, style)
+            }
+
+            fn set_calibration(&mut self, calibration: &mocap_core::calibration::Calibration) {
+                self.inner.set_calibration(calibration);
+            }
+        }
+
+        const FRAMES: u64 = 8;
+        let src = tmp("record-slow-in.take");
+        let out = tmp("record-slow-out.take");
+        let socket = tmp("record-slow.sock");
+        write_take(&src, FRAMES);
+        let mut cfg = DaemonConfig::new(Rig::canonical());
+        cfg.socket = Some(socket.clone());
+        // Deep enough that the reader never waits: the whole Take is read, the source reports
+        // itself finished, and the backlog is the pipeline's.
+        cfg.queue_capacity = FRAMES as usize * 2;
+        cfg.stages = Arc::new(|opts, rig| {
+            let mut stages = mocap_daemon::pipeline::default_stages(opts, rig);
+            stages.mapper = Box::new(Slow {
+                inner: stages.mapper,
+                per_frame: Duration::from_secs(1),
+            });
+            stages
+        });
+        let d = Daemon::start(cfg).expect("daemon");
+        let result = record(&RecordOptions {
+            out: out.clone(),
+            socket: Some(socket),
+            mode: Mode::Transfer,
+            from: Some(src),
+            realtime: false,
+            frames: None,
+            seconds: None,
+        });
+        d.shutdown();
+        d.wait();
+        result.expect("record");
+        let mut r = TakeReader::open(&out).expect("open recording");
+        assert_eq!(r.frames(), FRAMES, "every frame of the source");
+        assert_eq!(r.read_all().expect("read").len(), FRAMES as usize);
     }
 
     #[test]
