@@ -213,6 +213,14 @@ enum Command {
         /// Procedural clip to track.
         #[arg(long, value_enum, default_value_t = rollout::ClipKind::Walk)]
         clip: rollout::ClipKind,
+        /// Crouch or wind-up depth in metres, for `--clip crouch` and `--clip jump`; the
+        /// default is 0.12. A value past the depth those clips clamp to is refused.
+        #[arg(long)]
+        depth: Option<f32>,
+        /// Hip flexion in radians, for `--clip sit`; the default is 1.4985, the shallowest sit
+        /// that keeps the shins out of the floor. A shallower one is refused.
+        #[arg(long)]
+        flexion: Option<f32>,
         /// Control steps to run; the default is the clip's own length.
         #[arg(long, default_value_t = 0)]
         steps: usize,
@@ -354,12 +362,16 @@ fn dispatch(command: Command) -> Result<(), Failure> {
         Command::Rollout {
             out,
             clip,
+            depth,
+            flexion,
             steps,
             debug,
             replay,
         } => Ok(rollout::rollout(&rollout::RolloutOptions {
             out,
             clip,
+            depth,
+            flexion,
             steps,
             debug,
             replay,
@@ -479,6 +491,70 @@ mod tests {
                 assert_eq!(steps, 12);
                 assert_eq!(debug, Some(PathBuf::from("d.json")));
                 assert!(replay);
+            }
+            _ => panic!("expected rollout"),
+        }
+    }
+
+    /// `CLI-8`: every clip is namable from the command line, the two clip-specific parameters
+    /// parse, and the underscored clip name is accepted in both spellings.
+    #[test]
+    fn rollout_names_every_clip_and_its_clip_specific_parameters() {
+        for clip in rollout::ClipKind::ALL {
+            let cli =
+                Cli::try_parse_from(["mocap", "rollout", "--out", "r.take", "--clip", clip.name()])
+                    .unwrap_or_else(|e| panic!("--clip {} is not namable: {e}", clip.name()));
+            match cli.command {
+                Command::Rollout {
+                    clip: parsed,
+                    depth,
+                    flexion,
+                    ..
+                } => {
+                    assert_eq!(parsed, clip, "{}", clip.name());
+                    assert_eq!((depth, flexion), (None, None));
+                }
+                _ => panic!("expected rollout"),
+            }
+        }
+        // The one clip whose generator name has an underscore takes the kebab spelling too.
+        assert!(
+            Cli::try_parse_from([
+                "mocap",
+                "rollout",
+                "--out",
+                "r.take",
+                "--clip",
+                "step-in-place"
+            ])
+            .is_ok()
+        );
+        let cli = Cli::try_parse_from([
+            "mocap",
+            "rollout",
+            "--out",
+            "r.take",
+            "--clip",
+            "sit",
+            "--flexion",
+            "1.6",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Rollout { clip, flexion, .. } => {
+                assert_eq!(clip, rollout::ClipKind::Sit);
+                assert_eq!(flexion, Some(1.6));
+            }
+            _ => panic!("expected rollout"),
+        }
+        let cli = Cli::try_parse_from([
+            "mocap", "rollout", "--out", "r.take", "--clip", "jump", "--depth", "0.1",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Rollout { clip, depth, .. } => {
+                assert_eq!(clip, rollout::ClipKind::Jump);
+                assert_eq!(depth, Some(0.1));
             }
             _ => panic!("expected rollout"),
         }

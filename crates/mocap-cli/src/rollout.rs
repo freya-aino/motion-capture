@@ -28,6 +28,14 @@
 //!
 //! So an exported rollout shows what the implementation did, and nothing about motion
 //! quality. The command says so on every run.
+//!
+//! # Which clips it reaches
+//!
+//! All nine `mocap_rl::clips` generates (`CLI-8`): `stand`, `sway`, `step_in_place`, `walk`,
+//! `run`, `turn`, `crouch`, `jump` and `sit`. [`ClipKind::name`] is the generator's own name, so
+//! the value `--clip` takes, the Take's name and the function that made it are one string, and
+//! `every_clip_mocap_rl_generates_is_namable` asserts the three sets agree against the source of
+//! `mocap_rl::clips` itself.
 
 use mocap_core::mode::Mode;
 use mocap_io::take::{TakeHeader, TakeWriter};
@@ -39,38 +47,228 @@ use std::path::PathBuf;
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 
-/// Which procedural clip the rollout tracks. The parameters are fixed: this is an inspection
-/// command, and a clip with a dial on it would be a training configuration.
+/// Which procedural clip the rollout tracks: every generator `mocap_rl::clips` has, because the
+/// command that turns a rollout into something a human can look at has to reach the whole skill
+/// set (`CLI-8`).
+///
+/// Most of each clip's shape is fixed here — the cycle count, the gait speeds, the yaw, the
+/// take-off speed — because this is an inspection command and a clip with a dial on every
+/// parameter would be a training configuration. The exceptions are the two parameters that
+/// change *which pose* the clip is rather than how fast it is taken: `--depth` for [`Self::Crouch`]
+/// and [`Self::Jump`], and `--flexion` for [`Self::Sit`]. See [`ClipParam`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum ClipKind {
-    /// Stand still.
+    /// Stand still, 60 frames.
     Stand,
+    /// Two cycles of weight shifting, both feet planted.
+    Sway,
+    /// Two cycles of stepping without going anywhere.
+    #[value(name = "step_in_place", alias = "step-in-place")]
+    StepInPlace,
     /// Two gait cycles at 0.4 m/s.
     Walk,
-    /// Two gait cycles at 2.0 m/s.
+    /// Two gait cycles at 0.6 m/s, inside `MAX_RUN_SPEED` (0.625 m/s).
     Run,
-    /// Two cycles of a 0.15 m crouch.
+    /// Two cycles turning in place by 0.9 rad each.
+    Turn,
+    /// Two cycles of a crouch `--depth` metres deep (default 0.12).
     Crouch,
+    /// One jump: a `--depth`-metre wind-up (default 0.12) and a take-off at 1.5 m/s.
+    Jump,
+    /// Sitting on the floor, 60 frames, at a hip `--flexion` in radians (default 1.4985).
+    Sit,
 }
 
+/// A clip-specific parameter this command exposes, and the clips that take one.
+///
+/// Both are bounds `mocap_rl::clips` **clamps** rather than merely records, which is why they
+/// are refused here instead of being passed through: a `--depth` of 0.15 reaches `crouch` as
+/// 0.1323 and the clip is not the one the flag asked for, with nothing on the way to say so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipParam {
+    /// Crouch or wind-up depth in metres, in `(0, MAX_CROUCH_DROP]`.
+    Depth,
+    /// Hip flexion of a sit in radians, at or above `MIN_SIT_FLEXION`.
+    Flexion,
+}
+
+impl ClipParam {
+    pub fn flag(self) -> &'static str {
+        match self {
+            ClipParam::Depth => "--depth",
+            ClipParam::Flexion => "--flexion",
+        }
+    }
+}
+
+/// Default crouch and wind-up depth, inside `MAX_CROUCH_DROP` (0.1323 m) rather than at it, so
+/// the default clip is one neither generator clamps. The 0.15 m this command used before
+/// `CLI-8` was clamped on every run.
+const DEFAULT_DEPTH: f32 = 0.12;
+/// Default hip flexion: the shallow end of the sit family, which is the long-sit whose contact
+/// set (pelvis and both shins) is the whole of what `RL-9` added.
+const DEFAULT_FLEXION: f32 = mocap_rl::clips::MIN_SIT_FLEXION;
+/// Frames of a static clip (`stand`, `sit`), which hold one pose and have no cycle.
+const STATIC_FRAMES: usize = 60;
+/// Cycles of every periodic clip.
+const CYCLES: usize = 2;
+/// Walk speed. A cycle's half-stride is `speed * CYCLE_FRAMES / FPS / 2`, so `MAX_HALF_STRIDE`
+/// (0.25 m) is reached at 0.4167 m/s.
+const WALK_SPEED: f32 = 0.4;
+/// Run speed, inside `MAX_RUN_SPEED` = 0.625 m/s. Before `CLI-8` this was 2.0 m/s, which is
+/// 3.2x the stride the leg can reach; the clip was produced and was not a run.
+const RUN_SPEED: f32 = 0.6;
+/// Yaw per cycle of `turn`: `CYCLES * TURN_YAW` = 1.8 rad, inside `MAX_TURN` (pi), and half of
+/// it per step, inside `MAX_YAW_PER_STEP` (0.996).
+const TURN_YAW: f32 = 0.9;
+/// Take-off speed of `jump`, inside `max_takeoff_speed(DEFAULT_DEPTH)` = 2.17 m/s.
+const JUMP_SPEED: f32 = 1.5;
+
 impl ClipKind {
+    /// Every clip, in the order `mocap_rl::clips` generates them.
+    pub const ALL: [ClipKind; 9] = [
+        ClipKind::Stand,
+        ClipKind::Sway,
+        ClipKind::StepInPlace,
+        ClipKind::Walk,
+        ClipKind::Run,
+        ClipKind::Turn,
+        ClipKind::Crouch,
+        ClipKind::Jump,
+        ClipKind::Sit,
+    ];
+
+    /// The name of the `mocap_rl::clips` generator this clip is, which is also the value
+    /// `--clip` takes and the name the Take carries.
     pub fn name(&self) -> &'static str {
         match self {
             ClipKind::Stand => "stand",
+            ClipKind::Sway => "sway",
+            ClipKind::StepInPlace => "step_in_place",
             ClipKind::Walk => "walk",
             ClipKind::Run => "run",
+            ClipKind::Turn => "turn",
             ClipKind::Crouch => "crouch",
+            ClipKind::Jump => "jump",
+            ClipKind::Sit => "sit",
         }
     }
 
-    fn build(&self, body: &Body) -> mocap_rl::clips::Clip {
+    /// The clip-specific parameters this clip takes. Every other parameter of it is fixed.
+    pub fn params(&self) -> &'static [ClipParam] {
         match self {
-            ClipKind::Stand => mocap_rl::clips::stand(body, 60),
-            ClipKind::Walk => mocap_rl::clips::walk(body, 2, 0.4),
-            ClipKind::Run => mocap_rl::clips::run(body, 2, 2.0),
-            ClipKind::Crouch => mocap_rl::clips::crouch(body, 2, 0.15),
+            ClipKind::Crouch | ClipKind::Jump => &[ClipParam::Depth],
+            ClipKind::Sit => &[ClipParam::Flexion],
+            _ => &[],
         }
     }
+
+    fn build(&self, body: &Body, p: &ClipArgs) -> mocap_rl::clips::Clip {
+        use mocap_rl::clips as c;
+        match self {
+            ClipKind::Stand => c::stand(body, STATIC_FRAMES),
+            ClipKind::Sway => c::sway(body, CYCLES),
+            ClipKind::StepInPlace => c::step_in_place(body, CYCLES),
+            ClipKind::Walk => c::walk(body, CYCLES, WALK_SPEED),
+            ClipKind::Run => c::run(body, CYCLES, RUN_SPEED),
+            ClipKind::Turn => c::turn(body, CYCLES, TURN_YAW),
+            ClipKind::Crouch => c::crouch(body, CYCLES, p.depth),
+            ClipKind::Jump => c::jump(body, JUMP_SPEED, p.depth),
+            ClipKind::Sit => c::sit(body, STATIC_FRAMES, p.flexion),
+        }
+    }
+}
+
+/// The clip-specific parameters, resolved: what the flags asked for, or the default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClipArgs {
+    depth: f32,
+    flexion: f32,
+}
+
+/// Resolves `--depth` and `--flexion` against the clip, and refuses rather than hand a
+/// generator a value it would clamp.
+///
+/// Two rules, and the second is the point of `CLI-8`:
+///
+/// 1. A parameter the clip does not take is a wrong request, not a silent no-op.
+/// 2. A parameter outside its generator's **clamped** bound is refused, naming the bound: the
+///    clip would still be produced and every frame of it would still be legal, but it would not
+///    be the clip the flag named. The bounds that are only *recorded* in `mocap_rl::clips`
+///    (`MAX_SIT_FLEXION`, `MAX_HALF_STRIDE`) are not refused here — they are reported on the
+///    run instead, in [`Rolled::unfaithful`].
+fn clip_args(clip: ClipKind, depth: Option<f32>, flexion: Option<f32>) -> Result<ClipArgs, String> {
+    for (param, given) in [
+        (ClipParam::Depth, depth.is_some()),
+        (ClipParam::Flexion, flexion.is_some()),
+    ] {
+        if given && !clip.params().contains(&param) {
+            let takes: Vec<&str> = ClipKind::ALL
+                .iter()
+                .filter(|c| c.params().contains(&param))
+                .map(|c| c.name())
+                .collect();
+            return Err(format!(
+                "{} is not a parameter of the '{}' clip; it belongs to {}",
+                param.flag(),
+                clip.name(),
+                takes.join(" and ")
+            ));
+        }
+    }
+    let args = ClipArgs {
+        depth: depth.unwrap_or(DEFAULT_DEPTH),
+        flexion: flexion.unwrap_or(DEFAULT_FLEXION),
+    };
+    if clip.params().contains(&ClipParam::Depth)
+        && !(args.depth.is_finite()
+            && args.depth > 0.0
+            && args.depth <= mocap_rl::clips::MAX_CROUCH_DROP)
+    {
+        return Err(format!(
+            "--depth {} is outside (0, {}] m: `mocap_rl::clips` clamps a '{}' to \
+             MAX_CROUCH_DROP = {} m, the ankle's limit, so the clip would not be the depth \
+             asked for",
+            args.depth,
+            mocap_rl::clips::MAX_CROUCH_DROP,
+            clip.name(),
+            mocap_rl::clips::MAX_CROUCH_DROP
+        ));
+    }
+    if clip.params().contains(&ClipParam::Flexion)
+        && !(args.flexion.is_finite() && args.flexion >= mocap_rl::clips::MIN_SIT_FLEXION)
+    {
+        return Err(format!(
+            "--flexion {} is below MIN_SIT_FLEXION = {} rad ({:.2} deg), which \
+             `mocap_rl::clips::sit` clamps to: below it a shin goes through the floor, so the \
+             clip would not be the flexion asked for",
+            args.flexion,
+            mocap_rl::clips::MIN_SIT_FLEXION,
+            mocap_rl::clips::MIN_SIT_FLEXION.to_degrees()
+        ));
+    }
+    Ok(args)
+}
+
+/// What a resolved parameter set says about itself on the run, and what it costs in
+/// faithfulness where the bound is recorded rather than clamped.
+fn clip_report(clip: ClipKind, args: &ClipArgs) -> (String, Option<String>) {
+    let described = match clip.params() {
+        [ClipParam::Depth] => format!("depth {} m", args.depth),
+        [ClipParam::Flexion] => format!("flexion {} rad", args.flexion),
+        _ => "no parameters of its own".to_string(),
+    };
+    let unfaithful = (clip == ClipKind::Sit && args.flexion > mocap_rl::clips::MAX_SIT_FLEXION)
+        .then(|| {
+            format!(
+                "--flexion {} is above MAX_SIT_FLEXION = {} rad (125 deg): the hip saturates at \
+                 its hard limit, so the legs are not where the flag asked. Every frame is still \
+                 legal; `mocap_rl::clips` records this bound rather than clamping it.",
+                args.flexion,
+                mocap_rl::clips::MAX_SIT_FLEXION
+            )
+        });
+    (described, unfaithful)
 }
 
 /// `mocap rollout`: options as parsed from the command line.
@@ -79,6 +277,11 @@ pub struct RolloutOptions {
     pub out: PathBuf,
     /// Clip to track.
     pub clip: ClipKind,
+    /// Crouch or wind-up depth in metres; `None` is [`DEFAULT_DEPTH`]. Only the clips whose
+    /// [`ClipKind::params`] name [`ClipParam::Depth`] take it.
+    pub depth: Option<f32>,
+    /// Hip flexion of a sit in radians; `None` is [`DEFAULT_FLEXION`].
+    pub flexion: Option<f32>,
     /// Control steps to run. `0` means the clip's own length.
     pub steps: usize,
     /// Write the per-frame debug records here as JSON as well as into the Take's metadata.
@@ -103,18 +306,27 @@ pub struct Rolled {
     pub evaluation: Evaluation,
     /// What drove the body.
     pub controller: &'static str,
+    /// The clip-specific parameters the run used, in words.
+    pub parameters: String,
+    /// What the run asked for that is past a bound `mocap_rl::clips` records rather than
+    /// clamps, so the clip is legal but is not the one the flag named.
+    pub unfaithful: Option<String>,
 }
 
 /// Runs the rollout, writes the Take (and the debug JSON if asked), and reports.
 pub fn rollout(opts: &RolloutOptions) -> Fallible<()> {
     let r = run_rollout(opts)?;
     println!(
-        "exported {} frame(s) of '{}' under {} -> {}",
+        "exported {} frame(s) of '{}' ({}) under {} -> {}",
         r.frames,
         opts.clip.name(),
+        r.parameters,
         r.controller,
         opts.out.display()
     );
+    if let Some(w) = &r.unfaithful {
+        println!("clip    {w}");
+    }
     println!(
         "frames  {} step(s), {} with a pose, {} ended an episode; {} debug record(s)",
         r.frames, r.poses, r.terminated, r.records
@@ -141,7 +353,9 @@ pub fn rollout(opts: &RolloutOptions) -> Fallible<()> {
 /// The export itself, separated from printing so the tests can assert on the result.
 pub fn run_rollout(opts: &RolloutOptions) -> Fallible<Rolled> {
     let body = Body::canonical();
-    let mut clip = opts.clip.build(&body);
+    let args = clip_args(opts.clip, opts.depth, opts.flexion)?;
+    let (parameters, unfaithful) = clip_report(opts.clip, &args);
+    let mut clip = opts.clip.build(&body, &args);
     let steps = if opts.steps == 0 {
         clip.len().saturating_sub(1)
     } else {
@@ -220,6 +434,8 @@ pub fn run_rollout(opts: &RolloutOptions) -> Fallible<Rolled> {
         } else {
             "the zero action"
         },
+        parameters,
+        unfaithful,
     })
 }
 
@@ -271,6 +487,8 @@ mod tests {
         RolloutOptions {
             out: dir.join(&format!("{}.take", clip.name())),
             clip,
+            depth: None,
+            flexion: None,
             steps: 0,
             debug: Some(dir.join("debug.json")),
             replay,
@@ -374,7 +592,7 @@ mod tests {
     fn the_exported_pose_is_the_rollouts_own_pose() {
         let dir = Scratch::new("rollout-pose");
         let body = Body::canonical();
-        let clip = ClipKind::Walk.build(&body);
+        let clip = ClipKind::Walk.build(&body, &defaults());
         let opts = RolloutOptions {
             steps: 24,
             ..options(&dir, ClipKind::Walk, true)
@@ -514,27 +732,151 @@ mod tests {
         );
     }
 
+    fn defaults() -> ClipArgs {
+        ClipArgs {
+            depth: DEFAULT_DEPTH,
+            flexion: DEFAULT_FLEXION,
+        }
+    }
+
     /// `--steps 0` means the clip, and every clip the command offers can be exported.
     #[test]
     fn every_clip_exports_and_the_default_step_count_is_the_clip() {
         let dir = Scratch::new("rollout-clips");
         let body = Body::canonical();
-        for clip in [
-            ClipKind::Stand,
-            ClipKind::Walk,
-            ClipKind::Run,
-            ClipKind::Crouch,
-        ] {
+        let mut lengths = Vec::new();
+        for clip in ClipKind::ALL {
             let mut opts = options(&dir, clip, true);
             opts.debug = None;
             let r = run_rollout(&opts)
                 .unwrap_or_else(|e| panic!("{} did not export: {e}", clip.name()));
             assert_eq!(
                 r.frames as usize,
-                clip.build(&body).len() - 1,
+                clip.build(&body, &defaults()).len() - 1,
                 "{}",
                 clip.name()
             );
+            assert!(
+                r.unfaithful.is_none(),
+                "{}: {:?}",
+                clip.name(),
+                r.unfaithful
+            );
+            lengths.push(format!("{} {}", clip.name(), r.frames));
+        }
+        eprintln!("CLI-8: {}", lengths.join(", "));
+    }
+
+    /// `CLI-8`'s point: a clip added to `mocap_rl::clips` cannot be silently unreachable here.
+    ///
+    /// `clips::all()` is that module's own statement of what the clip set is -- the list its
+    /// faithfulness tests run over -- and this calls it. It was private to `mocap-rl`'s test
+    /// module when `CLI-8` landed, so this assertion read the source text instead; it is public
+    /// now, with a doc comment saying this is what it is public *for*, so the check no longer
+    /// depends on how that file happens to be formatted. A generator added there and left out
+    /// of [`ClipKind`] fails this test, and so does a [`ClipKind`] variant naming a clip
+    /// `mocap_rl` does not produce.
+    #[test]
+    fn every_clip_mocap_rl_generates_is_namable() {
+        use std::collections::BTreeSet;
+
+        let body = mocap_physics::Body::canonical();
+        let generated: BTreeSet<String> = mocap_rl::clips::all(&body)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        let namable: BTreeSet<String> = ClipKind::ALL.iter().map(|c| c.name().to_owned()).collect();
+
+        assert_eq!(
+            namable,
+            generated,
+            "`mocap rollout --clip` reaches {} of the {} clips `mocap_rl::clips` generates",
+            namable.intersection(&generated).count(),
+            generated.len()
+        );
+        eprintln!("CLI-8: {} clips namable: {:?}", namable.len(), namable);
+    }
+
+    /// The clip-specific parameters reach the generator, and a value the generator would
+    /// *clamp* is refused instead of quietly producing another clip.
+    #[test]
+    fn a_clamped_clip_parameter_is_refused_rather_than_silently_moved() {
+        use mocap_rl::clips::{MAX_CROUCH_DROP, MAX_SIT_FLEXION, MIN_SIT_FLEXION};
+        // Reachable: a depth and a flexion inside their bounds change the clip.
+        let body = Body::canonical();
+        let shallow = ClipKind::Sit.build(
+            &body,
+            &clip_args(ClipKind::Sit, None, Some(MIN_SIT_FLEXION)).expect("the shallow end"),
+        );
+        let deep = ClipKind::Sit.build(
+            &body,
+            &clip_args(ClipKind::Sit, None, Some(2.0)).expect("a legal flexion"),
+        );
+        assert_ne!(
+            shallow.pose(0).rotations,
+            deep.pose(0).rotations,
+            "--flexion must reach `sit`"
+        );
+        let thin = ClipKind::Crouch.build(
+            &body,
+            &clip_args(ClipKind::Crouch, Some(0.02), None).expect("a legal depth"),
+        );
+        let thick = ClipKind::Crouch.build(
+            &body,
+            &clip_args(ClipKind::Crouch, Some(MAX_CROUCH_DROP), None).expect("the bound itself"),
+        );
+        // The lowest the pelvis gets, not a fixed frame: the dip is a phase of the cycle and
+        // the two clips are the same length, so the deepest frame is what the flag changes.
+        let lowest = |c: &mocap_rl::clips::Clip| {
+            (0..c.len()).fold(f32::MAX, |m, i| m.min(c.pose(i).root_position[1]))
+        };
+        assert!(
+            lowest(&thick) < lowest(&thin) - 0.05,
+            "--depth must reach `crouch`: {} m against {} m",
+            lowest(&thick),
+            lowest(&thin)
+        );
+        eprintln!(
+            "CLI-8: --depth 0.02 dips the pelvis to {} m and --depth {MAX_CROUCH_DROP} to {} m",
+            lowest(&thin),
+            lowest(&thick)
+        );
+
+        // Refused: past a clamped bound, for both clips that take a depth.
+        for clip in [ClipKind::Crouch, ClipKind::Jump] {
+            for bad in [0.15, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+                assert!(
+                    clip_args(clip, Some(bad), None).is_err(),
+                    "{} must refuse --depth {bad}",
+                    clip.name()
+                );
+            }
+        }
+        let e = clip_args(ClipKind::Crouch, Some(0.15), None).expect_err("0.15 m is clamped");
+        assert!(e.contains("MAX_CROUCH_DROP") && e.contains("0.1323"), "{e}");
+        let e = clip_args(ClipKind::Jump, Some(0.0), None).expect_err("a jump of no depth");
+        assert!(e.contains("MAX_CROUCH_DROP"), "{e}");
+        let e = clip_args(ClipKind::Sit, None, Some(1.0)).expect_err("below the shin's limit");
+        assert!(e.contains("MIN_SIT_FLEXION") && e.contains("1.4985"), "{e}");
+
+        // A parameter the clip does not take is a wrong request, not a no-op.
+        let e = clip_args(ClipKind::Walk, Some(0.1), None).expect_err("a walk has no depth");
+        assert!(e.contains("crouch and jump"), "{e}");
+        let e = clip_args(ClipKind::Crouch, None, Some(2.0)).expect_err("a crouch has no flexion");
+        assert!(e.contains("--flexion") && e.contains("sit"), "{e}");
+
+        // The bound `mocap_rl::clips` only *records* is reported, not refused.
+        let args = clip_args(ClipKind::Sit, None, Some(MAX_SIT_FLEXION + 0.1))
+            .expect("the upper sit bound is recorded, not clamped");
+        let (described, unfaithful) = clip_report(ClipKind::Sit, &args);
+        assert!(described.contains("flexion"), "{described}");
+        let note = unfaithful.expect("past MAX_SIT_FLEXION the run must say so");
+        assert!(note.contains("MAX_SIT_FLEXION"), "{note}");
+        // And the defaults are inside every clamped bound, so no default run is clamped.
+        for clip in ClipKind::ALL {
+            let args =
+                clip_args(clip, None, None).unwrap_or_else(|e| panic!("{}: {e}", clip.name()));
+            assert!(clip_report(clip, &args).1.is_none(), "{}", clip.name());
         }
     }
 }

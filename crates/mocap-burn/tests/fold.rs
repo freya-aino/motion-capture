@@ -30,6 +30,7 @@ use mocap_burn::model::{BackboneSpec, BoxParam, Detector};
 use mocap_burn::trainer::{BurnTrainer, TrainerConfig};
 use mocap_data::rng::Rng;
 use mocap_data::{Batch, TensorF32};
+use mocap_nn::checkpoint::pack;
 use mocap_train::backend::TrainBackend;
 use mocap_train::export::{Export, ExportMeta, Precision, Tier};
 use mocap_vision::config::HeadConfig;
@@ -198,7 +199,7 @@ fn folding_names_the_blocks_it_folded_and_the_ones_it_only_copied() {
     // positional tables — has nothing foldable about it and is carried verbatim.
     assert_eq!(w.count(Role::AsTrained), 124);
     assert_eq!(w.tensors().len(), 371);
-    assert_eq!(w.dtype(), WeightDtype::F32);
+    assert_eq!(w.dtype().expect("one dtype"), WeightDtype::F32);
 }
 
 #[test]
@@ -305,7 +306,7 @@ fn f16_and_int8_report_their_deviation_from_the_folded_model() {
     // on outputs peaking at 0.978. They are weight-only: activations stay f32.
     for (dtype, bound) in [(WeightDtype::F16, 5e-4f32), (WeightDtype::Int8, 1e-2)] {
         let q = w.quantise(dtype);
-        assert_eq!(q.dtype(), dtype);
+        assert_eq!(q.dtype().expect("one dtype"), dtype);
         // Quantising is not a no-op: the values really moved.
         let bytes = q.into_bytes();
         let read = FoldedWeights::from_bytes(&bytes).expect("readable folded weights");
@@ -626,4 +627,61 @@ fn the_live_export_envelope_accepts_the_folded_payload() {
         .expect("an int8 artefact takes activation ranges")
         .into_bytes();
     Export::new(meta(Precision::Int8), bytes).expect("a valid Live artefact");
+}
+
+/// `BURN-9`: `dtype()` answers for the whole artefact, not for its first tensor.
+///
+/// The manifest is hand-written, because nothing in this crate writes one: [`FoldedWeights::quantise`]
+/// sets one dtype for every tensor, so a mixed artefact can only arrive as a foreign or edited
+/// file — which is exactly the case a consumer reading the bytes back as a *verification* has to
+/// catch. `mocap-cli`'s export path compares this answer against the precision it is about to
+/// write into the header, and before this an artefact whose first line said `int8` and whose
+/// remaining lines said `f32` passed that check and was labelled int8.
+#[test]
+fn a_mixed_dtype_manifest_is_refused() {
+    let manifest = "folded-weights 2 2 0\n\
+                    as-trained int8 0.5 2 first.weight\n\
+                    as-trained f32 1 2 second.weight\n";
+    // Two int8 values at scale 0.5, then two f32 values: the payload a well formed manifest of
+    // these two lines declares, so nothing but the dtypes is wrong with this artefact.
+    let mut payload = vec![2u8, 4];
+    payload.extend_from_slice(&1.0f32.to_le_bytes());
+    payload.extend_from_slice(&2.0f32.to_le_bytes());
+    let bytes = pack(&[manifest.as_bytes(), &payload]);
+
+    let w = FoldedWeights::from_bytes(&bytes).expect("a well formed manifest");
+    assert_eq!(w.tensors().len(), 2);
+    assert_eq!(w.tensors()[0].dtype, WeightDtype::Int8);
+    assert_eq!(w.tensors()[1].dtype, WeightDtype::F32);
+
+    let e = w.dtype().expect_err("the artefact mixes dtypes");
+    assert!(matches!(e, FoldError::Mismatch(_)), "{e}");
+    let text = e.to_string();
+    assert!(
+        text.contains("second.weight") && text.contains("first.weight"),
+        "the error must name the tensor that disagrees: {text}"
+    );
+    assert!(text.contains("int8") && text.contains("f32"), "{text}");
+
+    // The one consumer inside this crate refuses it for the same reason, rather than attaching
+    // activation scales to an artefact whose arithmetic is not one convention.
+    let empty = Calibration::observe(|| {}).ranges(ActStat::Peak);
+    assert!(matches!(
+        w.with_activations(&empty)
+            .expect_err("a mixed artefact is not an int8 artefact"),
+        FoldError::Mismatch(_)
+    ));
+
+    // The same two lines at one dtype answer, which is what the uniform case must still do.
+    let uniform = "folded-weights 2 2 0\n\
+                   as-trained int8 0.5 2 first.weight\n\
+                   as-trained int8 1 2 second.weight\n";
+    let good = pack(&[uniform.as_bytes(), &[2u8, 4, 1, 2]]);
+    assert_eq!(
+        FoldedWeights::from_bytes(&good)
+            .expect("a well formed manifest")
+            .dtype()
+            .expect("one dtype"),
+        WeightDtype::Int8
+    );
 }

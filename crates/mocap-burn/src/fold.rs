@@ -380,12 +380,31 @@ impl FoldedWeights {
         self.tensors.iter().filter(|t| t.role == role).count()
     }
 
-    /// The single dtype every tensor is stored in.
-    pub fn dtype(&self) -> WeightDtype {
-        self.tensors
-            .first()
-            .map(|t| t.dtype)
-            .unwrap_or(WeightDtype::F32)
+    /// The single dtype every tensor is stored in, or an error naming the first that disagrees.
+    ///
+    /// Fallible because this is the question a consumer asks *as a verification*: `mocap-cli`'s
+    /// export path reads an artefact's bytes back and compares this against the precision it is
+    /// about to write into the header, so an answer read off one tensor would let a manifest
+    /// whose first line says `int8` and whose remaining 370 lines say `f32` be labelled int8
+    /// (`BURN-9`). Nothing in this crate writes such an artefact — [`Self::quantise`] sets one
+    /// dtype for every tensor — but [`Self::from_bytes`] will read one, and a check that holds
+    /// only because of a writer's habits is not a check.
+    ///
+    /// An artefact with no tensors is [`WeightDtype::F32`], which is what an empty payload is.
+    pub fn dtype(&self) -> Result<WeightDtype, FoldError> {
+        let Some(first) = self.tensors.first() else {
+            return Ok(WeightDtype::F32);
+        };
+        match self.tensors.iter().find(|t| t.dtype != first.dtype) {
+            None => Ok(first.dtype),
+            Some(odd) => Err(FoldError::Mismatch(format!(
+                "the artefact mixes dtypes: `{}` is {} where `{}` is {}",
+                odd.path,
+                odd.dtype.as_str(),
+                first.path,
+                first.dtype.as_str()
+            ))),
+        }
     }
 
     /// Total number of parameter values, for a footprint report.
@@ -427,12 +446,14 @@ impl FoldedWeights {
     ///
     /// Refuses anything but an int8 artefact: an activation scale is the int8 convention
     /// `value = q * scale`, and carrying one beside f32 or f16 weights would describe
-    /// arithmetic the artefact does not run in.
+    /// arithmetic the artefact does not run in. An artefact whose tensors do not agree on a
+    /// dtype is refused for the same reason, by [`Self::dtype`].
     pub fn with_activations(&self, ranges: &ActivationRanges) -> Result<FoldedWeights, FoldError> {
-        if self.dtype() != WeightDtype::Int8 {
+        let dtype = self.dtype()?;
+        if dtype != WeightDtype::Int8 {
             return Err(FoldError::Activations(format!(
                 "activation ranges belong to an int8 artefact, and this one is {}",
-                self.dtype().as_str()
+                dtype.as_str()
             )));
         }
         if ranges.scales.is_empty() {

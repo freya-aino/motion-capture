@@ -5,7 +5,7 @@
 //! Swapping the DL framework only changes the `BurnTrainer` construction below.
 
 use mocap_burn::convnext::ConvNextConfig;
-use mocap_burn::fold::{FoldedWeights, Role, WeightDtype};
+use mocap_burn::fold::{ActStat, ActivationRanges, FoldedWeights, Role, WeightDtype};
 use mocap_burn::model::{BackboneSpec, BoxParam};
 use mocap_burn::trainer::{BurnTrainer, TrainerConfig};
 use mocap_core::config::Config;
@@ -78,6 +78,42 @@ pub struct RunSpec {
     /// Model layout; defaults to the legacy prototype (224x224 input).
     #[serde(default = "ModelConfig::prototype")]
     pub model: ModelConfig,
+    /// The fixed batch `mocap export --precision int8` calibrates its activation ranges on.
+    /// Absent, and an int8 Live export is refused rather than written uncalibrated
+    /// (see [`CalibrationSpec`] and [`calibration_requirement`]).
+    #[serde(default)]
+    pub calibration: Option<CalibrationSpec>,
+}
+
+/// Which images the one calibration pass of an int8 export sees.
+///
+/// **Why the run spec names it, rather than this command picking a batch.** An int8 artefact's
+/// 59 activation scales *are* a measurement of one forward pass, and which images that pass saw
+/// is not recoverable from the artefact: the manifest carries the scales, not their provenance.
+/// A default batch would make two exports of the same checkpoint differ while both read
+/// `precision = int8`, and nothing in the file would say which was which. So the batch is part
+/// of the run's own description, beside the dataset and the seed that produced the split it is
+/// drawn from, and `--precision int8` without it is a refused request rather than a silently
+/// uncalibrated artefact (`CLI-9`).
+///
+/// The batch is the **first `size` examples of the named split, in split order**, which makes it
+/// a function of the spec alone: `split_indices` is seeded by `seed`, and the loader does not
+/// shuffle. Which statistic of the pass becomes a scale is not exposed — it is
+/// [`ActStat::Peak`], [mocap-burn](../../mocap-burn/SPEC.md)'s own default, which it chose
+/// because a percentile bought nothing measurable on this model and costs a parameter that
+/// cannot be tuned without data.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationSpec {
+    /// `train` or `val`: which half of the run's own split the batch comes from.
+    #[serde(default = "default_calibration_split")]
+    pub split: String,
+    /// Images in the batch. One pass, so calibrating over more images means a larger batch.
+    pub size: usize,
+}
+
+fn default_calibration_split() -> String {
+    "val".into()
 }
 
 fn default_dataset() -> String {
@@ -376,9 +412,13 @@ pub fn export(
     let Prepared {
         spec,
         base,
+        full,
+        parts,
         mut backend,
-        ..
     } = prepare(spec_path)?;
+    // Refused before the checkpoint is loaded: a request for an artefact this spec cannot
+    // describe. The message names what to add to the spec.
+    calibration_requirement(tier, precision, spec.calibration.as_ref())?;
     let key = format!("{}/{which}.ckpt", spec.run_name);
     let store = LocalStore::new(&base.checkpoints_dir);
     let ck = Checkpoint::decode(
@@ -389,7 +429,15 @@ pub fn export(
     // Loading the state is also the one check available here that the checkpoint actually fits
     // the model this run spec describes.
     backend.load_state(&ck.state)?;
-    let (weights, fused) = payload(&backend, tier, precision)?;
+    // The calibration pass runs on the loaded checkpoint's own folded model, because the ranges
+    // describe the activations of the artefact being written and of nothing else.
+    let calibrated = match spec.calibration.as_ref() {
+        Some(cal) if calibration_is_needed(tier, precision) => {
+            Some(calibrate(&backend, &spec, &full, &parts, cal)?)
+        }
+        _ => None,
+    };
+    let (weights, fused) = payload(&backend, tier, precision, calibrated.as_ref())?;
     let size = spec.model.input_size;
     let meta = ExportMeta {
         model: spec.run_name.clone(),
@@ -418,7 +466,102 @@ pub fn export(
         if fused { "fused" } else { "unfused" },
         precision.as_str()
     );
+    match (&calibrated, &spec.calibration) {
+        (Some(ranges), Some(cal)) => println!(
+            "activations {} scale(s), calibrated on the first {} example(s) of the {} split \
+             (peak magnitude)",
+            ranges.scales().len(),
+            cal.size,
+            cal.split
+        ),
+        (None, _) => println!(
+            "activations f32: only `--mode live --precision int8` carries activation scales"
+        ),
+        (Some(_), None) => unreachable!("ranges exist only where the spec named a batch"),
+    }
     Ok(())
+}
+
+/// Whether this request's artefact carries activation scales at all.
+///
+/// Only an int8 Live artefact does: an activation scale is the int8 convention `value = q *
+/// scale`, so carrying one beside f32 or f16 weights would describe arithmetic the artefact does
+/// not run in ([mocap-burn](../../mocap-burn/SPEC.md)'s `with_activations` refuses it).
+fn calibration_is_needed(tier: Tier, precision: Precision) -> bool {
+    tier == Tier::Live && precision == Precision::Int8
+}
+
+/// Refuses an int8 Live export whose run spec names no calibration batch.
+///
+/// This is `CLI-9`'s rule, and the refusal is the point of it: the alternative is an artefact
+/// labelled `precision = int8` whose activations are f32, which is what this command wrote
+/// before. There is no fallback batch — see [`CalibrationSpec`] for why — so the message names
+/// what to add instead.
+fn calibration_requirement(
+    tier: Tier,
+    precision: Precision,
+    cal: Option<&CalibrationSpec>,
+) -> Result<(), String> {
+    if !calibration_is_needed(tier, precision) || cal.is_some() {
+        return Ok(());
+    }
+    Err(
+        "`--mode live --precision int8` needs a calibration batch, and this run spec names \
+         none. An int8 artefact's activation scales are a measurement of one forward pass, and \
+         which images that pass saw cannot be recovered from the artefact, so there is no \
+         default: an uncalibrated int8 artefact would be int8 in its weights only, with f32 \
+         activations under an int8 label. Add to the run spec:\n\n\
+         \x20   [calibration]\n\
+         \x20   split = \"val\"   # or \"train\"\n\
+         \x20   size = 8        # images in the one calibration pass\n\n\
+         or export at `--precision f16` or `--precision f32`, which carry no activation scales."
+            .into(),
+    )
+}
+
+/// Runs the one calibration pass the spec names and returns its activation ranges.
+///
+/// The batch is the first `size` examples of the named split in split order, which is a function
+/// of the run spec alone. A `size` the split cannot fill is refused rather than quietly
+/// calibrated on fewer images than the spec asked for: the batch is the measurement.
+fn calibrate(
+    backend: &BurnTrainer,
+    spec: &RunSpec,
+    full: &Preprocessed<WiderFace>,
+    parts: &[Vec<usize>],
+    cal: &CalibrationSpec,
+) -> Result<ActivationRanges, Box<dyn std::error::Error>> {
+    let indices = match cal.split.as_str() {
+        "train" => &parts[0],
+        "val" => &parts[1],
+        other => {
+            return Err(format!("unknown calibration split `{other}` (train, val)").into());
+        }
+    };
+    if cal.size == 0 {
+        return Err("a calibration batch of no images observes no activations; \
+                    `calibration.size` must be at least 1"
+            .into());
+    }
+    if cal.size > indices.len() {
+        return Err(format!(
+            "the calibration batch asks for {} example(s) and the {} split of `{}` has {}",
+            cal.size,
+            cal.split,
+            spec.dataset,
+            indices.len()
+        )
+        .into());
+    }
+    let subset = Subset::new(full, indices[..cal.size].to_vec());
+    let loader = DataLoader::new(&subset, cal.size);
+    let batch = loader
+        .epoch(0)
+        .next()
+        .ok_or("the calibration split yielded no batch")??;
+    // One pass, because a site is named by call order within the pass: two passes would name
+    // the second's sites as further sites of the first.
+    Ok(backend.calibrate(&batch.images)?.ranges(ActStat::Peak))
 }
 
 /// The payload for a tier, and whether it may be declared `fused`.
@@ -426,10 +569,15 @@ pub fn export(
 /// Live folds; Transfer round-trips the training state. The precision is honoured by
 /// construction and then verified against the bytes that were actually written, because the
 /// whole point of this seam is that `precision = int8` in a header means the payload is int8.
+///
+/// `ranges` is the calibration pass's result, and an int8 Live payload is refused without it:
+/// the artefact would be int8 in its weights only. Every other combination has none, and
+/// passing one would be refused by `with_activations`.
 fn payload(
     backend: &BurnTrainer,
     tier: Tier,
     precision: Precision,
+    ranges: Option<&ActivationRanges>,
 ) -> Result<(Vec<u8>, bool), Box<dyn std::error::Error>> {
     if tier == Tier::Transfer {
         return Ok((backend.save_state()?, false));
@@ -449,15 +597,43 @@ fn payload(
     }
     let wanted = weight_dtype(precision);
     let quantised = folded.quantise(wanted);
+    // The activations, which are the other half of int8 and the half that needs data.
+    let quantised = match (calibration_is_needed(tier, precision), ranges) {
+        (true, Some(ranges)) => quantised.with_activations(ranges)?,
+        (true, None) => {
+            return Err(
+                "an int8 Live payload needs calibrated activation ranges; without them it \
+                 would be int8 in its weights only, with f32 activations under an int8 label"
+                    .into(),
+            );
+        }
+        (false, _) => quantised,
+    };
     let bytes = quantised.into_bytes();
-    // Read back rather than trust: the header is about to assert this dtype.
+    // Read back rather than trust: the header is about to assert this dtype. `dtype()` answers
+    // for every tensor since `BURN-9`, so a payload that mixes dtypes is caught here rather
+    // than labelled by its first manifest line.
     let written = FoldedWeights::from_bytes(&bytes)?;
-    if written.dtype() != wanted {
+    let read_back = written.dtype()?;
+    if read_back != wanted {
         return Err(format!(
             "the folded payload reads back as {} but `--precision {}` was asked for; refusing \
              to write a mislabelled artefact",
-            written.dtype().as_str(),
+            read_back.as_str(),
             precision.as_str()
+        )
+        .into());
+    }
+    // And the scales reached the manifest, which is what the artefact carries them in.
+    if let Some(ranges) = ranges.filter(|_| calibration_is_needed(tier, precision))
+        && written.activations().len() != ranges.scales().len()
+    {
+        return Err(format!(
+            "the payload reads back with {} activation scale(s) and the calibration pass \
+             produced {}; refusing to write an artefact whose activations are not the ones \
+             measured",
+            written.activations().len(),
+            ranges.scales().len()
         )
         .into());
     }
@@ -579,10 +755,13 @@ mod tests {
         // `destination` reads the destination's kind off the filesystem, so the directory has
         // to exist before it is asked.
         std::fs::create_dir_all(&dir).expect("a writable temp directory");
+        let ranges = calibration_ranges(&t);
         let mut sizes = Vec::new();
         for precision in [Precision::F32, Precision::F16, Precision::Int8] {
+            // int8 carries activation scales and nothing else does, which is `CLI-9`'s rule.
+            let ranges = calibration_is_needed(Tier::Live, precision).then_some(&ranges);
             let (weights, fused) =
-                payload(&t, Tier::Live, precision).expect("the yolo backbone folds");
+                payload(&t, Tier::Live, precision, ranges).expect("the yolo backbone folds");
             assert!(fused, "{}", precision.as_str());
             let meta = live_meta(precision);
             let e = Export::new(meta.clone(), weights).expect("a valid Live artefact");
@@ -606,12 +785,130 @@ mod tests {
         assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2], "{sizes:?}");
     }
 
+    /// A stand-in for the batch a run spec names: two images of off-centre brightness, the same
+    /// fixed batch `mocap-burn`'s `fold.rs` calibrates on. The real path reads them from the
+    /// dataset's own split, which [no corpus is here to provide](../mocap-train/SPEC.md), so
+    /// what these tests assert about calibration is everything but where the images came from.
+    fn calibration_ranges(t: &BurnTrainer) -> ActivationRanges {
+        let mut r = mocap_data::rng::Rng::new(5);
+        let images = mocap_data::TensorF32::new(
+            vec![2, 3, SIZE, SIZE],
+            (0..2 * 3 * SIZE * SIZE)
+                .map(|_| 2.0 + 0.5 * r.next_f32())
+                .collect(),
+        )
+        .expect("a well formed tensor");
+        t.calibrate(&images)
+            .expect("a folded model")
+            .ranges(ActStat::Peak)
+    }
+
+    /// `CLI-9`'s acceptance criterion, the half that is about the artefact: an int8 Live payload
+    /// carries the detector's 59 activation scales, in the manifest, read back off the bytes.
+    #[test]
+    fn an_int8_live_payload_carries_its_calibrated_activation_scales() {
+        let t = trainer();
+        let ranges = calibration_ranges(&t);
+        assert_eq!(ranges.scales().len(), 59, "the detector's activation sites");
+        let (weights, fused) = payload(&t, Tier::Live, Precision::Int8, Some(&ranges))
+            .expect("a calibrated int8 payload");
+        assert!(fused);
+        let read = FoldedWeights::from_bytes(&weights).expect("the payload reads back");
+        assert_eq!(read.dtype().expect("one dtype"), WeightDtype::Int8);
+        assert_eq!(read.activations().len(), 59);
+        assert_eq!(read.activations(), ranges.scales(), "scale for scale");
+        assert!(
+            read.activations().iter().all(|a| a.scale > 0.0),
+            "a calibrated site has a positive scale"
+        );
+        // And the envelope carries it: the longer manifest is as opaque to `Export` as the rest.
+        let e = Export::new(live_meta(Precision::Int8), weights).expect("a valid Live artefact");
+        e.validate().expect("a valid artefact");
+        // Uncalibrated, the same payload is smaller by the 59 manifest lines it does not carry.
+        let (plain, _) = payload(&t, Tier::Live, Precision::F32, None).expect("an f32 payload");
+        eprintln!(
+            "CLI-9: calibrated int8 payload {} bytes with {} activation scales, against {} \
+             bytes of folded f32",
+            e.weights.len(),
+            read.activations().len(),
+            plain.len()
+        );
+    }
+
+    /// The other half, and the one the criterion puts in bold: an int8 export **refuses** rather
+    /// than writing an uncalibrated artefact, whether the batch is missing from the run spec or
+    /// the pass never ran.
+    #[test]
+    fn an_int8_live_export_refuses_rather_than_write_f32_activations() {
+        // At the request level, where the spec is known and the message can say what to add.
+        let e = calibration_requirement(Tier::Live, Precision::Int8, None)
+            .expect_err("int8 needs a batch");
+        assert!(e.contains("[calibration]"), "{e}");
+        assert!(e.contains("size ="), "{e}");
+        assert!(e.contains("f32 activations under an int8 label"), "{e}");
+        // Every other request is unaffected: only int8 Live carries activation scales.
+        let named = CalibrationSpec {
+            split: "val".into(),
+            size: 8,
+        };
+        calibration_requirement(Tier::Live, Precision::Int8, Some(&named)).expect("a named batch");
+        for (tier, precision) in [
+            (Tier::Live, Precision::F32),
+            (Tier::Live, Precision::F16),
+            (Tier::Transfer, Precision::F32),
+        ] {
+            assert!(!calibration_is_needed(tier, precision));
+            calibration_requirement(tier, precision, None).expect("no batch is needed");
+        }
+        // And at the payload level, which is the one that would write the file.
+        let t = trainer();
+        let e = payload(&t, Tier::Live, Precision::Int8, None)
+            .expect_err("an uncalibrated int8 payload")
+            .to_string();
+        assert!(e.contains("int8 in its weights only"), "{e}");
+    }
+
+    /// A run spec names its calibration batch, with `val` as the default half of the split; a
+    /// spec that names nothing parses, so the refusal above is the only thing that stops it.
+    #[test]
+    fn a_run_spec_names_its_calibration_batch() {
+        let base = "data_config = \"data.toml\"\nrun_name = \"r\"\n";
+        let spec: RunSpec = toml::from_str(base).expect("a spec without a calibration batch");
+        assert_eq!(spec.calibration, None);
+        let spec: RunSpec = toml::from_str(&format!("{base}[calibration]\nsize = 8\n"))
+            .expect("a spec naming a batch");
+        assert_eq!(
+            spec.calibration,
+            Some(CalibrationSpec {
+                split: "val".into(),
+                size: 8
+            }),
+            "the split defaults to the validation half"
+        );
+        let spec: RunSpec = toml::from_str(&format!(
+            "{base}[calibration]\nsplit = \"train\"\nsize = 2\n"
+        ))
+        .expect("a spec naming the training half");
+        assert_eq!(spec.calibration.expect("a batch").split, "train");
+        // `deny_unknown_fields` applies here too: a misspelled key is not a silent default.
+        assert!(
+            toml::from_str::<RunSpec>(&format!("{base}[calibration]\nsize = 8\nstat = \"peak\"\n"))
+                .is_err(),
+            "an unknown calibration key must be refused"
+        );
+        // A batch with no images cannot be a calibration pass.
+        assert!(
+            toml::from_str::<RunSpec>(&format!("{base}[calibration]\nsplit = \"val\"\n")).is_err(),
+            "`size` has no default: the batch is the measurement"
+        );
+    }
+
     /// Transfer is unchanged: the training state as the backend writes it, unfused and f32.
     #[test]
     fn a_transfer_payload_is_the_unfused_training_state() {
         let t = trainer();
         let (weights, fused) =
-            payload(&t, Tier::Transfer, Precision::F32).expect("the transfer payload");
+            payload(&t, Tier::Transfer, Precision::F32, None).expect("the transfer payload");
         assert!(!fused);
         assert_eq!(weights, t.save_state().expect("the training state"));
     }

@@ -9,7 +9,7 @@ Status: implemented on CPU, unvalidated · Owner: freya · Last revised: 2026-12
 - No CUDA-only dependencies. Vendor-specific backends (e.g. CUDA/ROCm) MAY be optional features for speed but are never required for correctness.
 
 ### Framework seam (decided in M1, moved to `mocap-nn`)
-The seam itself now lives in **[mocap-nn](../mocap-nn/SPEC.md)**, a neutral crate: the mapper
+The seam itself now lives in **[mocap-nn](../mocap-nn/README.md)**, a neutral crate: the mapper
 side needs the same framework for its policy networks and may not depend on an extraction crate,
 so the shared parts moved there and `tools/check_deps.py` enforces that only `mocap-nn` and
 `mocap-burn` name `burn` directly. `mocap-nn` owns `backend` (the one place `Device::flex()` and
@@ -55,7 +55,7 @@ YOLOv8-style `Detection` (in `head`); `YoloBackbone` and `ConvNextV2` (in `backb
 and a gradient-flow assertion for all of them are in `tests/layers.rs`.
 
 **Not here.** The `VQVAE` for the motion/latent prior belongs in
-[mocap-nn](../mocap-nn/SPEC.md), which already lists it as planned. The prior is consumed by the
+[mocap-nn](../mocap-nn/README.md), which already lists it as planned. The prior is consumed by the
 mapper side (`mocap-rl`/`mocap-style` in the roadmap's port table), and the
 [dependency rule](../../docs/architecture.md) forbids the mapper from depending on an extraction
 crate — which is exactly why the framework seam moved out of here in the first place. Nothing in
@@ -115,6 +115,17 @@ A calibrated int8 artefact carries one more thing beside those tensors: an `Acti
 activation site, which is a tensor the artefact does not hold and so has a site name rather than
 a module path.
 
+**`dtype()` answers for the whole artefact**, not for its first tensor: every tensor agreeing, or
+an error naming the first that disagrees and the tensor it disagrees with. Fallible because this
+is the question a consumer asks *as a verification* — `mocap-cli`'s export path reads the payload
+back and compares this against the precision it is about to write into the header — and an answer
+read off one tensor let a manifest whose first line said `int8` and whose remaining 370 lines said
+`f32` pass that check and be labelled int8 (`BURN-9`). Nothing here writes such an artefact:
+`quantise` sets one dtype for every tensor, and that is exactly why the check could not be left
+resting on a writer's habits. `from_bytes` will read one, so `a_mixed_dtype_manifest_is_refused`
+hand-writes the two-tensor manifest no writer produces and asserts that it reads, that `dtype()`
+names `second.weight`, and that `with_activations` refuses it for the same reason.
+
 **Framing.** `mocap_nn::checkpoint`'s `pack`/`unpack`, two sections, no second format invented:
 a text manifest then the payload. Line one is
 `folded-weights <version> <tensor count> <activation count>`; the next `<tensor count>` lines are
@@ -165,7 +176,7 @@ statistic — which is what lets the statistics below be compared on identical d
 pass, because a site is named by call order within the pass. It is deterministic on a fixed batch
 (`the_calibration_pass_is_deterministic_on_a_fixed_batch` calibrates twice and compares).
 
-**Where the sites are.** The hook is `mocap_nn::quant::act`, which [mocap-nn](../mocap-nn/SPEC.md)
+**Where the sites are.** The hook is `mocap_nn::quant::act`, which [mocap-nn](../mocap-nn/README.md)
 owns because `ConvBlock` and `AttentionBlock` live there; outside a calibrating or quantising
 context it returns its argument, so training and f32 inference are untouched. A site is where a
 tensor **leaves a block**: the detector's input image, the output of every `ConvBlock`, the output
@@ -214,10 +225,11 @@ because **this crate has no int8 convolution**: `flex` computes in f32, so what 
 is int8 storage with f32 arithmetic over int8-representable values. A true int8 kernel differs
 from that only in accumulation precision, but *how much* it differs, and the speed and memory a
 Live tier would gain from it, are unmeasured and need a GPU or an engine — `BURN-7` holds that,
-and no number is invented for it here. Nothing else about the Live tier changes: `mocap export`
-still writes an int8 artefact without calibrating it, so the artefact the CLI emits today has f32
-activations; wiring the pass into the exporter, which needs a batch from the run's own data, is
-`BURN-8`.
+and no number is invented for it here. The exporter has since caught up: `mocap export --mode
+live --precision int8` runs this pass over a batch its run spec names and writes the 59 scales
+into the artefact, and refuses rather than writing an uncalibrated one
+([mocap-cli](../mocap-cli/SPEC.md)'s `CLI-9`, which is where the question of *which* batch
+belonged).
 
 **What this did not unblock on its own, and what has since closed.** This payload alone did not
 close D11. `Export::validate` accepts a Live artefact built from it
@@ -373,8 +385,9 @@ because most of them need a device and a trained-for-a-few-steps model:
   unfolded one, the byte round trip, the f16/int8 deviations, that folding the training
   module bakes different numbers, and activation quantisation: that the calibration pass visits
   all 59 sites once, that it is deterministic on a fixed batch, the four statistics' deviations
-  and their ordering, the calibrated byte round trip, and that an artefact and a model which
-  disagree on the sites are refused. Around ten seconds, up from a second and a half: the
+  and their ordering, the calibrated byte round trip, that an artefact and a model which
+  disagree on the sites are refused, and `a_mixed_dtype_manifest_is_refused`, which hand-writes
+  the mixed manifest no writer here produces. Around ten seconds, up from a second and a half: the
   calibration passes and the int8 runs are the rest of it, and the activation hook copies every
   activation to a `Vec<f32>`.
   `mocap_nn::quant`'s own tests cover the mechanism: site naming, that a site outside a context
@@ -392,7 +405,6 @@ criterion is asserted by a test, not when the code exists.
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `BURN-9` | **`FoldedWeights::dtype()` answers from the first tensor only, and a consumer uses it as a verification.** `mocap-cli`'s `payload()` (`crates/mocap-cli/src/train.rs`) calls it to check an artefact's precision by reading the bytes back rather than trusting the header — but a manifest whose first line says `int8` and whose remaining 370 tensors say `f32` passes that check and is labelled int8. Not reachable from this crate's writers, which set one dtype for every tensor, so the check is weaker than its comment claims rather than wrong today. Found by `BURN-1`. | `dtype()` either answers for the whole artefact — every tensor agreeing, or an error naming the first that does not — or it is renamed to say it reports one tensor's and `payload()` stops treating it as a verification. A mixed-dtype manifest, hand-written in the test, is asserted to be refused. | — | P3 |
 | `BURN-7` | **A real int8 kernel.** Activation ranges are applied as int8 storage with f32 arithmetic, because `flex` has no int8 convolution: the deviation of a true int8 kernel (which differs only in accumulation precision) and the speed and memory a Live tier would gain are unmeasured. | An int8 convolution path runs the folded model on `wgpu` or in an engine, and its deviation from the f32 folded model and its footprint are measured beside the figures `Inference` records. | GPU / engine | P4 |
 | `BURN-5` | **The heads M2 needs**: RTMDet-Ins-style segmentation, RTMW-style keypoint (coordinate classification) and Multi-HMR-style SMPL-X. Only the face-box detector exists. | Each head's shapes match the `mocap-vision` config that declares it and the `mocap-core` topology it claims to emit; each overfits a synthetic batch, which is the only correctness claim available without data. | — | P3/P4 |
 | `BURN-4` | **ViT support**: attention over large token counts, positional embeddings, the inference path the DINOv3 candidates need. | A ViT block runs on `flex` with shapes matching the candidate config; measurement waits on a GPU. | GPU (for measurement) | P4 |
