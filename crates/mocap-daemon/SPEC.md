@@ -489,15 +489,19 @@ as the baseline. `CLI-3` was therefore right not to use `RetargetStage` — a ba
 **No real character has ever been driven.** The targets in the tests are the Canonical Rig's own
 bone list at different proportions under a different name — foreign enough that the effector
 re-solve does real work and the identity case is excluded, which is asserted, but not an imported
-armature. **Nothing in the workspace imports an armature** (`IO-6`), so there is no rigged
-character from a DCC tool anywhere in this evidence, and no engine or DCC has consumed a
+armature. `IO-6` has since made one importable — a BVH hierarchy becomes a `Rig` and `mocap
+bake --target` accepts it — but **no imported armature has ever reached a session**: the route is
+the CLI's, and `SessionOptions::target` is still a diff against the Canonical Rig, so there is no
+rigged character from a DCC tool anywhere in *this* evidence, and no engine or DCC has consumed a
 retargeted session (*The streamed feed*'s own disclaimer applies unchanged). The retarget
 profiles are Live versus Transfer *option sets*: that they differ is asserted, that the Live one
 is good enough for a game character is not. And a *session-named* character is the same kind of
 character: a description a client could send today describes a renamed, reproportioned Canonical
-Rig, because `TargetCharacter` is a diff against that rig and nothing imports an armature. So
-"a session can name the character it drives" is now true, and "an imported character has been
-driven" is still false.
+Rig, because `TargetCharacter` is a diff against that rig — and that is now the whole of the
+limit, rather than the absence of an importer: `IO-6` imports a BVH armature and a *bake* drives
+one, but nothing carries an armature over the socket. So "a session can name the character it
+drives" is true, "an imported character has been driven" is true of a bake, and "an imported
+character has been driven *by a session*" is still false.
 
 A session driving a character — however it was named — now gets the post-processing pass as well,
 on the Canonical Rig before the retarget. What it does **not** get is a physically aligned pose
@@ -615,6 +619,26 @@ character names a skeleton that daemon does not hold and is refused rather than 
 canonical rig under its character's name. `capability::ADDITIVE` is unchanged, so the pairing
 test is unchanged.
 
+**The rest geometry is joined here (`CORE-12`).** `RigJoint::rest` is
+`{ head, tail, parent }` — rig space, metres — and the daemon fills it for the same reason it
+converts the group: `mocap-core` names no workspace crate, so it declares the shape and cannot
+reach `mocap_rig::rig::Joint`'s rest pose. `head` is the rig's `rest_head`, `tail` is
+`rest_head + rest_rotation * (0, length, 0)` — **the one place that derivation is written for the
+protocol**, and it matches `mocap_rig::kinematics::WorldPose::tail` rather than restating it
+differently — and `parent` is the rig's own index, which already indexes the joint list being
+described. A profile's absent bone is therefore not a hole in the answer: `Rig::with_profile`
+reparents its children to the nearest kept ancestor before a describe ever sees the rig, so 53
+joints carry 53 valid parents and nothing points past the end.
+
+Why it had to come from here at all: a client cannot ship a copy of the rest pose, because a
+session's character may be 53 joints or its own (`CORE-10`, `RIG-5`) and a shipped 55-joint rest
+would be wrong for exactly the characters a fit exists for. `describe_rig_is_advertised_and_answered_over_the_socket`
+checks all 55 joints' heads, parents and lengths against the rig the daemon holds;
+`a_client_fits_proportions_from_two_rig_descriptions_and_nothing_else` describes the daemon's rig
+and a character whose leg group is `1.25` with both leg bones renamed, and recovers `1.25` from
+the two descriptions' summed leg chains — a proportion fit computed over the socket from the
+reply alone, which is the measurement `ADD-2` could not take.
+
 **Two spellings name the rig and both answer.** `PoseFrame.skeleton_id` carries the *topology* id
 (`topology::CANONICAL_BODY`), which is what a client reads off a pose; the rig's own `name` is what
 a rig description file calls it. The reply echoes the id that was asked for, so a client can key
@@ -629,16 +653,20 @@ the real `mocap serve` — including the 53-joint toe-less answer reached throug
 rather than simulated; `ADD-9` then made bone matching follow a described rig's joints. What is
 still unconsumed is narrower: the addon's own UI maps bones against the canonical name list, so
 a connected session's rig is not yet what the panel, the applier or the bake writer index by. The character a session can be given is still a renamed, reproportioned Canonical
-Rig, because **nothing in the workspace imports an armature** (`IO-6`), so "a client reads back
-the layout of the character it configured" does not mean an imported character has been
-described, let alone driven. `a_client_that_supplied_a_character_reads_back_its_joints_and_groups`
-is the assertion, over a real socket, including the 53-joint toe-less case; a daemon-wide
-character (`DaemonConfig::retarget_onto`) still describes as the canonical rig.
+Rig, because `SessionOptions::target` carries a diff and nothing carries an armature over the
+socket (`IO-6` imports one, and only the CLI's bake path reads it), so "a client reads back the
+layout of the character it configured" does not mean an imported character has been described to
+a session, let alone driven by one. `a_client_that_supplied_a_character_reads_back_its_joints_and_groups`
+is the assertion, over a real socket, including the 53-joint toe-less case and its rest
+geometry; a daemon-wide character (`DaemonConfig::retarget_onto`) still describes as the
+canonical rig. **A fit has been computed over a socket and never in Blender**: the proportion
+test above measures two descriptions this daemon produced, which is the protocol half of
+`CORE-12`; fitting a real armature to one is `ADD-2`'s half and has not happened.
 
 ### What the 2026-12-07 changes leave untrue
 
-`CORE-10`, `CORE-11`, `DMN-11`, `DMN-12`, `DMN-13` and `DMN-14` are protocol surface and daemon
-behaviour, each tested. None of them moves the things this spec has been saying all along, and
+`CORE-10`, `CORE-11`, `CORE-12`, `DMN-11`, `DMN-12`, `DMN-13` and `DMN-14` are protocol surface
+and daemon behaviour, each tested. None of them moves the things this spec has been saying all along, and
 they are worth restating plainly rather than letting six landed items read as progress towards
 them:
 

@@ -266,6 +266,8 @@ only ever sent in answer to a `Bake` carrying `reduce`, which an older client ca
 `Command::DescribeRig { skeleton_id }` is answered with `Reply::Rig(RigDescription)`:
 `{ skeleton_id, joints: Vec<RigJoint { name, group: JointGroup }>, face_set: Option<String> }`.
 Joints are in topology order, so index `i` is `pose.rotations[i]` and `Curve::Bone(i)`.
+(`RigJoint` has since gained `rest` — `CORE-12` below — so this is the shape as of this item, not
+the current one.)
 
 A client gets `PoseFrame.skeleton_id` and no joint groups, so any client needing the layer
 partition — which the addon's bake does — carries its own copy of the Canonical Rig's grouping
@@ -316,9 +318,12 @@ finds out whether the description it sent was understood at all.
 already defined and `mocap bake --target` reads — `schema: u32`, `name`, `drop`, `insert
 {name, above}`, `proportions {scale, group}`, `names`, `mapping` — moved here so a client over
 the socket and the CLI on the command line send **one shape** rather than two definitions of one
-shape. It is a *description* and not an armature because nothing in the workspace imports an
-armature (`IO-6`): `Rig::from_toml` accepts only the canonical bone list, in order. That bounds
-what a session can be handed today, and it is stated rather than hidden.
+shape. It is a *description* and not an armature, which was originally because nothing could
+import one. `IO-6` has changed that half: `Rig::from_armature` builds a rig from a BVH hierarchy
+and `mocap bake --target` accepts it. What has **not** changed is this field — carrying an
+armature over the socket, by path or inline, is a protocol addition nobody has made — so a
+session is still handed a diff against the Canonical Rig, and that bound is stated rather than
+hidden.
 
 Why it was needed: `DMN-8` made a daemon able to drive a character, but through
 `DaemonConfig::retarget_onto` — an in-process Rust hook, **per daemon**, so every session a
@@ -391,7 +396,99 @@ character that drops `toe_l`/`toe_r` describes as **53** joints from the same ri
 otherwise 55 (`RIG-5`), asserted over a real socket in `mocap-daemon` as the character a client
 supplied rather than as a profile the daemon happened to hold.
 
-### What still does not happen
+## `CORE-12`: the described rig carries its rest geometry
+
+`RigJoint` gains `rest: Option<RestBone>` (`#[serde(default)]`), where `RestBone` is
+`{ head: Vec3, tail: Vec3, parent: Option<usize> }` — rig space, right-handed, Y-up, metres, this
+crate's conventions — and `RestBone::length()` derives the scalar once, here.
+`RigDescription::has_rest_geometry()` is the one question a client asks before fitting: a
+non-empty joint list, every joint of which carries geometry.
+
+Why it was needed: `ADD-2`'s proportion fit had nothing to fit *to*. The addon can measure the
+character (`armature.data.bones` carries head, tail and length) and `Reply::Rig` answered with
+names and groups, so the one side of the comparison the client cannot measure for itself was
+missing. Shipping a copy of `rest_pose.toml` in the extension was rejected in writing: a
+session's character may be 53 joints or its own (`CORE-10`, `RIG-5`), so a shipped 55-joint rest
+is wrong for exactly the characters a fit exists for, and it would re-create the mirror `ADD-8`
+deleted. **The geometry has to travel**, because only the describing side knows which rig it is
+describing.
+
+**What "a position" is, decided rather than left to the reader.** A fit compares *lengths* and
+*spans*, so three things travel per joint and the field set is the answer to "what does a
+proportion fit actually need", not "what does a rig have":
+
+- **`head` and `tail`, not head and length.** They are the same information plus the bone's
+  direction, and they are exactly what the fitting side already has — Blender's `bones[i].head`,
+  `.tail`, `.length` in the armature's own space — so the client compares like with like and
+  reconstructs nothing. Head alone would *not* do: a bone's tail is not its child's head wherever
+  the chain has a gap, so a length read off neighbouring heads is wrong precisely where the rig
+  is interesting (`a_rest_bone_derives_its_length_and_a_gap_in_the_chain_is_not_a_length` pins
+  the pelvis-to-thigh case, where the two heads are 12 cm apart and the thigh is 45 cm long). The
+  length is derived here for the same reason `CameraView::horizontal_fov` is: every consumer
+  wants the same scalar and two derivations are two chances to disagree.
+- **`parent`, as an index into the same `joints` list.** A fit is per chain and per group, and a
+  client cannot recover the chains from names: `CORE-10` lets a character rename every bone and
+  `RIG-5`'s profiles renumber what is left. `None` is the root, not "unknown". The index being
+  *this list's* is the whole point — a client reading one never has to know a canonical numbering
+  — and it is what makes the toe-less case ordinary rather than special: the rig reparents an
+  absent bone's children to the nearest kept ancestor before the description is built, so 53
+  joints are 53 valid parents and nothing points past the end.
+- **No rest rotation, and no absolute scale beside the geometry.** A quaternion per joint is the
+  input to a *retarget*, not to a fit; the bone direction `tail - head` already carries what a
+  fit reads, and a field nobody consumes is the field this item refuses to add. If a consumer
+  ever needs the full rest frame, that is another additive field with its own reason. Likewise no
+  separate height or scale number: it is `head[1]` of whichever joint the consumer calls the hip,
+  and publishing a second definition of "how tall" is how two sides come to disagree.
+
+**Parent-relative offsets were rejected.** A span is a difference of two absolute positions, so a
+client handed offsets would have to run FK over the rest rotations to recover one — which means
+shipping the rotations too, to answer a question absolute heads answer directly.
+
+**Rig space, not world and not the character's own units.** The rig's rest pose is its object
+space with the root where the rest pose puts it, in metres, which is what `mocap-rig` holds and
+what the conventions above require of every other position in this crate. A client whose scene is
+Z-up converts at the edge, the way the addon already converts poses.
+
+**Per joint rather than one geometry array beside `joints`.** The description's invariant stays
+structural — a joint carries its own geometry or does not — where a parallel `Vec` would add a
+length that can disagree with `joints` and a new failure mode to go with it. The all-or-nothing
+promise lives in `has_rest_geometry()` instead of in a shape nobody can violate, and is what the
+describing side actually does: it reads a rig, so it has every joint's geometry or it predates the
+field and has none.
+
+**The join is the daemon's, because this crate names no workspace crate.** `tools/check_deps.py`
+keeps `mocap-core` NEUTRAL, so it declares `RestBone`'s shape and cannot reach
+`mocap_rig::rig::Joint` — exactly the split `CORE-8` made for `JointGroup`. `describe_rig` in
+`mocap-daemon` fills it: `head` is the rig's `rest_head`, `tail` is
+`rest_head + rest_rotation * (0, length, 0)` (the one place that derivation is written for the
+protocol, matching `WorldPose::tail`), and `parent` is the rig's own index.
+
+**Version impact: minor, and no new capability.** An additive `#[serde(default)]` field on a reply
+that already exists, tested in both directions rather than claimed:
+`rest_geometry_is_ignorable_by_a_peer_that_does_not_know_it` decodes a geometry-carrying
+description into a client's earlier `{name, group}` joints — bare and inside `Reply::Rig` — and
+`a_rig_description_from_a_peer_predating_the_rest_geometry_decodes_with_none` decodes an older
+daemon's answer as "no geometry" rather than as a rig at the origin, with `has_rest_geometry()`
+false so a client declines to fit instead of fitting to zeros. `capability::ADDITIVE` is
+unchanged at `bake_reduce` and `describe_rig`: a field needs no gate, and `describe_rig` already
+gates the command.
+
+**The length is still not a constant**, and the geometry is asserted on both profiles over a real
+socket in `mocap-daemon`, not simulated: `describe_rig_is_advertised_and_answered_over_the_socket`
+checks all **55** joints' heads, parents and lengths against the rig the daemon holds, and
+`a_client_that_supplied_a_character_reads_back_its_joints_and_groups` checks the **53**-joint
+toe-less character a client supplied — every parent index inside the 53, the root naming none.
+
+**A fit is now computable, and is computed.**
+`a_client_fits_proportions_from_two_rig_descriptions_and_nothing_else` describes the daemon's rig
+and a character whose leg group is `1.25` with both leg bones renamed, and recovers `1.25` from
+the summed leg-chain lengths of the two descriptions — reading no name it knew in advance and
+holding no copy of the rig. It also walks thigh → shin by `parent` and checks the knee is one
+point (head meets tail within 1e-5 m), which is why a chain length is a sum. That is the
+measurement `ADD-2` could not take; what remains for `ADD-2` is doing it against a real armature
+in Blender, and it is filed there.
+
+## What still does not happen
 
 Each of these is a type and a test; the work that makes it *do* something is in another crate,
 and for two of them the daemon half has now landed while the client half has not:
@@ -413,14 +510,17 @@ and for two of them the daemon half has now landed while the client half has not
   that character's joints and groups back. **A client has now read one**: `ADD-8` deleted
   `clip.py`'s mirror of the Canonical Rig's grouping in favour of `Reply::Rig`, proved against
   the real `mocap serve` rather than a mock, and `ADD-9` made the addon's bone matching follow a
-  described rig's joints instead of its own name list. What the description still does not carry
-  is geometry — it is names and groups — so proportion fit remains blocked for want of rest
-  measurements, and the addon's *UI* still maps bones against the canonical list rather than the
-  session's rig.
+  described rig's joints instead of its own name list. The description now also carries the rest
+  **geometry** (`CORE-12`), so a proportion fit is computable from the reply alone and is
+  computed over a socket here; what has not happened is a fit against a real armature in
+  Blender, which is `ADD-2`'s half. The addon's *UI* still maps bones against the canonical list
+  rather than the session's rig.
 - **`CORE-10`**: a session can be given a character and its poses are that character's
-  (`DMN-12`), but no **imported** character has ever been driven — the characters are the
-  canonical bone list renamed and reproportioned, because nothing imports an armature (`IO-6`) —
-  and no engine or DCC has consumed the result.
+  (`DMN-12`), but no imported character has ever been driven **by a session** — the characters a
+  session can be handed are the canonical bone list renamed and reproportioned, because this
+  field is a diff and nothing carries an armature over the socket. `IO-6` imports a BVH armature
+  and `mocap bake --target` drives one, so the gap is now the protocol's rather than the
+  importer's — and no engine or DCC has consumed the result either way.
 
 No camera-staged or reduced output has been looked at by anyone, and no rig-described output has
 been consumed by a client.
@@ -580,16 +680,38 @@ follows the state back. If that round trip ever becomes frequent rather than not
 change is the one in `tools/check_docs.py`, not the name of this file.
 
 **An empty registry here never meant the protocol does everything it describes.** `CORE-6`,
-`CORE-7`, `CORE-8`, `CORE-10` and `CORE-11` are each a type and a test in this crate, and for
-several of them the work that makes the field *do* something lives in another crate — see "What
-still does not happen" above, which is the honest list. Those remainders are filed in the
-registries of the crates that owe them, not here, because this crate has done its part: the field
-exists, it travels, and a consumer that ignores it is the one in deficit. `CORE-12` is different:
-it is a field this crate does **not** have.
+`CORE-7`, `CORE-8`, `CORE-10`, `CORE-11` and now `CORE-12` are each a type and a test in this
+crate, and for several of them the work that makes the field *do* something lives in another
+crate — see "What still does not happen" above, which is the honest list. Those remainders are
+filed in the registries of the crates that owe them, not here, because this crate has done its
+part: the field exists, it travels, and a consumer that ignores it is the one in deficit.
+`CORE-12` was the one item of a different kind — a field this crate did **not** have — and it has
+it now, so the distinction has closed rather than been argued away.
+
+**The registry is empty: nothing is outstanding in this crate.** `CORE-12` landed as
+`RigJoint::rest` with the geometry asserted on both profiles over a real socket and a proportion
+fit computed from two descriptions (see "`CORE-12`: the described rig carries its rest geometry").
+What is left of its acceptance criterion is the client half — a fit against a real armature in
+Blender — which is filed as `ADD-2` in [the addon's spec](../../addons/blender/SPEC.md), the
+registry that owes it.
+
+**The rename back to `README.md` was queued and then did not happen, which is worth recording.**
+`CORE-12` landing emptied this registry, and by the rule above that makes the file a `README.md`
+— the second such crossing in a day, after `ADD-2` filed `CORE-12` against a crate that had just
+become a README. Before the rename was made, `IO-6` landed an armature importer and the seam it
+could not cross turned out to be *this* field: `CORE-13` is now filed, the registry is not empty,
+and the name stands.
+
+So the churn resolved itself rather than being resolved. That is luck, not a working rule, and
+the lesson is kept here deliberately: the useful question about a crate's documentation is whether
+it describes a working crate, which does not change when one item is filed against it for an
+afternoon. If this boundary is crossed again, the thing to change is the rule in
+`tools/check_docs.py` — let a `README.md` carry a registry, so the name says "documented" rather
+than "nothing outstanding" — and not the name of this file.
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `CORE-12` | **`Reply::Rig` carries no geometry, so no client can fit anything to the rig it describes.** `RigDescription` is `skeleton_id`, a `{name, group}` per joint and `face_set`; `RigJoint` has no position, no length and no parent index. Found by `ADD-2`, whose proportion fit needs the Canonical Rig's rest measurements and cannot get them: the Blender addon can measure the *character* (`armature.data.bones` carries head, tail and length) but has nothing to fit it *to*, and the alternative of shipping a copy of `rest_pose.toml` in the extension was rejected because a session's character may be 53 joints or its own (`CORE-10`, `RIG-5`), so a shipped 55-joint rest would be wrong for exactly the characters a fit exists for — and it would re-create the mirror `ADD-8` deleted. The same absence blocks anything else that needs to reason about the described rig's shape rather than its names. | A position per `RigJoint`, additive and `#[serde(default)]` so an older client ignores it and an older daemon's answer still decodes, asserted over the wire on both the 55-joint and the 53-joint toe-less profile; and a client fits a character to it (`ADD-2`). | — | P3 |
+| `CORE-13` | **An imported armature cannot reach a session.** `SessionOptions::target` is a `TargetCharacter` — a *diff* against the Canonical Rig — and `IO-6` has made an armature importable on the other side of that seam: `mocap_rig::Rig::from_armature` builds a rig from a BVH hierarchy and `mocap bake --target` drives one, with 55 of 55 bones driven on a Mixamo-renamed hierarchy. Nothing carries an armature over the socket, so the limit is now this field's rather than the importer's absence, and a character whose differences the diff format cannot express can be baked but not streamed. | A session is handed an armature — by path, or inline — and drives it, asserted over the socket on the same imported hierarchy `mocap-cli` bakes; the conformance refusal still carries its report. Whether a path or an inline armature is itself the open question: a path assumes the daemon shares a filesystem with the client, which no other part of this protocol assumes. | `IO-6` (landed) | P4 |
 
 ## Open questions
 None. The three that stood here since the founding are answered in the body above: the wire

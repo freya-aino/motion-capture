@@ -89,7 +89,8 @@ fn camera_staged(opts: &SessionOptions, rig: &Rig) -> Stages {
 
 /// A character the retargeting factory can drive: the canonical bone list at 1.4x, under its
 /// own name, which is a foreign skeleton as far as `mocap-retarget` is concerned (different
-/// segment lengths) without being an imported armature — nothing in the workspace imports one.
+/// segment lengths) without being an imported armature — `IO-6` imports one, but nothing
+/// carries an armature over the socket, so no session has ever been handed one.
 fn tall_target() -> TargetRig {
     let canonical = Rig::canonical();
     let mut rig = canonical.with_proportions(&mocap_rig::rig::Proportions {

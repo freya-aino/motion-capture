@@ -39,9 +39,13 @@ bones with one name, a ratio that is not a size, and a group that is not a bone 
 `RetargetError::Invalid`, and a character that does not conform is `NotConformant`, whose message
 *is* the conformance report.
 
-**It is a description and not an armature**, because nothing in the workspace imports an armature
-(`IO-6`): a character whose differences this format cannot express cannot be driven today. That
-bound is the item's, not the builder's.
+**`build` takes a description, not an armature.** That was once because nothing could import
+one; `IO-6` has changed it — `mocap_rig::Rig::from_armature` builds a rig from a BVH hierarchy and
+`mocap bake --target` drives it, arriving here as a `TargetRig` built from that `Rig` rather than
+through this function. What is still true of *this* path is that a character whose differences the
+description format cannot express cannot be driven through it, and that `SessionOptions::target`
+carries only the description, so a session cannot be handed an armature at all. That bound is the
+protocol's, not the builder's.
 
 **`IO-5` is fixed in `mocap-rig`, and the workarounds here are gone** (`RET-10`). The defect was
 that `Rig::by_name` is private and `Rig::from_toml` the only thing that filled it, so a rig whose

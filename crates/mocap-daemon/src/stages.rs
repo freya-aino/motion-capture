@@ -964,8 +964,8 @@ mod tests {
     /// A character that is genuinely foreign to the Canonical Rig, built out of public API
     /// only: the canonical bone list at different proportions, under its own name.
     ///
-    /// It is not an imported armature — nothing in the workspace imports one (`IO-6`,
-    /// `mocap-cli`'s `CLI-3`), and `mocap-retarget`'s own fixture is `#[cfg(test)]` — but it is
+    /// It is not an imported armature — `IO-6` imports one, but only the CLI's bake path reads
+    /// it and nothing carries one over the socket — but it is
     /// not the identity case either: different segment lengths mean the effector re-solve has
     /// real work, which the first assertion below checks rather than assumes.
     fn scaled_target(name: &str, scale: f32) -> TargetRig {

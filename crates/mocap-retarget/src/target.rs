@@ -192,9 +192,10 @@ pub const SCHEMA: u32 = mocap_core::protocol::TARGET_SCHEMA;
 /// description that does not conform is refused with [`RetargetError::NotConformant`], whose
 /// message *is* the conformance report ([`crate::conformance`]).
 ///
-/// It is a description and not an armature because **nothing in the workspace imports an
-/// armature** (`IO-6`): a character whose differences this format cannot express cannot be
-/// driven yet, and that bound is stated rather than hidden.
+/// It takes a description and not an armature. `IO-6` imports one — `Rig::from_armature` — and
+/// such a rig reaches a `TargetRig` without passing through here; what this function bounds is
+/// the *described* route, where a character whose differences the format cannot express cannot be
+/// driven. `SessionOptions::target` carries only a description, so that bound is a session's too.
 pub fn build(desc: &TargetCharacter) -> Result<TargetRig, RetargetError> {
     if desc.schema != SCHEMA {
         return Err(RetargetError::Invalid(format!(
@@ -522,8 +523,9 @@ mod tests {
     /// (`upper_chest` and both toes) and different proportions (0.85x arms, 1.15x legs).
     ///
     /// The same character `mocap-cli`'s `--target` fixture describes in TOML, built here as the
-    /// protocol value it decodes to. No armature a real tool wrote has been through this path
-    /// (`IO-6`).
+    /// protocol value it decodes to. Still no armature a real tool wrote: `IO-6` imports a BVH
+    /// hierarchy, and `mocap-cli`'s own `a_take_bakes_onto_an_imported_armature` drives one, but
+    /// that route does not pass through this function.
     fn foreign_character() -> TargetCharacter {
         TargetCharacter {
             drop: vec!["upper_chest".into(), "toe_l".into(), "toe_r".into()],
