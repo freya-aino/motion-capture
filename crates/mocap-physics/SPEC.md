@@ -18,7 +18,7 @@ The crate now holds the body description, the built body, the state and action t
 - `state`: `BodyState` is a pose plus velocities and a clock, converting to and from a pose by copying. An `Action` is one `(swing x, swing z, twist)` triple per actuated joint normalised to `[-1, 1]` of the joint's **hard** limit, which makes the action space a bounded box and a target outside the limits unrepresentable. `±1` is the furthest **attainable** coordinate in that direction, not the raw bound — the two differ at the shoulders, and `PHY-8` below is why.
 - `actuator`: `pd_torque` is `kp * error - kd * velocity` saturated at the torque limit, the error being the shortest-arc rotation vector of `target * current^-1`.
 - `grounding`: **the** definition of *grounded*, for the whole workspace (DEC-1, `PHY-1`). A body stands on its collision shapes, not on its skeleton, so grounded means **sphere-grounded**: `ground_offset(body, pose, ground_y) -> f32` is the translation along +Y that puts the lowest point of the lowest collision shape exactly on the plane, and `ground(body, pose, ground_y)` applies it and returns what it applied. `ground_offset_world` (for a `WorldPose`) is the primitive and `ground_offset_state` the `BodyState` form. `metrics::penetration_depth` is now that offset clamped at zero — a pose penetrates the ground by exactly as much as grounding it would have to lift it — and `KinematicBackend::resolve_ground` lifts by the same number, so the metric, the backend and both consumers read one function. No consumer may carry its own: `mocap-rl` carried two (`clips::ground` on the rig's lowest joint, `clips::ground_to_body` on the spheres) and they are deleted; `mocap-retarget` never had one and now asserts that its three fixture bodies ground to exactly the offset this function returns.
-- `metrics`: foot skate, ground penetration depth, self-penetration, signed support-polygon margin, fall detection, plus centre of pressure, root tilt and limit excess. These are the terms the RL reward and the retargeter's quality gate will be written in, so they live here rather than in either consumer. `self_penetration` is the body against itself over the same `Shape::contact_spheres` stand-ins `penetration_depth` measures the ground with, so the two numbers are commensurable; `collidable_pairs` decides which link pairs it measures by excluding the pairs that already overlap in the rest pose, which is what makes the rest pose read zero (adjacency is not the criterion: 42 of the 51 parent/child pairs overlap at rest and are excluded, 9 do not and stay measurable). Measured maximum over an in-limit random sweep (200 poses, each joint within 30 % of its hard limit): **0.13422 m**, all of it the two sides' thigh and shin capsules. That is a measurement, not a bound — the sweep is a test, so the figure moves by failing — and `RIG-8` measured how much of a sample it is: over the **whole** hard box the same measure reads **0.17220 m**, carried by `upper_chest x thigh_r` rather than by the legs. `PHY-2` settled what produces the leg figure (the hips' ±45° adduction limit, not the collision shapes, which stay); `RIG-8` settled that **no limit box removes it** and that `self_penetration` is a **comparative** measure — "no worse than" is a property it carries, "below *x*" is not. `RET-6` has since deleted `mocap-retarget`'s local copy; measured on the same derived body the two read **bit-identically** (difference 0e0 over 205 measurements), so the 1.5e-8 residue recorded above came from the two crates *building* the body differently, not from the metric.13576 m against the 0.136 m it records, over 1263 collidable pairs.
+- `metrics`: foot skate, ground penetration depth, self-penetration, signed support-polygon margin, fall detection, plus centre of pressure, root tilt and limit excess. These are the terms the RL reward and the retargeter's quality gate will be written in, so they live here rather than in either consumer. `self_penetration` is the body against itself over the same `Shape::contact_spheres` stand-ins `penetration_depth` measures the ground with, so the two numbers are commensurable; `collidable_pairs` decides which link pairs it measures by excluding the pairs that already overlap in the rest pose, which is what makes the rest pose read zero (adjacency is not the criterion: 42 of the 51 parent/child pairs overlap at rest and are excluded, 9 do not and stay measurable). Measured maximum over an in-limit random sweep (200 poses, each joint within 30 % of its hard limit): **0.13422 m**, all of it the two sides' thigh and shin capsules. That is a measurement, not a bound — the sweep is a test, so the figure moves by failing — and `RIG-8` measured how much of a sample it is: over the **whole** hard box the same measure reads **0.17220 m**, carried by `upper_chest x thigh_r` rather than by the legs. `PHY-2` settled what produces the leg figure (the hips' ±45° adduction limit, not the collision shapes, which stay); `RIG-8` settled that **no limit box removes it** and that `self_penetration` is a **comparative** measure — "no worse than" is a property it carries, "below *x*" is not. `RET-6` has since deleted `mocap-retarget`'s local copy; measured on the same derived body the two read **bit-identically** (difference 0e0 over 205 measurements), so the 1.5e-8 residue recorded above came from the two crates *building* the body differently, not from the metric. The retargeter's own fixture body, reproduced here by `the_retargeters_own_fixture_reads_the_same_number_here`, reads **0.13576 m** against the 0.136 m that crate records, over 1263 collidable pairs.
 
 ### D1 is fixed: a foot that fits, and one grounding definition (`PHY-1`)
 
@@ -79,7 +79,13 @@ What this does **not** fix: D2. A legal in-limit pose still reads 0.134 m of sel
 in the legs, and nothing here is a dynamics result. `PHY-2`, below, settled which half of D2 is
 wrong and it is not the shapes; `RIG-8` then settled that neither half can be fixed, so the
 absolute penetration gate `mocap-retarget`'s stage 6 could have asserted (`RET-2`) is **closed
-as unreachable** rather than blocked.
+as unreachable** in its *self* half rather than blocked. Its **ground** half is not closed and
+has since landed, on this crate's `grounding` definition: stage 6 holds a legal, grounded,
+conformant target to **1.17e-7 m** of the floor against a 1 mm criterion, and a target sunk by
+the pre-`PHY-1` 0.053 m comes back over the bound rather than rescued, because the stage pins the
+root and so may not lift a pose that arrives sunk. The two halves fail for unrelated reasons: the
+self measure under-reads overlap and can carry no *below-x* promise at all, while the ground
+measure is `lowest_point` against a plane and carries one.
 
 ### D2 is a rig-limits question, not a shapes question (`PHY-2`)
 
@@ -300,9 +306,122 @@ nothing was invalidated in practice. The hazard was for the next checkpoint, and
 
 Decided (was an open question): the default actuator is a **PD target**, not direct torque, and the target is normalised to the joint's hard limit.
 
+### Scaling the male table is the answer, and it costs 6.5 mm of centre of mass (`PHY-5`)
+
+The shipped table is de Leva's adult-male average, and the question was whether matching a
+female performer needs the female table as a second shipped body or only the height-and-mass
+scaling `Body::build` already does. It was measured rather than argued, and the answer is
+**scaling, for now**: at the whole-body level the error is inside residues this crate already
+carries, and at the per-segment level it is not. No second body ships; what ships is the
+figure, and the condition under which it stops being the answer.
+
+**What was compared.** Both bodies are the Canonical Rig at de Leva's female reference adult —
+**1.735 m, 61.9 kg**, the sample mean of the paper's female group as `Subject::default`'s
+1.741 m / 73.0 kg is the mean of its male group. (a) is `data/body.toml` scaled to that
+subject; (b) is the same description with every de Leva row replaced by the female column.
+Only the inertial parameters differ: the collision shapes are not de Leva's — the paper carries
+no girths (`PHY-2`) — so they are held fixed and what is measured is the table alone. Total
+mass is not part of the cost: `Body::build` normalises both to the subject's mass, and they
+land 2.3e-5 kg apart.
+
+The female table lives in `body`'s tests, not in `data/`, because the recorded answer is that
+it is not needed. **Its numbers are quoted from recollection of de Leva (1996) Table 4 and are
+not verified against the paper, which this environment cannot fetch.** Three checks from
+inside the repo stand in for that: the male column of the same source reproduces every de Leva
+row of `data/body.toml` exactly — mass fractions, centre-of-mass ratios and all three radii of
+gyration — `Subject::default` is that table's male sample mean, and the female mass fractions
+sum to 1 to within 9e-5. The trunk rows are the least certain. It follows the male table's own
+remappings, since the rig is the same: the lower trunk's centre of mass measured from the other
+end of the bone, the upper trunk split in half less a clavicle each, head/neck, hand/phalanges
+and foot/toe split in the male table's proportions, and the clavicle, phalanx and toe radii of
+gyration left at the male table's slender-capsule stand-ins because de Leva has no rows for
+them.
+
+**The whole body: the half that is small.**
+
+| Measured on the posed body | Scaling-only error |
+| --- | --- |
+| Total mass | **0** by construction (2.3e-5 kg apart) |
+| Centre of mass, rest pose | **0.006494 m**, of which 0.006493 m is height and 1.5e-4 m is horizontal |
+| … as a fraction of the body's 0.94819 m rest centre-of-mass height | **0.685 %** |
+| Centre of mass, worst of a 200-pose in-limit sweep (each joint within 80 % of its limit) | **0.009280 m** |
+| Inertia, worst principal moment, rest pose | **6.5269 %** |
+| Inertia, worst principal moment over the same sweep | **5.3720 %** |
+
+The yardstick for the 6.5 mm and 9.3 mm is in "What landed" above: `Body::centre_of_mass`
+already agrees with `mocap_rig::kinematics::centre_of_mass` only to **2.4 cm**, so the whole
+sex-of-the-table error is under **two fifths** of a disagreement this crate already lives with
+between its own two centre-of-mass markers. The scaled body's centre of mass sits 6.5 mm
+*higher* than the female table's, which is the balance-relevant direction and 0.7 % of its
+height.
+
+**Per segment: the half that is not.** The whole-body figures are small because the female
+table moves mass between neighbouring segments more than it moves it far: scaling the male
+table under-weights the pelvis by 0.81 kg and over-weights the spine directly above it by
+1.04 kg, and under-weights both legs while over-weighting both arms. Errors that trade places
+like that cancel in a sum over the body. They do not cancel in a single link.
+
+| Link | Scaled, kg | Female table, kg | Difference | Worst principal moment |
+| --- | --- | --- | --- | --- |
+| `pelvis` | 6.9142 | 7.7196 | **−0.8054 kg, −10.43 %** | +71.84 % |
+| `spine` | 10.1083 | 9.0692 | **+1.0391 kg, +11.46 %** | +41.74 % |
+| `chest` / `upper_chest` | 4.6301 | 4.4826 | +0.1475 kg, +3.29 % | +15.52 % |
+| `head` | 3.6769 | 3.5391 | +0.1377 kg, +3.89 % | +25.02 % |
+| `upper_arm_x` | 1.6775 | 1.5786 | +0.0989 kg, +6.26 % | +21.11 % |
+| `forearm_x` | 1.0028 | 0.8543 | **+0.1485 kg, +17.38 %** | **+94.50 %** |
+| `thigh_x` | 8.7650 | 9.1496 | −0.3846 kg, −4.20 % | +23.85 % |
+| `shin_x` | 2.6803 | 2.9777 | −0.2974 kg, −9.99 % | +21.71 % |
+| `foot_x` | 0.7304 | 0.6878 | +0.0426 kg, +6.20 % | +21.54 % |
+
+The worst of each over all 52 links: **1.03910 kg** absolute at `spine`, **17.3808 %** relative
+at `forearm_l`, **0.02323 m** of link centre-of-mass shift at `thigh_l` (the female thigh's
+centre of mass sits at 0.361 of the bone against the male 0.410), and **94.4966 %** on a
+principal moment at `forearm_l`. That last is the smallest of the forearm's three moments, the
+one about the bone axis, where de Leva's longitudinal radius of gyration is 0.121 of bone length
+for men and 0.094 for women: a 1.66× ratio on top of a 1.17× mass ratio. A measure about the
+long axis of a slender limb is the most sensitive number in the table and the least consequential
+one for a whole-body centre of mass, which is exactly why the two halves of this measurement
+disagree.
+
+**What the performer has to do with it: nothing, which is the finding.** Mass fractions and
+radii of gyration are fractions, and every length in the derivation scales with height, so the
+*relative* error does not depend on the subject at all and the metre error is a fixed fraction
+of height. Measured at three subjects, the centre-of-mass error is **0.003743 of subject
+height** at each — 0.005801 m at 1.55 m / 48 kg, 0.006494 m at 1.735 m / 61.9 kg, 0.007113 m at
+1.90 m / 85 kg — and the whole-body inertia error is 6.5270 %, 6.5269 % and 6.5269 %, with the
+per-segment worst cases identical to every digit printed above. So scaling-only does **not**
+stop being true for a taller, shorter, heavier or lighter woman. It stops being true for two
+other things:
+
+- **A consumer that reads one link.** Every figure in the first table is a sum over the body
+  and every figure in the second is not, so the answer holds exactly as long as nothing downstream
+  reads a single link's mass or inertia. Nothing does today: `metrics` reads shapes and the
+  whole-body centre of mass, and `KinematicBackend` has no articulated-body inertia at all, so
+  limb mass does not even move the root. **`PHY-4` is the condition.** The Rapier backend solves
+  per-link inertia, and the forearm's 94 % and the pelvis-to-spine 1.04 kg become observable the
+  day it lands; the second body should be reconsidered then, against a dynamics measurement
+  rather than against this one.
+- **A performer whose proportions differ from the canonical rig's**, which this measurement does
+  not touch. Both bodies here are the same rig, so segment *lengths* are identical by
+  construction and only the table differs. Limb-length proportions are `mocap_rig::Proportions`,
+  not a de Leva column, and a second body description would not have addressed them.
+
+`the_female_reference_table_has_the_same_coverage_as_the_shipped_one` gives the female table the
+shipped one's coverage tests (fractions sum to 1, every simulated non-optional bone covered
+exactly once, no face bone, every bone the canonical rig's, group matches the first bone's,
+positive principal moments obeying the triangle inequality), so a mistyped row fails rather than
+quietly changing the error.
+`scaling_the_male_table_to_a_female_performer_costs_six_millimetres_of_centre_of_mass` asserts
+the first table and the scale invariance, and
+`the_per_segment_cost_of_scaling_only_is_the_half_that_is_not_small` asserts the second.
+
+Decided (was an open question): matching a female performer uses the **male table scaled by
+height and mass**, at 6.5 mm of centre of mass and 6.5 % of whole-body inertia, and the female
+table ships only if `PHY-4` makes the per-segment error observable.
+
 ## Simulation backends
 All simulation sits behind a `PhysicsBackend` trait: `reset`, `step(actions) → state`, `set_state`, `contacts`, batched where supported. The trait is object safe, so a backend can be chosen at run time.
-1. **Rapier backend (M4)**: multibody joints, CPU, deterministic. Used for the reference implementation, tests, the Blender preview and early RL (small scale). **Blocked, not written.** `rapier3d` cannot be fetched in this environment (crates.io returns HTTP 403), and a feature that referenced a dependency the workspace does not have would break the build for the next person. The non-default `rapier` feature is declared and carries no code; when the dependency can be fetched, the backend goes behind it and must pass, under `#[cfg(feature = "rapier")]`: drop-settle height agreeing with `KinematicBackend` within 5 mm, energy conserved within 1 % with gravity off, joint limits never exceeded, and bit-identical repeat runs.
+1. **Rapier backend (M4)**: multibody joints, CPU, deterministic. Used for the reference implementation, tests, the Blender preview and early RL (small scale). **Not written.** The non-default `rapier` feature is declared and carries no code, because the backend is unwritten — **not** because the dependency is unreachable. That claim was carried here and in `Cargo.toml` and it is false: `cargo add --dry-run` resolves `rapier3d v0.36.1`. What returns HTTP 403 is only crates.io's *web* API to an unknown user agent, while `index.crates.io` and `static.crates.io` answer and cargo resolves through them. So this is a port waiting on a go-ahead for a new dependency, not on a mirror. When it is written it goes behind the feature and must pass, under `#[cfg(feature = "rapier")]`: drop-settle height agreeing with `KinematicBackend` within 5 mm, energy conserved within 1 % with gravity off, joint limits never exceeded, and bit-identical repeat runs.
 2. **Kinematic backend (landed, CI)**: no dependencies, deterministic, the backend CI and the metrics tests run against, and the oracle the Rapier backend is to be validated against. Ballistic root under gravity, a first-order PD law on the joints (the saturated actuator torque read as a commanded angular velocity against its own damping, so a joint relaxes onto its target with time constant `kd / kp`), hard-limit clamping, and inelastic ground contact by lifting the body out of the plane, by exactly `grounding::ground_offset_world` when that offset is a lift. It has **no articulated-body inertia and no constraint solver**: joints do not react on their parents, limb mass does not move the root, contact forces are not solved (the reported force is each contact's share of the body weight) and nothing is conserved. It is a behavioural stand-in, not physics, and no claim about dynamics may rest on it. What its tests do establish: free fall follows ½gt² to 1e-3 over 1 s at dt = 1/240, a settled body neither penetrates by more than 1 mm nor drifts by more than 1 mm over 2 s and settles on its feet or toes rather than on a hip, a target equal to the current rotation moves no joint at all, two runs are bit-identical, and stepping never injects energy with gravity and damping off.
 3. **GPU-parallel backend (M9)**: custom articulated-body simulator in wgpu compute, thousands of parallel environments, living in the same device as the policy (as in Isaac Gym / Brax). Target: vendor-agnostic. Validated against the Rapier backend on shared scenarios (energy, contact, drop tests). This is the biggest technical risk; it is gated on the Rapier-based pipeline already working end to end.
 
@@ -317,13 +436,12 @@ criterion is asserted by a test, not when the code exists.
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
+| `PHY-10` | **The de Leva female column `PHY-5` measured against has not been checked against the paper.** Every figure in *Scaling the male table is the answer* is correct arithmetic over a table quoted from recollection, not from de Leva (1996) Table 4. Three in-repo checks stand in for the paper — the male column of the same source reproduces `data/body.toml` exactly (~40 figures), `Subject::default` is that table's male sample mean, and the female fractions sum to 1 within 9e-5 — which support the layout and column order, not the values. The trunk rows are the least certain and they carry the largest per-segment figures (pelvis +71.8 %, spine +41.7 %). | The female rows in `body`'s `de_leva_female` fixture are checked against the paper, and `PHY-5`'s recorded figures either reproduce or are corrected in place. The decision itself is unlikely to move: the whole-body figures are insensitive to the uncertain rows, so this verifies a cost, not an answer. | the paper | P4 |
 | `PHY-9` | **`PhysicsBackend` does not declare whether a fall is reachable.** `RL-8` made `Evaluation::fall_rate` a `FallRate::{Measured, NotMeasurable}` whose `Default` is *not* `Measured(0.0)`, so a structural zero can no longer be read as a result — but the declaration lives in a **local** `FallCapable` trait in `mocap-rl`, implemented for `KinematicBackend` only, because this trait is not that crate's to change. Recorded there as `RL-11`. | `PhysicsBackend` carries the reachability; `KinematicBackend` answers no and the Rapier backend answers yes; `mocap_rl::metrics::FallCapable` is **deleted** rather than kept in parallel. | `RL-8`, `PHY-4` | P4 |
-| `PHY-4` | **The Rapier backend.** The `rapier` feature is declared and empty because `rapier3d` returns HTTP 403, so there is no articulated-body inertia, no constraint solve and no solved contact force. | Under `#[cfg(feature = "rapier")]`: drop-settle height agrees with `KinematicBackend` within 5 mm, energy is conserved within 1 % with gravity off, joint limits are never exceeded, repeat runs are bit-identical. A documented vendoring path (mirror, git or vendor directory) means arrival is one command, not a port. | solver | P4 |
-| `PHY-5` | **A second shipped body.** The de Leva table is an adult-male average; whether matching a performer needs the female table or only height-and-mass scaling is undecided. | Either a second body description ships with the same coverage tests, or the scaling-only answer is recorded with the error it costs. | — | P4 |
+| `PHY-4` | **The Rapier backend.** The `rapier` feature is declared and empty because the backend is unwritten, so there is no articulated-body inertia, no constraint solve and no solved contact force. It was recorded as blocked on fetching `rapier3d`, and that was wrong — `cargo add --dry-run` resolves `rapier3d v0.36.1`; only crates.io's web API 403s unknown user agents. What it waits on is permission to add a dependency. | Under `#[cfg(feature = "rapier")]`: drop-settle height agrees with `KinematicBackend` within 5 mm, energy is conserved within 1 % with gravity off, joint limits are never exceeded, repeat runs are bit-identical. No vendoring path is needed. | dependency go-ahead | P4 |
 | `PHY-6` | **Collision shapes fitted to the character mesh** rather than to bone length, which bears directly on D2 and would supersede the foot and toe extents `PHY-1` fitted by hand. | Deferred until the retargeter has meshes to fit against; the bone-length derivation stays the default and its error against a fitted shape is measured once there is one. | corpus / meshes | P4 |
 
 ## Open questions
-- Can Rapier's multibody solver run fast and stable enough for useful RL at CPU scale, or should the GPU sim start earlier? Unanswerable until the dependency can be fetched.
+- Can Rapier's multibody solver run fast and stable enough for useful RL at CPU scale, or should the GPU sim start earlier? Unanswerable until the backend is written (`PHY-4`) — which, contrary to what this spec said until 2026-12-07, is not waiting on a fetch.
 - How are the hands simulated: RL, optimisation per frame, or kinematic with limits? The description already gives every phalanx its own link and actuator, so either choice fits without a schema change.
-- The de Leva table is an adult male average. Does matching a performer need the female table as a second shipped body, or is scaling by height and mass enough?
 - Should the collision shapes be fitted to the character mesh rather than to bone length, once the retargeter exists?

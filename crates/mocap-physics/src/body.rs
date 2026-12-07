@@ -707,4 +707,285 @@ mod tests {
             .expect("legs are actuated");
         assert!(finger.torque_limit < leg.torque_limit);
     }
+
+    /// de Leva's **female** segment table, as an override of the shipped male one.
+    ///
+    /// This is a measurement fixture, not a second shipped body: `PHY-5` asked whether
+    /// matching a female performer needs this table or only height-and-mass scaling, and the
+    /// answer recorded in SPEC.md is *scaling*, measured against this. It therefore lives in
+    /// the tests rather than in `data/`, and the only thing it changes is the inertial
+    /// parameters — mass fraction, centre-of-mass ratio, radii of gyration. The collision
+    /// shapes are not de Leva's (the paper carries no girths, `PHY-2`) and are left alone, so
+    /// that what is measured below is the table and nothing else.
+    ///
+    /// **Provenance, and the one thing to check.** The numbers are de Leva (1996),
+    /// "Adjustments to Zatsiorsky-Seluyanov's segment inertia parameters", Table 4, female
+    /// column. They are quoted from recollection of that table and are **not verified against
+    /// the paper**, which this environment cannot fetch. Three things check them from inside
+    /// the repo: the male column of the same remembered table reproduces every de Leva row of
+    /// `data/body.toml` exactly (mass fractions, centre-of-mass ratios and all three radii of
+    /// gyration), [`Subject::default`]'s 1.741 m / 73.0 kg is the same table's male sample
+    /// mean, and the female mass fractions sum to 1 to within 9e-5. The trunk rows are the
+    /// least certain of them.
+    ///
+    /// The male table's remappings are followed exactly, since the rig is the same: the lower
+    /// trunk's centre of mass is measured from the other end of the bone (1 − 0.4920), the
+    /// upper trunk is split in half between `chest` and `upper_chest` less a clavicle each,
+    /// and head/neck, hand/phalanges and foot/toe are split in the male table's own
+    /// proportions. The clavicle, phalanx and toe radii of gyration are the male table's
+    /// slender-capsule stand-ins, because de Leva has no rows for those segments.
+    // 0.318 is the head and neck's longitudinal radius of gyration, not 1/pi.
+    #[allow(clippy::approx_constant)]
+    fn de_leva_female() -> BodyDesc {
+        // Bone base name (sides stripped), mass fraction, centre-of-mass ratio, gyration.
+        let table: &[(&str, f32, f32, [f32; 3])] = &[
+            ("pelvis", 0.1247, 0.508, [0.433, 0.444, 0.402]),
+            ("spine", 0.1465, 0.451, [0.433, 0.415, 0.354]),
+            ("chest", 0.07241, 0.500, [0.746, 0.718, 0.502]),
+            ("upper_chest", 0.07241, 0.500, [0.746, 0.718, 0.502]),
+            ("neck", 0.00963, 0.500, [0.330, 0.318, 0.359]),
+            ("head", 0.05717, 0.500, [0.330, 0.318, 0.359]),
+            ("clavicle", 0.00484, 0.500, [0.316, 0.177, 0.316]),
+            ("upper_arm", 0.0255, 0.575, [0.278, 0.148, 0.260]),
+            ("forearm", 0.0138, 0.456, [0.261, 0.094, 0.257]),
+            ("hand", 0.00312, 0.500, [0.531, 0.335, 0.454]),
+            ("thigh", 0.1478, 0.361, [0.369, 0.162, 0.364]),
+            ("shin", 0.0481, 0.435, [0.271, 0.093, 0.267]),
+            ("foot", 0.01111, 0.401, [0.299, 0.139, 0.279]),
+            ("toe", 0.00179, 0.500, [0.316, 0.177, 0.316]),
+        ];
+        let mut desc = BodyDesc::canonical();
+        for s in &mut desc.segments {
+            let name = s.bones[0].as_str();
+            let base = name
+                .strip_suffix("_l")
+                .or_else(|| name.strip_suffix("_r"))
+                .unwrap_or(name);
+            // The phalanges are a share of de Leva's hand by position, as in the male table;
+            // their centre of mass and slender-capsule gyration are already right.
+            if s.group == Group::Finger {
+                s.mass_fraction = match base.chars().last() {
+                    Some('1') => 0.00024,
+                    Some('2') => 0.000165,
+                    _ => 0.000092,
+                };
+                continue;
+            }
+            let row = table
+                .iter()
+                .find(|(b, ..)| *b == base)
+                .unwrap_or_else(|| panic!("no female row for {base}"));
+            s.mass_fraction = row.1;
+            s.com_ratio = row.2;
+            s.gyration = row.3;
+        }
+        desc
+    }
+
+    /// de Leva's female reference adult: the sample mean of the paper's female group, as
+    /// [`Subject::default`] is the mean of its male group.
+    fn female_subject() -> Subject {
+        Subject {
+            height_m: 1.735,
+            mass_kg: 61.9,
+        }
+    }
+
+    /// Worst relative difference between two inertia tensors' principal moments. The crate
+    /// compares inertia through [`principal_moments`] and nothing else, so that is the norm.
+    fn principal_error(a: [f32; 6], b: [f32; 6]) -> f32 {
+        let (pa, pb) = (principal_moments(a), principal_moments(b));
+        (0..3)
+            .map(|k| ((pa[k] - pb[k]) / pb[k]).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    /// The female reference table is a body in its own right, so it gets the coverage the
+    /// shipped one gets: the fractions sum to 1, every simulated non-optional bone is covered
+    /// exactly once, no face bone is, every named bone is the canonical rig's, each segment's
+    /// group is its first bone's, and it builds.
+    #[test]
+    fn the_female_reference_table_has_the_same_coverage_as_the_shipped_one() {
+        let rig = Rig::canonical();
+        let d = de_leva_female();
+        assert!(
+            (d.total_mass_fraction() - 1.0).abs() < 1e-3,
+            "{}",
+            d.total_mass_fraction()
+        );
+        assert_eq!(d.segments.len(), BodyDesc::canonical().segments.len());
+        for j in &rig.joints {
+            if !crate::desc::is_simulated(j.group) || j.optional {
+                continue;
+            }
+            let n = d
+                .segments
+                .iter()
+                .filter(|s| s.bones.contains(&j.name))
+                .count();
+            assert_eq!(n, 1, "{}", j.name);
+        }
+        for j in rig.joints.iter().filter(|j| j.group == Group::Face) {
+            assert!(d.segment_of(&j.name).is_none(), "{}", j.name);
+        }
+        for s in &d.segments {
+            for b in &s.bones {
+                assert!(rig.index(b).is_some(), "{b}");
+            }
+            assert_eq!(s.group, rig.joint(&s.bones[0]).expect("bone exists").group);
+        }
+        let b = Body::build(&rig, &d, &female_subject()).expect("builds");
+        assert!((b.total_mass - female_subject().mass_kg).abs() < 1e-3);
+        for l in &b.links {
+            let m = principal_moments(l.inertia);
+            assert!(m[0] > 0.0, "{}: {m:?}", rig.joints[l.joint].name);
+            assert!(
+                m[0] + m[1] >= m[2] * (1.0 - 1e-4),
+                "{}",
+                rig.joints[l.joint].name
+            );
+        }
+    }
+
+    /// `PHY-5`, the whole-body half: what scaling the male table to a female performer costs
+    /// instead of shipping the female table. The figures are SPEC.md's; the body that scales
+    /// and the body built from the table carry the same subject, so this is the table's error
+    /// alone.
+    ///
+    /// It also measures that the relative error does **not** depend on the performer: mass
+    /// fractions and radii of gyration are fractions, so only the metre figures move, and they
+    /// move linearly with height at a fixed 0.003743 of it.
+    #[test]
+    fn scaling_the_male_table_to_a_female_performer_costs_six_millimetres_of_centre_of_mass() {
+        let rig = Rig::canonical();
+        let s = female_subject();
+        let scaled = Body::build(&rig, &BodyDesc::canonical(), &s).expect("builds");
+        let table = Body::build(&rig, &de_leva_female(), &s).expect("builds");
+
+        // Total mass is the subject's by construction on both, so it is not part of the cost.
+        assert!((scaled.total_mass - table.total_mass).abs() < 1e-3);
+
+        let w = fk(&scaled.rig, &rest_pose(&scaled.rig));
+        let (pa, pb) = (scaled.mass_properties(&w), table.mass_properties(&w));
+        let com = distance(pa.com, pb.com);
+        assert!((com - 0.006494).abs() < 5e-5, "{com}");
+        // Essentially all of it is height: the scaled body's centre of mass sits that much
+        // higher, 0.68 % of its 0.94819 m rest height above the floor.
+        let vertical = (pa.com[1] - pb.com[1]).abs();
+        let horizontal = ((pa.com[0] - pb.com[0]).powi(2) + (pa.com[2] - pb.com[2]).powi(2)).sqrt();
+        assert!((vertical - 0.006493).abs() < 5e-5, "{vertical}");
+        assert!(horizontal < 2e-4, "{horizontal}");
+        let floor = w.heads.iter().map(|h| h[1]).fold(f32::INFINITY, f32::min);
+        let height = pb.com[1] - floor;
+        assert!((height - 0.94819).abs() < 5e-4, "{height}");
+        assert!(
+            (vertical / height - 0.00685).abs() < 1e-4,
+            "{}",
+            vertical / height
+        );
+
+        let inertia = principal_error(pa.inertia, pb.inertia);
+        assert!((inertia - 0.065269).abs() < 5e-4, "{inertia}");
+
+        // Over a pose sweep rather than the rest pose alone.
+        let mut rng = Lcg(23);
+        let (mut max_com, mut max_inertia) = (0.0f32, 0.0f32);
+        for _ in 0..200 {
+            let p = random_pose(&scaled.rig, &mut rng, 0.8);
+            let w = fk(&scaled.rig, &p);
+            let (qa, qb) = (scaled.mass_properties(&w), table.mass_properties(&w));
+            max_com = max_com.max(distance(qa.com, qb.com));
+            max_inertia = max_inertia.max(principal_error(qa.inertia, qb.inertia));
+        }
+        assert!((max_com - 0.009280).abs() < 5e-5, "{max_com}");
+        assert!((max_inertia - 0.053720).abs() < 5e-4, "{max_inertia}");
+
+        // The relative error is the performer-independent part, and the metre error is a
+        // fixed fraction of height. A taller or heavier woman is not a worse case.
+        assert!(
+            (com / s.height_m - 0.003743).abs() < 1e-5,
+            "{}",
+            com / s.height_m
+        );
+        for (h, m) in [(1.55f32, 48.0f32), (1.90, 85.0)] {
+            let s2 = Subject {
+                height_m: h,
+                mass_kg: m,
+            };
+            let a = Body::build(&rig, &BodyDesc::canonical(), &s2).expect("builds");
+            let b = Body::build(&rig, &de_leva_female(), &s2).expect("builds");
+            let w = fk(&a.rig, &rest_pose(&a.rig));
+            let (qa, qb) = (a.mass_properties(&w), b.mass_properties(&w));
+            let d = distance(qa.com, qb.com);
+            assert!((d / h - 0.003743).abs() < 1e-5, "{h}: {}", d / h);
+            let i = principal_error(qa.inertia, qb.inertia);
+            assert!((i - 0.065269).abs() < 5e-4, "{h}: {i}");
+        }
+    }
+
+    /// `PHY-5`, the per-segment half: the part of the cost that is **not** small, and the
+    /// reason the recorded answer is "scaling for now" rather than "scaling".
+    #[test]
+    fn the_per_segment_cost_of_scaling_only_is_the_half_that_is_not_small() {
+        let rig = Rig::canonical();
+        let s = female_subject();
+        let scaled = Body::build(&rig, &BodyDesc::canonical(), &s).expect("builds");
+        let table = Body::build(&rig, &de_leva_female(), &s).expect("builds");
+
+        let mut worst_kg = (0.0f32, "");
+        let mut worst_fraction = (0.0f32, "");
+        let mut worst_com = (0.0f32, "");
+        let mut worst_inertia = (0.0f32, "");
+        for (a, b) in scaled.links.iter().zip(table.links.iter()) {
+            assert_eq!(a.joint, b.joint);
+            let name = rig.joints[a.joint].name.as_str();
+            let kg = (a.mass - b.mass).abs();
+            if kg > worst_kg.0 {
+                worst_kg = (kg, name);
+            }
+            let fraction = kg / b.mass;
+            if fraction > worst_fraction.0 {
+                worst_fraction = (fraction, name);
+            }
+            let com = distance(a.com_local, b.com_local);
+            if com > worst_com.0 {
+                worst_com = (com, name);
+            }
+            let inertia = principal_error(a.inertia, b.inertia);
+            if inertia > worst_inertia.0 {
+                worst_inertia = (inertia, name);
+            }
+        }
+        assert_eq!(worst_kg.1, "spine");
+        assert!((worst_kg.0 - 1.03910).abs() < 5e-4, "{:?}", worst_kg);
+        assert_eq!(worst_fraction.1, "forearm_l");
+        assert!(
+            (worst_fraction.0 - 0.173808).abs() < 5e-5,
+            "{:?}",
+            worst_fraction
+        );
+        assert_eq!(worst_com.1, "thigh_l");
+        assert!((worst_com.0 - 0.02323).abs() < 5e-5, "{:?}", worst_com);
+        assert_eq!(worst_inertia.1, "forearm_l");
+        assert!(
+            (worst_inertia.0 - 0.94497).abs() < 5e-4,
+            "{:?}",
+            worst_inertia
+        );
+
+        // The rows SPEC.md quotes, as a signed fraction of the female link's mass.
+        for (bone, want) in [
+            ("pelvis", -0.1043f32),
+            ("spine", 0.1146),
+            ("thigh_l", -0.0420),
+            ("shin_l", -0.0999),
+            ("forearm_l", 0.1738),
+        ] {
+            let i = rig.index(bone).expect("bone");
+            let a = scaled.link_of_joint(i).expect("link");
+            let b = table.link_of_joint(i).expect("link");
+            let got = (a.mass - b.mass) / b.mass;
+            assert!((got - want).abs() < 5e-4, "{bone}: {got} vs {want}");
+        }
+    }
 }

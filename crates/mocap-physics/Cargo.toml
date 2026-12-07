@@ -7,8 +7,10 @@ publish.workspace = true
 
 [features]
 # The Rapier multibody backend (SPEC.md, "Simulation backends"). Not a default feature and
-# currently empty: it needs the `rapier3d` crate, which the workspace cannot fetch yet, so no
-# code is gated on it. See SPEC.md, "What landed".
+# currently empty: the backend is unwritten, so there is no code to gate on it. That, and
+# not the dependency, is what is missing — `cargo add --dry-run` resolves `rapier3d v0.36.1`
+# here; what refuses unknown user agents is only crates.io's web API, while `index.crates.io`
+# and `static.crates.io` answer. See SPEC.md, "Simulation backends".
 rapier = []
 
 [dependencies]
