@@ -922,3 +922,128 @@ fn a_client_that_supplied_a_character_reads_back_its_joints_and_groups() {
     );
     d.shutdown();
 }
+
+/// `DMN-15`'s second half: the back-pressure figure that excluded the IK re-apply, re-measured.
+///
+/// `DMN-11` reported that leaving the step in collapsed a Live session to **zero** engine
+/// samples. That run was a debug build, which is the same mistake the 415 ms/frame cost figure
+/// was (see `stages::tests::post_cost_of_the_ik_re_apply`, which measured the step at 4.52 ms
+/// p50 in release). This runs the engine-clip session twice in one process — once on the shipped
+/// stages, once with the step switched on — and prints what each got through, so the exclusion
+/// can rest on a release measurement or be lifted.
+///
+/// It changes nothing: the step-on factory is built here, not in `session_post_options`.
+///
+/// `cargo test --release -p mocap-daemon --test protocol -- --ignored --nocapture back_pressure`
+#[test]
+#[ignore = "measurement; run with --release --ignored --nocapture"]
+fn post_back_pressure_with_the_ik_re_apply() {
+    use mocap_daemon::stages::{PostMapper, StyledMapper, session_post_options};
+    use mocap_retarget::post::PostOptions;
+
+    fn run(step: bool, realtime: bool, src: &std::path::Path) -> (u64, u64, u64, usize, f64) {
+        let d = start(|c| {
+            if !step {
+                return;
+            }
+            c.stages = Arc::new(|opts: &SessionOptions, rig: &Rig| Stages {
+                extraction: Box::new(PassThrough),
+                mapper: Box::new(PostMapper::with_options(
+                    StyledMapper::new(
+                        mocap_daemon::pipeline::CanonicalMapper::new(rig.clone()),
+                        rig.clone(),
+                        mocap_daemon::stages::DEFAULT_STYLE_RATE_HZ,
+                    ),
+                    rig.clone(),
+                    PostOptions {
+                        reapply_ik: true,
+                        lock_contacts: true,
+                        ..session_post_options(opts.mode)
+                    },
+                )),
+                retarget: Box::new(Identity),
+                engine: Box::new(mocap_daemon::pipeline::EngineResampler::new(
+                    opts.engine_rate_hz.unwrap_or(60.0),
+                )),
+            });
+        });
+        let mut c = connect(&d);
+        let Reply::SessionCreated { session } = c
+            .request(Command::CreateSession(SessionOptions {
+                mode: Mode::Live,
+                tier: None,
+                source: SourceSpec::Take {
+                    path: src.display().to_string(),
+                    realtime,
+                    looped: false,
+                },
+                engine_rate_hz: Some(60.0),
+                target: None,
+            }))
+            .unwrap()
+        else {
+            panic!("the session must be created")
+        };
+        c.request(Command::Subscribe {
+            session,
+            streams: vec![StreamKind::Engine],
+        })
+        .unwrap();
+        let t = Instant::now();
+        c.request(Command::StartCapture { session }).unwrap();
+        let mut samples = 0usize;
+        wait_for(&mut c, Duration::from_secs(60), |e| match e {
+            Event::Engine { .. } => {
+                samples += 1;
+                None
+            }
+            Event::SessionState {
+                state: SessionState::Finished,
+                ..
+            } => Some(()),
+            _ => None,
+        });
+        while let Some(e) = c.next_event(Duration::from_millis(500)).unwrap() {
+            if let Event::Engine { .. } = e {
+                samples += 1;
+            }
+        }
+        let elapsed = t.elapsed().as_secs_f64();
+        let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+            panic!("the session must be listed")
+        };
+        (
+            list[0].frames_in,
+            list[0].frames_out,
+            list[0].dropped,
+            samples,
+            elapsed,
+        )
+    }
+
+    let src = tmp("back-pressure.take");
+    write_take(&src, 30);
+    let build = if cfg!(debug_assertions) {
+        "debug (debug_assertions on)"
+    } else {
+        "release (debug_assertions off)"
+    };
+    println!("DMN-15 back-pressure, {build}; a 30-frame Take into a Live session at 60 Hz");
+    println!(
+        "  realtime=false floods the pipeline as fast as the Take reads, so most source frames"
+    );
+    println!(
+        "  are dropped either way; realtime=true delivers them at the Take's own 30 Hz, which is"
+    );
+    println!("  the per-frame budget the exclusion is actually about.");
+    for realtime in [false, true] {
+        println!("  realtime = {realtime}:");
+        for (what, step) in [("shipped (step off)", false), ("step on", true)] {
+            let (frames_in, frames_out, dropped, samples, elapsed) = run(step, realtime, &src);
+            println!(
+                "    {what:<18} frames_in {frames_in:3}  frames_out {frames_out:3}  dropped {dropped:3}  engine samples {samples:4}  {elapsed:6.3} s"
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&src);
+}

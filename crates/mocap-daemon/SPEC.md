@@ -261,6 +261,34 @@ So, against the per-frame budget of 33.3 ms at 30 Hz and 16.7 ms at 60 Hz:
   identical to the locked one on all three fixtures, so neither the cost nor the divergence below
   comes from the locking.
 
+**The back-pressure half, also re-measured, also a debug artefact.**
+`post_back_pressure_with_the_ik_re_apply` (`tests/protocol.rs`, `#[ignore]`d, same invocation
+with `--test protocol`) runs the engine-clip session twice in one process — shipped stages, then
+a step-on factory built in the test so that nothing shipped changes — and prints both:
+
+| Source | | `frames_in` | `frames_out` | dropped | Engine samples | Wall |
+| --- | --- | --- | --- | --- | --- | --- |
+| `realtime = true` (the Take's own 30 Hz) | step off | 30 | 30 | 0 | 59 | 1.476 s |
+| | **step on** | 30 | **30** | **0** | **59** | 1.485 s |
+| `realtime = false` (flooded as fast as it reads) | step off | 30 | 9 | 21 | 15–59 | 0.517 s |
+| | step on | 30 | 9 | 21 | 15–59 | 0.612 s |
+
+**At the source's real rate the step is indistinguishable from its absence**: every frame through,
+nothing dropped, the same 59 engine samples, 9 ms of wall clock between them over a second of
+motion. The "zero engine samples" that excluded it was the debug build, the same artefact as the
+415 ms. Flooded, the pipeline keeps the same 9 frames either way — so it does not collapse there
+either, it was already dropping 70 % of a source arriving faster than any capture does. The
+flooded sample count is **not a measurement**: over four repeats it ranged 15–59 on both sides
+with no ordering between them, because which events survive drop-oldest on a flooded queue is a
+race. Only the `realtime` row is stable, and it is also the only one that corresponds to a
+capture.
+
+So **nothing measured now supports the exclusion**, and what is left is a judgement, recorded in
+the `DMN-15` row rather than acted on here: the step should go into Live *after* `DMN-17`, because
+enabling a solve that answers an unreachable task with metres of nonsense, by default, on every
+session, is worse than the skate it removes. The rate matters too — 4.52 ms of a 33.3 ms budget at
+30 Hz is comfortable, while the 18.0 ms p95 does not fit 60 Hz.
+
 **And a robustness finding.** On the third fixture — all four contacts planted for the whole clip
 while the root translates, i.e. a stuck contact gate — the solve is handed an unreachable task
 (hold the feet 44 cm behind the body) and **diverges**: `strict_max` **5.93 m**, and the reported
@@ -672,7 +700,7 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
 | `DMN-6` | **No client-supplied render camera reaches a session from the shipped client.** The daemon half landed (`DMN-14`: it prefers `Style::view`'s geometry over the calibration lookup), so what remains is the *client* sending geometry — the addon still sends a scene camera's name only, which no capture calibration holds. The camera the staging operator is *meant* for is the client's scene camera (Blender's active camera), which is in no calibration, so a session told only its *name* still abstains — correctly, and inertly. | The addon converts its camera pointer's position, look-at and lens into `Style::view` and sends it (`ADD-2`). The protocol addition this row proposed, `CORE-6`, is in, and so is the daemon side: geometry **alongside** the name in `Style` — `Option<CameraView { position: Vec3, target: Vec3, focal_length_mm: f32, sensor_width_mm: f32 }>`, `#[serde(default)]`, in mocap-core conventions (Y-up, metres), the client converting from its own axes. One optional field rather than a camera-registry command: no new daemon state, no lifetime or invalidation question, and the style pass stays a pure function of the `Style` message. The daemon side was one change at `camera::CameraTable::resolve`'s call site — prefer the message's geometry, fall back to the calibration — and is done; until the addon sends what its camera pointer already knows, nothing in the product stages. | `ADD-2` | P3 |
-| `DMN-15` | **Whether Live takes the IK re-apply, now that the cost figure is real.** The re-measurement is done (`post_cost_of_the_ik_re_apply`, and *The post-processing pass* above): **4.52 ms/frame p50, 18.0 ms p95** in release on the physical fixture, not 415 ms, and the step removes **35.7 mm → 4.0 mm** of skate on a moving subject rather than the ~1e-5 m a static fixture suggested. So the two numbers the exclusion rested on are both gone. What is left is the decision: it fits 30 Hz at p95 and 60 Hz only at p50, and `a_live_session_records_an_engine_clip` collapsed to zero engine samples with the step on — in a **debug** build, which is the same mistake and has not been re-run. | The back-pressure test is re-run in release with `session_post_options` carrying the step, and Live either takes it (with the p95 overrun at 60 Hz stated) or this SPEC records the measured reason it cannot; revisited again when physics alignment lands. | `DMN-11`, `DEC-11` | P3 |
+| `DMN-15` | **Whether Live takes the IK re-apply, now that neither figure that excluded it survives.** Both halves are re-measured in release (*The post-processing pass* above): the step costs **4.52 ms/frame p50** (not 415 ms) and removes **35.7 mm → 4.0 mm** of skate on a moving subject (not ~1e-5 m), and back-pressure at the source's own rate is **unchanged** — 30 frames in, 30 out, 0 dropped, the same 59 engine samples (not zero). The remaining reason not to ship it is `DMN-17`: a solve with no divergence guard, on by default, answers a stuck contact gate with metres of nonsense. | `DMN-17` lands first; then `session_post_options` carries the step for a source at or below 30 Hz, the existing bitwise and causality assertions still hold, and this SPEC records the 60 Hz p95 overrun as the stated limit — or records the measured reason Live still cannot. | `DMN-17` | P3 |
 | `DMN-16` | **An undecodable command closes the connection instead of refusing it.** `ADD-7` found this by running a real client: a `StreamKind` in the wrong case (`"poses"` for `"Poses"`) drops the connection mid-request. The daemon survives and other connections are unaffected, but the client gets no `Refused`, no `RefusalKind` and no reason — which is exactly the diagnosis problem `CORE-1` existed to end, reappearing one layer down. A hand-written client (the addon's codec is hand-written) will hit this on any spelling mistake. | A message that fails to decode is answered with `Refused` carrying a kind and the decode error, and the connection survives; a test drives it from a real client with a deliberately misspelled variant. Note the length-prefixed framing already makes recovery possible — the bytes of the bad message are skippable (`CORE-7` asserts exactly that for an unknown *event*). | `ADD-7`, `CORE-1` | P3 |
 | `DMN-17` | **A diverging IK re-apply answers with metres of nonsense.** Found by `DMN-15`: given contacts that never lift while the root translates (a stuck contact gate), `post`'s step 1 is handed an unreachable task and diverges — `strict_max` **5.93 m**, and the reported skate gets *worse* (5.41 → 6.87 m). Nothing rejects a task set the solver cannot reach and nothing bounds how far a solve may move the pose, so the pass reports a number no consumer could tell from a real one. | A solve whose `strict_max` exceeds a declared bound leaves the pose as it found it and says so in the report, asserted on the planted-while-drifting fixture; the shipped Live path is unchanged at tolerance zero. | — | P3 |
 | `DMN-3` | **The process model and runtime decided.** One process versus separate extraction and mapper processes, and threads versus an async runtime, are both still open while the implementation has already chosen. | Recorded as decided (recommendation: one process, threads plus bounded channels, matching what landed), with the condition that would reopen it — the shared GPU submission queue. | DEC-9 | P3 |
