@@ -157,9 +157,12 @@ encoding and the fixture alone, is what fails if the schema moves.
 `ServerMessage::Refused` carries a `RefusalKind` beside `reason`: the kind is what a client
 branches on, `reason` is free text a human reads and the daemon may reword without that being a
 protocol change. The kinds are the refusals the daemon can actually emit, not a taxonomy invented
-ahead of them — `IncompatibleVersion` (the client's protocol major disagrees) and `ExpectedHello`
-(the first message was not `Hello`) — plus `Other`, which is the catch-all no daemon emits
-deliberately. `RefusalKind::NAMES` publishes the wire names; a client that mirrors them
+ahead of them — `IncompatibleVersion` (the client's protocol major disagrees), `ExpectedHello`
+(the first message was not `Hello`) and `Undecodable` (the message did not decode, so the daemon
+never saw what was asked; `DMN-16`) — plus `Other`, which is the catch-all no daemon emits
+deliberately. `Refused` carries no request id, and `Undecodable` is why that is the right shape
+rather than an omission: the id is inside the bytes that failed to decode, so there is none to
+report, and an invented 0 is a legal id a client would mis-correlate. `RefusalKind::NAMES` publishes the wire names; a client that mirrors them
 (`protocol.REFUSAL_KINDS` in the Blender addon) is checked against that list by a test rather than
 by eye.
 
@@ -555,18 +558,23 @@ is a different map on a different topology: in `coco_wholebody133` both hands ar
 `left_hand_*`/`right_hand_*`, the flip really exchanges two 21-point blocks, that falls out of
 the name derivation, and a test asserts it is not the identity.
 
-## Missing work
+## Why this is a README and not a SPEC
 
-Ordering, dependencies and gates: [integration plan](../../docs/integration-plan.md). An item is done when its acceptance
-criterion is asserted by a test, not when the code exists.
+Every crate here documents itself in exactly one file. While work is outstanding that file is
+`SPEC.md` and carries the missing-work registry the
+[integration plan](../../docs/integration-plan.md) orders. This crate's registry is empty — the
+last entry in it was the `DescribeRig` addition the daemon half of `CORE-8` turned up, which
+landed as `CORE-11` — so the document stopped being a contract about work still to do and became
+a description of what is here. `tools/check_docs.py` enforces that a crate has one or the other
+and never both.
 
-`CORE-6`, `CORE-7`, `CORE-8` and `CORE-10` are implemented and tested, documented above under
-"Protocol additions three consumers could not work without" and "`CORE-10`: a session names its own
-output character", together with what still has to happen in other crates before any of them does
-anything. One addition remains, found by the daemon half of `CORE-8`:
-
-| Id | What is missing | Acceptance criterion | Depends on | Phase |
-| --- | --- | --- | --- | --- |
+**An empty registry here does not mean the protocol does everything it describes.** `CORE-6`,
+`CORE-7`, `CORE-8`, `CORE-10` and `CORE-11` are each a type and a test in this crate, and for
+several of them the work that makes the field *do* something lives in another crate — see "What
+still does not happen" above, which is the honest list and stays in the README for exactly that
+reason. Those remainders are filed in the registries of the crates that owe them, not here,
+because this crate has already done its part: the field exists, it travels, and a consumer that
+ignores it is the one in deficit.
 
 ## Open questions
 None. The three that stood here since the founding are answered in the body above: the wire

@@ -7,7 +7,7 @@
 //! Without `--features wgpu` it reports that the feature is not compiled in, which is outcome
 //! (1) and deliberately not confusable with a driver problem. The exit code is `1` only for
 //! outcome (4) — a device that constructs and then computes the wrong answer — so this can gate
-//! a GPU machine's setup. See `mocap_nn::smoke` and SPEC.md.
+//! a GPU machine's setup. See `mocap_nn::smoke` and README.md.
 
 fn main() -> std::process::ExitCode {
     let outcome = mocap_nn::smoke::check();

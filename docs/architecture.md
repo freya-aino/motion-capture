@@ -21,7 +21,8 @@ Status: draft · Owner: freya · Last revised: 2026-12-05
 
 ## Repository layout
 ```
-crates/          Cargo workspace, one SPEC.md per crate
+crates/          Cargo workspace, one self-documenting file per crate
+                 (SPEC.md while work is outstanding, README.md once it is not)
 docs/            cross-cutting specs, research/ surveys
 addons/blender/  addon spec + mocap_blender package (pure Python)
 config/ tools/   example configs; dependency and docs checks, weight export

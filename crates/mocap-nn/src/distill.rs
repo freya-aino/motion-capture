@@ -530,7 +530,7 @@ mod tests {
     /// class, so the regression loss has an exact zero and fitting must approach it. The
     /// assertions are the decrease and that the fitted student is far closer to the teacher
     /// than the untrained one; the figures measured on 2026-12-07 are printed and recorded in
-    /// `SPEC.md`.
+    /// `README.md`.
     #[test]
     fn a_student_of_the_same_architecture_converges_on_a_frozen_teacher() {
         let _guard = crate::seed_guard();

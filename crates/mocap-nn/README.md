@@ -327,10 +327,22 @@ and should be done in this order, each one's result feeding the next:
 6. **`DMN-1`'s real `GpuProbe`**, and with it `CLI-2`'s measured figures and the first Live
    verdict that is decided rather than *undecided*.
 
-## Missing work
-Nothing is outstanding here. Ordering, dependencies and gates for the rest of the workspace:
-[integration plan](../../docs/integration-plan.md).
+## Why this is a README and not a SPEC
+Every crate here documents itself in exactly one file. While work is outstanding that file is
+`SPEC.md` and carries the missing-work registry the [integration plan](../../docs/integration-plan.md)
+orders. This crate's registry is empty — every item filed against `mocap-nn` is landed and
+asserted by a test — so the document stopped being a contract about work still to do and became
+a description of what is here. `tools/check_docs.py` enforces that a crate has one or the other
+and never both.
+
+What is *not* claimed by that: this crate is CPU-only as it ships, which is a fact about the
+machine and not an outstanding item. The `wgpu` path is implemented and unrun because there is
+no Vulkan loader here, and *The device smoke check* above is how that is reported rather than
+assumed. Items in other crates that wait on a GPU stay filed in their own registries.
 
 ## Open questions
+One design question is open, and it is a question rather than missing work — nothing is blocked
+on it and no code has to change to keep it open:
+
 - Does the VQVAE belong in the policy's input or in a separate pre-processing module? The
   observation's latent slot admits either, so the question can stay open until there is data.

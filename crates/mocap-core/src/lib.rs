@@ -1,4 +1,4 @@
-//! Shared types and math for the motion capture system (see SPEC.md).
+//! Shared types and math for the motion capture system (see README.md).
 //!
 //! This crate is the only dependency the extraction side and the physics/style side
 //! have in common. Keep it free of anything specific to either.

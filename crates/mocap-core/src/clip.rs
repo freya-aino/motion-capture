@@ -1,5 +1,5 @@
 //! The curve vocabulary a clip's keyframes are expressed in, and the per-kind tolerance a
-//! reduction is measured against (see SPEC.md, "A bake can ask for reduced keys").
+//! reduction is measured against (see README.md, "A bake can ask for reduced keys").
 //!
 //! These two types live here rather than in `mocap-retarget`, which owns the reduction
 //! *algorithm*, for one reason: [`crate::protocol`] has to name them — `Command::Bake` carries a

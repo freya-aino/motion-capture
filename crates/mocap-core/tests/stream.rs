@@ -1,4 +1,4 @@
-//! Direct tests for `src/stream.rs`, the Perception Stream contract (crates/mocap-core/SPEC.md).
+//! Direct tests for `src/stream.rs`, the Perception Stream contract (crates/mocap-core/README.md).
 //!
 //! These live in `tests/` rather than inline (the house convention) on purpose: `src/stream.rs`
 //! is frozen read-only for other workstreams this wave, so its coverage is added from outside.
@@ -491,7 +491,7 @@ fn unknown_fields_from_a_newer_minor_writer_are_ignored() {
 }
 
 // --------------------------------------------------------------------------------------------
-// Calibration is referenced, not embedded (SPEC.md, "Calibration is referenced, not embedded")
+// Calibration is referenced, not embedded (README.md, "Calibration is referenced, not embedded")
 // --------------------------------------------------------------------------------------------
 
 fn session_calibration() -> Calibration {

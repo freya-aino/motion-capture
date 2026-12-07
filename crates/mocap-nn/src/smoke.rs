@@ -19,7 +19,7 @@
 //!
 //! `cargo run -p mocap-nn --example gpu_smoke --features wgpu` prints the report; the unit test
 //! below runs the same `check` in `cargo test -p mocap-nn` and skips with its reason where there
-//! is no device. See SPEC.md.
+//! is no device. See README.md.
 
 /// What the check found. Exactly one of the four outcomes.
 #[derive(Clone, Debug)]

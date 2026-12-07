@@ -5,12 +5,16 @@ Living specifications for the Rust rewrite of the homemade motion capture system
 A great deal of this workspace is implemented, tested and **not validated against reality**: there are no datasets, no usable GPU and no dynamics solver here. Read [status](status.md) before reading a green test suite as a working motion-capture system.
 
 ## Conventions
-- Every spec (docs and `SPEC.md`) starts with a header block: `Status` (draft / agreed / implemented), `Owner`, `Last revised`.
+- Every spec (docs, and a crate's `SPEC.md` or `README.md`) starts with a header block: `Status` (draft / agreed / implemented), `Owner`, `Last revised`.
 - Every spec ends with an **Open questions** section. Resolved questions move into the body; unresolved ones are mirrored in [open-questions.md](open-questions.md).
 - Keywords MUST / SHOULD / MAY are used loosely, MUST marks things other specs depend on.
 
 ## Index
-Cross-cutting documents live here; each component's spec lives next to its code as `SPEC.md`.
+Cross-cutting documents live here; each component documents itself next to its code, in
+exactly one file. While that component has outstanding work the file is `SPEC.md` and carries
+the missing-work registry the [integration plan](integration-plan.md) orders; when the registry
+empties the spec becomes `README.md` and the `SPEC.md` is deleted, because the document has
+stopped being a contract about work still to do. `tools/check_docs.py` refuses both at once.
 
 | Document | Topic |
 | --- | --- |
@@ -26,10 +30,10 @@ Cross-cutting documents live here; each component's spec lives next to its code 
 | --- | --- |
 | [vision survey](research/vision-survey.md) | CNN and transformer backbones, segmentation, whole-body keypoints and SMPL-X heads: what exists, what we use per mode |
 | [retargeting survey](research/retargeting-survey.md) | Learned retargeting methods and the conclusions drawn |
-| [mocap-core](../crates/mocap-core/SPEC.md) | Perception Stream: contract between extraction and mapper |
+| [mocap-core](../crates/mocap-core/README.md) | Perception Stream: contract between extraction and mapper |
 | [mocap-vision](../crates/mocap-vision/SPEC.md) | Hierarchical extraction and multi-camera fusion |
 | [mocap-burn](../crates/mocap-burn/SPEC.md) | Burn/wgpu stack, backbones, heads, losses, legacy quirks |
-| [mocap-nn](../crates/mocap-nn/SPEC.md) | The tensor-framework seam: the only crate besides `mocap-burn` that may name `burn` |
+| [mocap-nn](../crates/mocap-nn/README.md) | The tensor-framework seam: the only crate besides `mocap-burn` that may name `burn` |
 | [mocap-data](../crates/mocap-data/SPEC.md) | Object storage, dataset readers, augmentation |
 | [mocap-train](../crates/mocap-train/SPEC.md) | Training loop, checkpoints, tracking |
 | [mocap-io](../crates/mocap-io/SPEC.md) | Takes, importers |
