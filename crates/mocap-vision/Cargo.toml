@@ -11,5 +11,6 @@ mocap-data.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 mocap-io.workspace = true
+mocap-rig.workspace = true
 tracing.workspace = true
 toml.workspace = true
