@@ -32,6 +32,14 @@ from typing import Any
 __all__ = [
     "PROTOCOL_VERSION",
     "DEFAULT_TCP_PORT",
+    "CAPABILITY_BAKE_REDUCE",
+    "CAPABILITY_DESCRIBE_RIG",
+    "ADDITIVE_CAPABILITIES",
+    "CANONICAL_SKELETON",
+    "JointGroup",
+    "joint_group",
+    "RigDescription",
+    "rig_description",
     "refusal_kind",
     "CLIENT_NAME",
     "compatible",
@@ -61,6 +69,26 @@ PROTOCOL_VERSION = (0, 2)
 #: `mocap_daemon::DEFAULT_TCP_PORT`. The daemon publishes this so the addon does not have to
 #: guess; keep the two in step.
 DEFAULT_TCP_PORT = 9510
+
+#: Handshake capability names for the additive *commands*, mirroring
+#: `mocap_core::protocol::capability`. An additive field is ignorable by an older peer and needs
+#: no capability; an additive command is not, because a daemon predating it cannot decode the
+#: variant at all -- it drops the connection (`DMN-16`) rather than refusing the request. So a
+#: client looks for the name in `Welcome.capabilities` *before* sending the command.
+CAPABILITY_BAKE_REDUCE = "bake_reduce"
+CAPABILITY_DESCRIBE_RIG = "describe_rig"
+
+#: `capability::ADDITIVE`, for a client that mirrors the list.
+ADDITIVE_CAPABILITIES = (CAPABILITY_BAKE_REDUCE, CAPABILITY_DESCRIBE_RIG)
+
+#: `mocap_core::topology::CANONICAL_BODY`: the topology id `PoseFrame.skeleton_id` carries for
+#: canonical poses, and so the id a client asks `DescribeRig` about when it has read no pose yet.
+#:
+#: It is a *topology* id, not a joint count to rely on: the daemon answers it with whichever rig
+#: the question resolved to, so a session driving a 53-joint character answers this id with 53
+#: joints (measured -- see `addons/blender/SPEC.md`, "Asking the daemon for the rig"). Read
+#: `len(RigDescription.names)`, never this name.
+CANONICAL_SKELETON = "canonical55"
 
 #: Machine-readable handshake refusal causes, mirroring `mocap_core::protocol::RefusalKind`.
 #: Unit variants arrive externally tagged, i.e. as the bare variant name. A cause this addon
@@ -165,6 +193,100 @@ class SessionState:
     IDLE = "Idle"
     CAPTURING = "Capturing"
     FINISHED = "Finished"
+
+
+class JointGroup:
+    """`protocol::JointGroup`, which is `#[serde(rename_all = "snake_case")]`.
+
+    The vocabulary `mocap-rig`'s own rig description files spell, so a client that reads both
+    sees one set of names. `OTHER` is the catch-all *and* the `Default`, for the same reason
+    `RefusalKind::Other` is: a group added to the rig later has to be skippable by a client that
+    has never heard of it. A joint that reads as `OTHER` is one this client cannot place in a
+    layer, so it says so rather than guessing (`RigDescription.unplaceable`).
+    """
+
+    TORSO = "torso"
+    HEAD = "head"
+    FACE = "face"
+    ARM = "arm"
+    HAND = "hand"
+    FINGER = "finger"
+    LEG = "leg"
+    FOOT = "foot"
+    OTHER = "other"
+
+    #: `JointGroup::NAMES`, in the Rust enum's order.
+    ALL = (TORSO, HEAD, FACE, ARM, HAND, FINGER, LEG, FOOT, OTHER)
+
+
+def joint_group(name: Any) -> str:
+    """A wire group name, with anything unknown read as `other`.
+
+    This is `JointGroup`'s hand-written `Deserialize` on the Rust side, which answers its
+    catch-all rather than failing, and the reason it is hand-written there is the reason this
+    normalises here: a group added to the rig must stay a minor version bump.
+    """
+    return name if name in JointGroup.ALL else JointGroup.OTHER
+
+
+class RigDescription:
+    """A decoded `Reply::Rig` -- `protocol::RigDescription` (`CORE-8`, `CORE-11`).
+
+    The answer to "which joints does this session's skeleton have, in which order, and which
+    part of the body is each one in". It is what lets a client partition a bake into layers
+    without mirroring the rig.
+
+    **The length is not a constant.** A rig profile omits optional bones -- `RIG-5`'s toe-less
+    profile drops `toe_l`/`toe_r`, and a session's own target character may drop more -- so
+    `names` is the answer and nothing here derives a count from `skeleton_id`.
+    """
+
+    __slots__ = ("skeleton_id", "names", "groups", "face_set")
+
+    def __init__(self, skeleton_id: str, joints, face_set: str | None = None) -> None:
+        pairs = tuple((str(name), joint_group(group)) for name, group in joints)
+        self.skeleton_id = skeleton_id
+        #: Joint names in `PoseFrame.pose.rotations` order: index `i` is `Curve::Bone(i)`.
+        self.names: tuple[str, ...] = tuple(name for name, _ in pairs)
+        #: `JointGroup` per joint index, which is all the layer partition needs.
+        self.groups: tuple[str, ...] = tuple(group for _, group in pairs)
+        #: The face set `pose.face` is ordered by (e.g. `arkit52`), or `None` for a faceless rig.
+        self.face_set = face_set
+
+    def __len__(self) -> int:
+        return len(self.names)
+
+    @property
+    def joints(self) -> tuple[tuple[str, str], ...]:
+        """`(name, group)` per joint index."""
+        return tuple(zip(self.names, self.groups))
+
+    @property
+    def unplaceable(self) -> tuple[int, ...]:
+        """Indices whose group this client does not know, so cannot place in a layer."""
+        return tuple(i for i, g in enumerate(self.groups) if g == JointGroup.OTHER)
+
+    def summary(self) -> str:
+        """One line for the Bake panel."""
+        face = self.face_set or "no face"
+        line = f"{self.skeleton_id}: {len(self.names)} joints, {face}"
+        unplaceable = self.unplaceable
+        if unplaceable:
+            line += f", {len(unplaceable)} joint(s) in a group this addon does not know"
+        return line
+
+    def __repr__(self) -> str:  # pragma: no cover - diagnostics only
+        return f"RigDescription({self.skeleton_id!r}, {len(self.names)} joints)"
+
+
+def rig_description(payload: Any) -> RigDescription:
+    """Decode `Reply::Rig`'s payload (the `RigDescription` struct) into `RigDescription`."""
+    joints = payload.get("joints") or ()
+    return RigDescription(
+        str(payload.get("skeleton_id", "")),
+        [(j.get("name", ""), j.get("group")) for j in joints],
+        payload.get("face_set"),
+    )
 
 
 # --------------------------------------------------------------------------------------
@@ -276,6 +398,31 @@ class Commands:
         step: int = 1,
     ) -> Any:
         return {"Bake": {"take": take, "start": start, "end": end, "step": int(step)}}
+
+    @staticmethod
+    def describe_rig(skeleton_id: str, session: int | None = None) -> Any:
+        """`Command::DescribeRig` -- answered with `Reply::Rig` (`CORE-8`, `CORE-11`).
+
+        **Gated on `CAPABILITY_DESCRIBE_RIG`**: this is an additive *command*, so a daemon that
+        predates it cannot decode the variant and drops the connection (`DMN-16`) rather than
+        refusing the request. Ask only a daemon whose `Welcome` advertised it --
+        `DaemonClient.describe_rig` is the gated path.
+
+        `session` names whose skeleton to describe: `None` is the daemon's own rig, an id is
+        that session's own target character, which is the case `CORE-11` exists for. The field
+        is `#[serde(default)] Option<SessionId>` on the Rust side, so **omitting the key and
+        sending an explicit null are the same thing on the wire** -- both decode to `None`, and
+        serde ignores the key for a daemon that has `DescribeRig` but not the field. The null is
+        sent rather than the key dropped, because that is what every other optional field in
+        this module does (`style`, `session_options`, `bake`) and what the golden vectors in
+        `tests/test_protocol.py` tie to `ciborium`; `tests/test_daemon_launch.py` asserts the
+        real daemon answers both spellings identically.
+
+        `skeleton_id` travels even when `session` does, and is echoed in the reply: a client
+        asking an *older* daemon about its character names a skeleton that daemon does not hold
+        and is refused, rather than handed the canonical rig under its character's name.
+        """
+        return {"DescribeRig": {"skeleton_id": skeleton_id, "session": session}}
 
     @staticmethod
     def cancel_job(job: int) -> Any:

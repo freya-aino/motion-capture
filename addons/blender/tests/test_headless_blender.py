@@ -95,10 +95,20 @@ CANONICAL_RIG = (
 LAYERS = ("body", "hands", "face", "deformation")
 
 
-def canonical_groups() -> list[str]:
-    """`group` per joint from `canonical_rig.toml`, in the file's order (= topology order)."""
+def canonical_joints() -> list[dict]:
+    """`{name, group}` per joint from `canonical_rig.toml`, in file order (= topology order).
+
+    This is the `Reply::Rig` the daemon side of the session answers with: the addon carries no
+    copy of the rig any more (`ADD-8`), so the mock has to describe one for the layer partition
+    to exist at all.
+    """
     with open(CANONICAL_RIG, "rb") as f:
-        return [bone["group"] for bone in tomllib.load(f)["bone"]]
+        return [{"name": b["name"], "group": b["group"]} for b in tomllib.load(f)["bone"]]
+
+
+def canonical_groups() -> list[str]:
+    """`group` per joint, in topology order."""
+    return [joint["group"] for joint in canonical_joints()]
 
 
 def layer_of(kind: str, key, groups: list[str]) -> str:
@@ -226,6 +236,10 @@ def take_fixture() -> dict:
     }
     return {
         "frames": frames,
+        # The rig the mock describes when the addon asks (`Command::DescribeRig`), which is
+        # where the layer partition's joint groups come from.
+        "rig": {"skeleton_id": f"canonical{joints}", "joints": canonical_joints(),
+                "face_set": "arkit52"},
         "expect": {
             "root_location": blender_root(frames[-1]),
             "rotations": {
@@ -286,7 +300,7 @@ from mock_daemon import MockDaemon
 
 with open(os.environ["MOCAP_TAKE"]) as f:
     take = json.load(f)
-frames, expect = take["frames"], take["expect"]
+frames, expect, described_rig = take["frames"], take["expect"], take["rig"]
 tolerance = expect["tolerance"]
 baked = expect["bake"]
 
@@ -308,6 +322,15 @@ def replay(daemon, message):
         for frame in frames:
             daemon.event({"Pose": {"source": 1, "frame": frame}})
         daemon.event({"SessionState": {"session": 1, "state": "Finished"}})
+        return
+    if command == "DescribeRig":
+        # `DMN-13`'s answer, which the addon has to ask for rather than mirror (`ADD-8`). The
+        # `skeleton_id` is echoed, exactly as the real daemon echoes the id it was asked with.
+        asked = protocol.variant_payload(body["command"])
+        daemon.respond(
+            body["id"],
+            {"Rig": dict(described_rig, skeleton_id=asked["skeleton_id"])},
+        )
         return
     if command == "Bake":
         daemon.respond(body["id"], {"JobStarted": {"job": JOB}})
@@ -389,10 +412,34 @@ try:
     assert len(applied) >= expect["frame_count"], f"only {len(applied)} poses arrived"
     assert runtime.bake is None, "no bake was asked for, yet one is in flight"
 
+    # -- the rig, asked for rather than mirrored (`ADD-8`) -------------------------------
+    # Nothing above sends `DescribeRig`: the addon does, because the handshake advertised
+    # `describe_rig`, and until the answer lands there are no joint groups and a bake would be
+    # a single body layer. So the session waits for it, which is also what the Bake operator
+    # refuses to do without.
+    deadline = time.monotonic() + 30.0
+    while not runtime.rig_described and time.monotonic() < deadline:
+        runtime.drain(apply_pose=counting)
+    assert runtime.rig_described, f"the rig was never described: {runtime.rig_line}"
+    assert not runtime.rig_pending, runtime.rig_line
+    assert runtime.rig.names == tuple(j["name"] for j in described_rig["joints"]), (
+        runtime.rig.names[:6]
+    )
+    assert runtime.groups == tuple(j["group"] for j in described_rig["joints"])
+    assert runtime.rig.face_set == "arkit52", runtime.rig.face_set
+    assert runtime.rig.unplaceable == (), runtime.rig.unplaceable
+
     # -- what the daemon received --------------------------------------------------------
     sent = [protocol.variant_payload(m)["command"] for m in daemon.received]
     created = [c for c in sent if protocol.variant_name(c) == "CreateSession"]
     assert created, f"the addon sent no CreateSession: {sent}"
+    # The rig was asked about *by session* (`CORE-11`): a session may drive a character of its
+    # own, whose skeleton is not the daemon's.
+    describes = [protocol.variant_payload(c) for c in sent
+                 if protocol.variant_name(c) == "DescribeRig"]
+    assert describes, f"the addon never asked for the rig: {[protocol.variant_name(c) for c in sent]}"
+    assert describes[-1]["session"] == 1, describes
+    assert describes[-1]["skeleton_id"] == protocol.CANONICAL_SKELETON, describes
     options = protocol.variant_payload(created[0])
     assert options["mode"] == "transfer", options
     source = protocol.variant_payload(options["source"])

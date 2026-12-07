@@ -10,10 +10,16 @@ matcher refused to guess.
 from __future__ import annotations
 
 import json
+import tomllib
 import unittest
 from pathlib import Path
 
 from mocap_blender import rigmap
+
+#: The Canonical Rig's own description, which owns the joint names and their order.
+CANONICAL_RIG = (
+    Path(__file__).resolve().parents[3] / "crates" / "mocap-rig" / "data" / "canonical_rig.toml"
+)
 
 #: The shipped Rigify baseline: the meta-rig's own bone names, the rig a user starts from.
 METARIG = (
@@ -58,6 +64,34 @@ def mixamo_bones() -> list[str]:
             f"mixamorig:{side}Toe_End",
         ]
     return names
+
+
+class TheCanonicalNameList(unittest.TestCase):
+    """`rigmap.CANONICAL_NAMES` against `canonical_rig.toml`'s `[[bone]]` list, in file order.
+
+    This list is the one piece of the Canonical Rig the addon still holds, and `ADD-8` left it
+    deliberately: bone matching is Character setup, which runs on a scene with no daemon
+    connection, so there is no handshake to ask (`rigmap`'s module docstring). What it can be
+    held to is this -- the names, bone by bone, so the copy cannot drift silently. The *groups*
+    are not here and are not anywhere in the addon: they come from `Reply::Rig`.
+    """
+
+    def test_the_names_and_their_order_match_the_rust_data(self):
+        with open(CANONICAL_RIG, "rb") as f:
+            bones = tomllib.load(f)["bone"]
+        self.assertEqual(
+            tuple(bone["name"] for bone in bones), rigmap.CANONICAL_NAMES
+        )
+
+    def test_the_index_is_the_topology_order_poses_are_indexed_by(self):
+        self.assertEqual(rigmap.CANONICAL_INDEX["pelvis"], 0)
+        self.assertEqual(
+            [rigmap.CANONICAL_NAMES[i] for i in sorted(rigmap.CANONICAL_INDEX.values())],
+            list(rigmap.CANONICAL_NAMES),
+        )
+
+    def test_nothing_here_carries_a_joint_group(self):
+        self.assertFalse(hasattr(rigmap, "CANONICAL_JOINTS"), "the group mirror came back")
 
 
 class Fingerprints(unittest.TestCase):

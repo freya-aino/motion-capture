@@ -252,6 +252,9 @@ class MOCAP_PT_bake(_Base):
         row.prop(s, "bake_step")
         layout.prop(s, "bake_interpolation")
         layout.prop(s, "bake_confidence")
+        # Where the layer partition's joint groups come from, and so where their absence has
+        # to be visible rather than noticed in the result (`ADD-8`).
+        layout.label(text=runtime.rig_line)
         layout.operator("mocap.bake")
         if runtime.last_bake is not None:
             layout.label(text=runtime.last_bake.summary())

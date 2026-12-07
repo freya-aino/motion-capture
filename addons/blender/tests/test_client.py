@@ -246,6 +246,104 @@ class Failures(ClientCase):
         self.assertLess(time.monotonic() - started, 10.0)
 
 
+class CapabilityGating(ClientCase):
+    """`ADD-8`: an additive command is sent only to a daemon whose handshake advertised it.
+
+    The mock here is the right instrument for the gate, because the case under test is a daemon
+    that does *not* advertise the capability -- the real `mocap serve` always does, so it cannot
+    play that part. The other half, the command the real daemon actually answers, is
+    `test_daemon_launch.py`'s `RealDaemon`.
+    """
+
+    #: A daemon predating the additive command: the real list without `describe_rig`.
+    OLDER = ("frames", "poses", "engine", "governor", "takes", "bvh", "gltf", "bake")
+
+    def connected(self, **kwargs):
+        d = self.daemon(**kwargs)
+        c = self.client(d)
+        c.connect()
+        c.wait_until_connected(timeout=5.0)
+        return d, c
+
+    def test_supports_reads_the_handshakes_own_capability_list(self):
+        _d, c = self.connected()
+        self.assertTrue(c.supports(protocol.CAPABILITY_DESCRIBE_RIG))
+        self.assertFalse(c.supports("teleportation"))
+
+    def test_an_unadvertised_command_is_refused_locally_without_being_sent(self):
+        d, c = self.connected(capabilities=self.OLDER)
+        self.assertFalse(c.supports(protocol.CAPABILITY_DESCRIBE_RIG))
+        self.assertIsNone(c.request_describe_rig())
+        with self.assertRaises(client_mod.Unsupported):
+            c.describe_rig()
+        # Nothing reached the daemon: the point is not to lose the connection to it.
+        time.sleep(0.2)
+        self.assertEqual(d.received, [])
+        self.assertTrue(c.connected)
+
+    def test_before_the_handshake_lands_nothing_is_supported(self):
+        d = self.daemon()
+        c = self.client(d)
+        self.assertFalse(c.supports(protocol.CAPABILITY_DESCRIBE_RIG))
+        self.assertIsNone(c.request_describe_rig())
+
+    def test_an_advertised_describe_rig_round_trips_into_a_rig_description(self):
+        joints = [
+            {"name": "pelvis", "group": "torso"},
+            {"name": "hand_l", "group": "hand"},
+            {"name": "tail", "group": "tail"},
+        ]
+
+        def handler(daemon, message):
+            if protocol.variant_name(message) != "Request":
+                return
+            body = protocol.variant_payload(message)
+            command = body["command"]
+            self.assertEqual(protocol.variant_name(command), "DescribeRig")
+            asked = protocol.variant_payload(command)
+            daemon.respond(
+                body["id"],
+                {
+                    "Rig": {
+                        "skeleton_id": asked["skeleton_id"],
+                        "joints": joints,
+                        "face_set": "arkit52",
+                    }
+                },
+            )
+
+        _d, c = self.connected(handler=handler)
+        rig = c.describe_rig("canonical55", session=3, timeout=5.0)
+        self.assertEqual(rig.skeleton_id, "canonical55")
+        self.assertEqual(rig.names, ("pelvis", "hand_l", "tail"))
+        self.assertEqual(rig.groups, ("torso", "hand", protocol.JointGroup.OTHER))
+        self.assertEqual(rig.face_set, "arkit52")
+
+    def test_a_refusal_comes_back_as_the_daemons_own_message(self):
+        def handler(daemon, message):
+            if protocol.variant_name(message) != "Request":
+                return
+            daemon.respond_err(
+                protocol.variant_payload(message)["id"], "this daemon has no skeleton 'x'"
+            )
+
+        _d, c = self.connected(handler=handler)
+        with self.assertRaises(client_mod.ClientError) as caught:
+            c.describe_rig("x", timeout=5.0)
+        self.assertIn("no skeleton 'x'", str(caught.exception))
+
+    def test_the_wrong_reply_is_not_read_as_a_rig(self):
+        def handler(daemon, message):
+            if protocol.variant_name(message) != "Request":
+                return
+            daemon.respond(protocol.variant_payload(message)["id"], "Ok")
+
+        _d, c = self.connected(handler=handler)
+        with self.assertRaises(client_mod.ClientError) as caught:
+            c.describe_rig(timeout=5.0)
+        self.assertIn("expected Reply::Rig", str(caught.exception))
+
+
 class Queue(ClientCase):
     def test_draining_preserves_message_order(self):
         count = 200

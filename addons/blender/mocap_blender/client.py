@@ -31,6 +31,7 @@ __all__ = [
     "ConnectionClosed",
     "HandshakeError",
     "VersionMismatch",
+    "Unsupported",
     "Cancelled",
     "CancelToken",
     "DaemonClient",
@@ -63,6 +64,15 @@ class VersionMismatch(HandshakeError):
 
 class Cancelled(ClientError):
     """A wait was cancelled through its `CancelToken`."""
+
+
+class Unsupported(ClientError):
+    """An additive command was asked for that this daemon's handshake did not advertise.
+
+    Raised *instead of sending*, which is the point: a daemon predating an additive command
+    cannot decode the variant and drops the connection (`DMN-16`), so a blind send costs the
+    connection rather than earning a refusal.
+    """
 
 
 class State:
@@ -294,6 +304,53 @@ class DaemonClient:
 
     def push_frame(self, session: int, frame: Any) -> None:
         self.send(protocol.push_frame(session, frame))
+
+    # -- capability-gated commands ----------------------------------------------------
+
+    def supports(self, capability: str) -> bool:
+        """Whether the handshake advertised `capability`; `False` before it has landed."""
+        welcome = self.welcome
+        return welcome is not None and welcome.has(capability)
+
+    def describe_rig(
+        self,
+        skeleton_id: str = protocol.CANONICAL_SKELETON,
+        session: int | None = None,
+        timeout: float = 10.0,
+        cancel: CancelToken | None = None,
+    ) -> protocol.RigDescription:
+        """`Command::DescribeRig`, gated on the capability. Blocking: never the main thread.
+
+        Raises `Unsupported` -- without sending anything -- when this daemon did not advertise
+        `describe_rig`, and `ClientError` with the daemon's own message when it refuses the
+        skeleton id or the session.
+        """
+        if not self.supports(protocol.CAPABILITY_DESCRIBE_RIG):
+            raise Unsupported(
+                "this daemon does not advertise 'describe_rig', so it cannot describe its rig; "
+                "a bake against it has no joint groups and becomes one body layer"
+            )
+        reply = self.call(
+            protocol.Commands.describe_rig(skeleton_id, session),
+            timeout=timeout,
+            cancel=cancel,
+        )
+        name = protocol.variant_name(reply)
+        if name != "Rig":
+            raise ClientError(f"expected Reply::Rig for DescribeRig, got {name}")
+        return protocol.rig_description(protocol.variant_payload(reply))
+
+    def request_describe_rig(
+        self, skeleton_id: str = protocol.CANONICAL_SKELETON, session: int | None = None
+    ) -> int | None:
+        """Queue a `DescribeRig` and return its request id, or `None` if it is not supported.
+
+        Non-blocking, so this is the main thread's path: the `Reply::Rig` arrives on `events`
+        and `runtime.Runtime` adopts it, the way it adopts `SessionCreated`.
+        """
+        if not self.supports(protocol.CAPABILITY_DESCRIBE_RIG):
+            return None
+        return self.request(protocol.Commands.describe_rig(skeleton_id, session))
 
     def _claim_id(self) -> int:
         with self._lock:

@@ -12,20 +12,26 @@ What is mirrored, exactly
   face weight, then the deformation channels in name order.
 * `layer_of` is `clip::layer_of`: the root and every bone that is not a hand, finger or face bone
   go to `body`; hand and finger bones to `hands`; face bones and every face weight to `face`;
-  every deformation channel to `deformation`. A bone index past the end of the rig reads as
-  `body`, which is Rust's `_ => Layer::Body` for `None`.
-* `CANONICAL_JOINTS` is the `[[bone]]` list of `crates/mocap-rig/data/canonical_rig.toml`, in
-  file order -- which is the topology order `PoseFrame.pose.rotations` is indexed by.
+  every deformation channel to `deformation`.
 
-Why the joint groups are mirrored rather than asked for
--------------------------------------------------------
-Nothing in the protocol describes the session's rig: no command returns the joint names or their
-groups, so a client that needs the grouping has to know it. `tests/test_clip.py` compares this
-copy with `canonical_rig.toml` bone by bone so the two cannot drift silently, and
-`addons/blender/SPEC.md` records the protocol field that would make the copy unnecessary.
+Where the joint groups come from (`ADD-8`)
+------------------------------------------
+**Not from here.** `layer_of` is given the `groups` of the session's rig as the daemon described
+it -- `Command::DescribeRig` -> `Reply::Rig`, decoded by `protocol.rig_description` and held by
+`runtime.rig` -- so there is no copy of the rig in the addon to fall out of step with it. This
+module knows only the *rule* that maps a group to a layer, which is `mocap-retarget`'s and is
+not rig data.
+
+`groups` therefore defaults to `()`, meaning **no rig has been described**: that is a daemon
+which does not advertise `describe_rig`, and every bone then reads as `body`. It is the same
+answer Rust gives a joint index its rig does not have (`_ => Layer::Body` for `None`), so the
+partition stays total and the bake still lands -- as one body layer, with no hands/face split.
+`runtime.rig_line` is where that is said out loud rather than left to be noticed.
 """
 
 from __future__ import annotations
+
+from .protocol import JointGroup
 
 __all__ = [
     "LAYERS",
@@ -37,9 +43,6 @@ __all__ = [
     "BONE",
     "WEIGHT",
     "CHANNEL",
-    "CANONICAL_SKELETON",
-    "CANONICAL_JOINTS",
-    "CANONICAL_GROUPS",
     "curves",
     "layer_of",
     "layers",
@@ -60,75 +63,11 @@ BONE = "bone"
 WEIGHT = "weight"  # `Curve::Face`, renamed here so it cannot be confused with the face *layer*
 CHANNEL = "channel"
 
-#: `skeleton_id` of the Canonical Rig: 55 joints.
-CANONICAL_SKELETON = "canonical55"
-
-#: `(name, group)` per joint, from `crates/mocap-rig/data/canonical_rig.toml` in file order.
-CANONICAL_JOINTS: tuple[tuple[str, str], ...] = (
-    ("pelvis", "torso"),
-    ("spine", "torso"),
-    ("chest", "torso"),
-    ("upper_chest", "torso"),
-    ("neck", "head"),
-    ("head", "head"),
-    ("jaw", "face"),
-    ("eye_l", "face"),
-    ("eye_r", "face"),
-    ("clavicle_l", "arm"),
-    ("upper_arm_l", "arm"),
-    ("forearm_l", "arm"),
-    ("hand_l", "hand"),
-    ("thumb_1_l", "finger"),
-    ("thumb_2_l", "finger"),
-    ("thumb_3_l", "finger"),
-    ("index_1_l", "finger"),
-    ("index_2_l", "finger"),
-    ("index_3_l", "finger"),
-    ("middle_1_l", "finger"),
-    ("middle_2_l", "finger"),
-    ("middle_3_l", "finger"),
-    ("ring_1_l", "finger"),
-    ("ring_2_l", "finger"),
-    ("ring_3_l", "finger"),
-    ("pinky_1_l", "finger"),
-    ("pinky_2_l", "finger"),
-    ("pinky_3_l", "finger"),
-    ("clavicle_r", "arm"),
-    ("upper_arm_r", "arm"),
-    ("forearm_r", "arm"),
-    ("hand_r", "hand"),
-    ("thumb_1_r", "finger"),
-    ("thumb_2_r", "finger"),
-    ("thumb_3_r", "finger"),
-    ("index_1_r", "finger"),
-    ("index_2_r", "finger"),
-    ("index_3_r", "finger"),
-    ("middle_1_r", "finger"),
-    ("middle_2_r", "finger"),
-    ("middle_3_r", "finger"),
-    ("ring_1_r", "finger"),
-    ("ring_2_r", "finger"),
-    ("ring_3_r", "finger"),
-    ("pinky_1_r", "finger"),
-    ("pinky_2_r", "finger"),
-    ("pinky_3_r", "finger"),
-    ("thigh_l", "leg"),
-    ("shin_l", "leg"),
-    ("foot_l", "foot"),
-    ("toe_l", "foot"),
-    ("thigh_r", "leg"),
-    ("shin_r", "leg"),
-    ("foot_r", "foot"),
-    ("toe_r", "foot"),
-)
-
-#: The group per joint index, which is all `layer_of` needs.
-CANONICAL_GROUPS: tuple[str, ...] = tuple(group for _, group in CANONICAL_JOINTS)
-
-#: `Group::Hand | Group::Finger -> Layer::Hands`.
-_HAND_GROUPS = frozenset({"hand", "finger"})
+#: `Group::Hand | Group::Finger -> Layer::Hands`. Spelled through `protocol.JointGroup` so the
+#: group vocabulary has one home: the one the daemon's description uses.
+_HAND_GROUPS = frozenset({JointGroup.HAND, JointGroup.FINGER})
 #: `Group::Face -> Layer::Face`.
-_FACE_GROUPS = frozenset({"face"})
+_FACE_GROUPS = frozenset({JointGroup.FACE})
 
 #: Floats per curve kind, i.e. how many Blender f-curves one curve becomes.
 _COMPONENTS = {ROOT: 3, BONE: 4, WEIGHT: 1, CHANNEL: 1}
@@ -150,8 +89,13 @@ def curves(
     return out
 
 
-def layer_of(curve: tuple, groups=CANONICAL_GROUPS) -> str:
-    """`clip::layer_of`: total, and the same for every clip on a given rig."""
+def layer_of(curve: tuple, groups=()) -> str:
+    """`clip::layer_of`: total, and the same for every clip on a given rig.
+
+    `groups` is the described rig's `JointGroup` per joint index (`protocol.RigDescription`).
+    Empty -- no rig described -- puts every bone in `body`, exactly as an index the rig does
+    not have does.
+    """
     kind = curve[0]
     if kind == ROOT:
         return BODY
@@ -174,7 +118,7 @@ def layers(
     joints: int,
     face_len: int = 0,
     channel_names=(),
-    groups=CANONICAL_GROUPS,
+    groups=(),
 ) -> dict[str, list[tuple]]:
     """`Clip::layers`: every curve placed in exactly one layer, every layer present."""
     out: dict[str, list[tuple]] = {name: [] for name in LAYERS}

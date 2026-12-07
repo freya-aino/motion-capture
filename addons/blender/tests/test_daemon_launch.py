@@ -31,11 +31,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
+from pathlib import Path
 
 import blender_env
 from mocap_blender import client as client_mod
-from mocap_blender import daemon, protocol
+from mocap_blender import clip, daemon, protocol
+from mocap_blender import runtime as runtime_mod
 from mocap_blender.runtime import Runtime
 
 from mock_daemon import CAPABILITIES as MOCK_CAPABILITIES
@@ -43,6 +46,11 @@ from mock_daemon import SERVER_NAME as MOCK_SERVER_NAME
 
 #: The built `mocap` binary, or the reason the real-daemon tests cannot run.
 MOCAP_BIN, MOCAP_BIN_SKIP = blender_env.mocap_binary()
+
+#: The rig the daemon ships, which its `DescribeRig` has to answer with (`ADD-8`).
+CANONICAL_RIG = (
+    Path(__file__).resolve().parents[3] / "crates" / "mocap-rig" / "data" / "canonical_rig.toml"
+)
 
 #: `daemon_args` an addon user configures: `mocap` is a multi-command binary (`CLI-5`).
 SERVE = ["serve"]
@@ -315,22 +323,190 @@ class RealDaemon(unittest.TestCase):
             welcome.server, MOCK_SERVER_NAME, "mock_daemon.SERVER_NAME has drifted"
         )
 
-    def test_the_real_capability_list_is_the_mocks_plus_describe_rig(self):
-        """The difference the mock hides, and it is additive: the mock advertises nothing extra.
+    def test_the_real_capability_list_is_the_mocks(self):
+        """The mock's list and the daemon's `CAPABILITIES`, held equal in both directions.
 
-        `describe_rig` is `DMN-13`'s additive command, gated on exactly this capability. The
-        addon reads capabilities but has no `Commands` constructor for it, so the one thing the
-        real handshake offers that the mock does not is a command the addon cannot send; that is
-        recorded here rather than left to be discovered.
+        `describe_rig` is `DMN-13`'s additive command. `ADD-7` found it advertised here and
+        absent from the mock, which is how it was discovered that the addon had no constructor
+        for it; `ADD-8` added both, so the two lists are now equal and this test is what keeps
+        them so -- a capability added on either side fails here until the other follows.
         """
         self.serve()
         advertised = set(self.connected().welcome.capabilities)
-        self.assertEqual(advertised - set(MOCK_CAPABILITIES), {"describe_rig"})
-        self.assertEqual(set(MOCK_CAPABILITIES) - advertised, set())
-        self.assertFalse(
-            any(n.lower() == "describe_rig" for n in dir(protocol.Commands)),
-            "the addon grew a DescribeRig command: the mock's capability list must grow with it",
+        self.assertEqual(advertised, set(MOCK_CAPABILITIES))
+        self.assertIn(protocol.CAPABILITY_DESCRIBE_RIG, advertised)
+        self.assertTrue(
+            hasattr(protocol.Commands, "describe_rig"),
+            "the capability is advertised, so the addon must have a constructor for it",
         )
+
+    # -- the rig it describes (`ADD-8`) ----------------------------------------------
+
+    def test_the_real_daemon_describes_its_own_rig(self):
+        """`Command::DescribeRig` -> `Reply::Rig`, decoded by `ciborium` into the real enum.
+
+        This is what stands in for a golden byte vector: the command is checked by the consumer
+        that has to decode it, and the joint groups the addon's layer partition reads are this
+        answer rather than a copy of the rig (`ADD-8`).
+        """
+        self.serve()
+        rig = self.connected().describe_rig(timeout=30.0)
+        self.assertEqual(rig.skeleton_id, protocol.CANONICAL_SKELETON)
+        self.assertEqual(rig.face_set, "arkit52")
+        # Topology order: index `i` is `pose.rotations[i]` and `Curve::Bone(i)`.
+        self.assertEqual(rig.names[:4], ("pelvis", "spine", "chest", "upper_chest"))
+        self.assertEqual(rig.names[-1], "toe_r")
+        self.assertEqual(len(rig), 55)
+        # Every joint is in a group this addon can place in a layer.
+        self.assertEqual(rig.unplaceable, ())
+        self.assertEqual(rig.groups[0], protocol.JointGroup.TORSO)
+        self.assertEqual(rig.groups[rig.names.index("hand_l")], protocol.JointGroup.HAND)
+
+    def test_the_description_matches_the_rig_the_daemon_ships(self):
+        """Name for name against `crates/mocap-rig/data/canonical_rig.toml`.
+
+        Not a second mirror: it is the check that the answer the addon now depends on is the
+        rig in the repository, which is what makes deleting the addon's copy safe.
+        """
+        with open(CANONICAL_RIG, "rb") as f:
+            bones = tomllib.load(f)["bone"]
+        self.serve()
+        rig = self.connected().describe_rig(timeout=30.0)
+        self.assertEqual(rig.joints, tuple((b["name"], b["group"]) for b in bones))
+
+    def test_an_omitted_session_and_an_explicit_null_are_the_same_question(self):
+        """`#[serde(default)] Option<SessionId>`: the addon sends the null, so both are run
+        against the real decoder and asserted to answer identically."""
+        self.serve()
+        c = self.connected()
+        with_null = c.call(
+            protocol.Commands.describe_rig(protocol.CANONICAL_SKELETON), timeout=30.0
+        )
+        self.assertIsNone(
+            protocol.Commands.describe_rig(protocol.CANONICAL_SKELETON)["DescribeRig"]["session"]
+        )
+        omitted = c.call(
+            {"DescribeRig": {"skeleton_id": protocol.CANONICAL_SKELETON}}, timeout=30.0
+        )
+        self.assertEqual(with_null, omitted)
+        self.assertEqual(protocol.variant_name(with_null), "Rig")
+
+    def test_a_skeleton_the_daemon_does_not_hold_is_refused(self):
+        """The safety property `CORE-11` kept: refused, not answered about the wrong rig."""
+        self.serve()
+        c = self.connected()
+        with self.assertRaises(client_mod.ClientError) as caught:
+            c.describe_rig("not-a-skeleton", timeout=30.0)
+        self.assertIn("no skeleton 'not-a-skeleton'", str(caught.exception))
+        # Refusing is not dropping the connection: the client is still usable.
+        self.assertTrue(c.connected)
+        self.assertEqual(len(c.describe_rig(timeout=30.0)), 55)
+
+    def test_a_session_driving_its_own_character_is_described_by_that_character(self):
+        """`CORE-11` and the toe-less case `ADD-8` asks for, against the real daemon.
+
+        `SessionOptions::target` is how a session names a character of its own, and a character
+        that drops `toe_l`/`toe_r` is `RIG-5`'s toe-less profile reached through the protocol:
+        53 joints for a rig whose canonical form has 55. The target is built as a literal here
+        because the addon has no `TargetCharacter` builder yet -- character setup does not
+        collect one (`ADD-2`) -- so what is under test is the *description*, not the sending.
+        """
+        self.serve()
+        c = self.connected()
+        target = {
+            "schema": 1,
+            "name": "toeless",
+            "drop": ["toe_l", "toe_r"],
+            "insert": [],
+            "proportions": {"scale": 1.0, "group": {}},
+            "names": {},
+            "mapping": {},
+        }
+        options = dict(
+            protocol.session_options(
+                mode=protocol.Mode.LIVE, source=protocol.source_push()
+            ),
+            target=target,
+        )
+        session = c.call(protocol.Commands.create_session(options), timeout=30.0)[
+            "SessionCreated"
+        ]["session"]
+
+        rig = c.describe_rig("toeless", session=session, timeout=30.0)
+        self.assertEqual(rig.skeleton_id, "toeless")
+        self.assertEqual(len(rig), 53)
+        self.assertNotIn("toe_l", rig.names)
+        self.assertNotIn("toe_r", rig.names)
+        self.assertEqual(rig.names[-1], "foot_r")
+        self.assertEqual(rig.unplaceable, ())
+        # The layer partition over the rig the session actually drives.
+        layers = clip.layers(len(rig), face_len=52, groups=rig.groups)
+        self.assertEqual(len(layers[clip.HANDS]), 32)
+        self.assertEqual(len(layers[clip.BODY]), 19)
+        self.assertEqual(sum(len(v) for v in layers.values()), 1 + 53 + 52)
+
+        # The daemon's own rig is still the 55-joint one: the session's character is the
+        # session's, and asking without the field does not see it.
+        self.assertEqual(len(c.describe_rig(timeout=30.0)), 55)
+
+    def test_the_echoed_skeleton_id_does_not_identify_the_rig_that_answered(self):
+        """Measured, and it is why `runtime` keys a description by the request it answers.
+
+        `describe_rig` accepts two spellings -- the topology id and the rig's own name -- and
+        checks them against *whichever rig the session resolved to*. So a session driving a
+        53-joint character answers `canonical55`, a name whose own topology has 55 joints, with
+        53 joints and echoes the id back unchanged. The echo is therefore not an identifier,
+        and `len(rig)` is the only honest joint count. Reported against `mocap-daemon`.
+        """
+        self.serve()
+        c = self.connected()
+        target = {
+            "schema": 1,
+            "name": "toeless",
+            "drop": ["toe_l", "toe_r"],
+            "insert": [],
+            "proportions": {"scale": 1.0, "group": {}},
+            "names": {},
+            "mapping": {},
+        }
+        options = dict(
+            protocol.session_options(
+                mode=protocol.Mode.LIVE, source=protocol.source_push()
+            ),
+            target=target,
+        )
+        session = c.call(protocol.Commands.create_session(options), timeout=30.0)[
+            "SessionCreated"
+        ]["session"]
+        rig = c.describe_rig(protocol.CANONICAL_SKELETON, session=session, timeout=30.0)
+        self.assertEqual(rig.skeleton_id, protocol.CANONICAL_SKELETON)
+        self.assertEqual(len(rig), 53, "the id says 55; the answer is the session's character")
+
+    def test_a_session_the_daemon_does_not_have_is_refused(self):
+        self.serve()
+        c = self.connected()
+        with self.assertRaises(client_mod.ClientError) as caught:
+            c.describe_rig(protocol.CANONICAL_SKELETON, session=999, timeout=30.0)
+        self.assertIn("no session 999", str(caught.exception))
+
+    def test_the_addon_asks_the_real_daemon_for_the_rig_on_its_own(self):
+        """End to end through `Runtime`'s pump: connect, drain, and the groups are there.
+
+        Nothing in this test sends `DescribeRig`; the addon does, because the handshake
+        advertised it, and the answer is what `runtime.groups` then holds.
+        """
+        self.serve()
+        rt = runtime_mod.Runtime()
+        self.addCleanup(rt.disconnect)
+        rt.connect(socket_path=self.socket)
+        rt.client.wait_until_connected(timeout=30.0)
+        deadline = time.monotonic() + 30.0
+        while not rt.rig_described and time.monotonic() < deadline:
+            rt.drain()
+        self.assertTrue(rt.rig_described, rt.rig_line)
+        self.assertEqual(len(rt.groups), 55)
+        self.assertEqual(rt.rig_session, None, "the first ask is about the daemon's own rig")
+        self.assertIn("55 joints", rt.rig_line)
 
     # -- a session -------------------------------------------------------------------
 

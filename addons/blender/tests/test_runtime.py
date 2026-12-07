@@ -11,7 +11,7 @@ from mocap_blender.runtime import Runtime
 class FakeClient:
     """Stands in for `DaemonClient`: a fixed list of messages plus recorded requests."""
 
-    def __init__(self, messages):
+    def __init__(self, messages, capabilities=()):
         self._messages = list(messages)
         self.requests = []
         self.state = "connected"
@@ -19,6 +19,22 @@ class FakeClient:
         self.welcome = None
         self.transport = "unix"
         self.closed = False
+        #: What this daemon's handshake advertised. Empty by default, so the gated commands
+        #: `Runtime` sends on its own are not sent in the tests that are not about them.
+        self.capabilities = set(capabilities)
+
+    @property
+    def connected(self):
+        return self.state == "connected"
+
+    def supports(self, capability):
+        return capability in self.capabilities
+
+    def request_describe_rig(self, skeleton_id, session=None):
+        """`DaemonClient.request_describe_rig`: gated, and `None` means nothing was sent."""
+        if not self.supports(protocol.CAPABILITY_DESCRIBE_RIG):
+            return None
+        return self.request(protocol.Commands.describe_rig(skeleton_id, session))
 
     def drain(self, limit=256):
         out, self._messages = self._messages[:limit], self._messages[limit:]
@@ -164,6 +180,142 @@ class Dispatch(unittest.TestCase):
         self.assertTrue(client.closed)
         self.assertIsNone(self.runtime.client)
         self.assertIsNone(self.runtime.session)
+
+
+def rig_reply(request_id, joints, skeleton_id="canonical55", face_set="arkit52"):
+    """A `Response` carrying `Reply::Rig`, shaped as the daemon sends it."""
+    return {
+        "Response": {
+            "id": request_id,
+            "result": {
+                "Ok": {
+                    "Rig": {
+                        "skeleton_id": skeleton_id,
+                        "joints": [{"name": n, "group": g} for n, g in joints],
+                        "face_set": face_set,
+                    }
+                }
+            },
+        }
+    }
+
+
+JOINTS = (("pelvis", "torso"), ("hand_l", "hand"), ("jaw", "face"))
+
+
+class TheRigDescription(unittest.TestCase):
+    """`ADD-8`: the addon asks the daemon for the rig, and nothing asks blind.
+
+    The description is adopted the way `SessionCreated` is -- on the main thread, out of the
+    drained `Response` -- so no socket round trip happens where Blender's UI could block on it.
+    """
+
+    def setUp(self):
+        self.runtime = Runtime()
+        self.capable = (protocol.CAPABILITY_DESCRIBE_RIG,)
+
+    def test_a_daemon_that_does_not_advertise_it_is_never_sent_the_command(self):
+        """The whole reason the capability exists: a daemon predating an additive command
+        cannot decode the variant and drops the connection (`DMN-16`), so a blind send costs
+        the connection rather than earning a refusal."""
+        client = FakeClient([], capabilities=("poses", "bake"))
+        self.runtime.client = client
+        for _ in range(3):
+            self.runtime.drain()
+        self.assertEqual(client.requests, [])
+        self.assertIsNone(self.runtime.describe_rig())
+        self.assertEqual(client.requests, [])
+        # And the addon still works: no groups, which `clip.layer_of` reads as one body layer.
+        self.assertEqual(self.runtime.groups, ())
+        self.assertFalse(self.runtime.rig_pending)
+        self.assertIn("cannot describe", self.runtime.rig_line)
+
+    def test_the_daemons_own_rig_is_asked_for_once_as_soon_as_the_handshake_allows(self):
+        client = FakeClient([], capabilities=self.capable)
+        self.runtime.client = client
+        for _ in range(4):
+            self.runtime.drain()
+        self.assertEqual(
+            client.requests, [protocol.Commands.describe_rig(protocol.CANONICAL_SKELETON, None)]
+        )
+        self.assertTrue(self.runtime.rig_pending)
+        self.assertIn("waiting", self.runtime.rig_line)
+
+    def test_a_new_session_is_asked_about_by_name(self):
+        """`CORE-11`: a session may drive a character whose skeleton is not the daemon's."""
+        client = FakeClient(
+            [{"Response": {"id": 1, "result": {"Ok": {"SessionCreated": {"session": 7}}}}}],
+            capabilities=self.capable,
+        )
+        self.runtime.client = client
+        self.runtime.drain()
+        self.assertEqual(
+            client.requests[-1],
+            protocol.Commands.describe_rig(protocol.CANONICAL_SKELETON, 7),
+        )
+        self.assertEqual(self.runtime.rig_session, 7)
+        # Asked once per session, not once per drain.
+        for _ in range(3):
+            self.runtime.drain()
+        describes = [
+            r for r in client.requests if protocol.variant_name(r) == "DescribeRig"
+        ]
+        self.assertEqual(len(describes), 2, describes)  # the daemon's rig, then the session's
+
+    def test_the_reply_becomes_the_groups_the_partition_reads(self):
+        client = FakeClient([], capabilities=self.capable)
+        self.runtime.client = client
+        request_id = self.runtime.describe_rig()
+        client._messages.append(rig_reply(request_id, JOINTS))
+        self.runtime.drain()
+        self.assertEqual(self.runtime.groups, ("torso", "hand", "face"))
+        self.assertEqual(self.runtime.rig.names, ("pelvis", "hand_l", "jaw"))
+        self.assertTrue(self.runtime.rig_described)
+        self.assertFalse(self.runtime.rig_pending)
+        self.assertIn("3 joints", self.runtime.rig_line)
+
+    def test_an_answer_to_a_superseded_question_is_dropped(self):
+        """Keyed by the request it answers, not by the echoed `skeleton_id`: the daemon echoes
+        the id it was asked with whichever rig answered, so the echo cannot identify the
+        question (measured against the real daemon -- see `addons/blender/SPEC.md`)."""
+        client = FakeClient([], capabilities=self.capable)
+        self.runtime.client = client
+        stale = self.runtime.describe_rig(None)
+        self.runtime.session = 7
+        fresh = self.runtime.describe_rig(7)
+        client._messages.append(rig_reply(stale, JOINTS))
+        self.runtime.drain()
+        self.assertIsNone(self.runtime.rig, "an answer to the previous ask was adopted")
+        client._messages.append(rig_reply(fresh, JOINTS[:2]))
+        self.runtime.drain()
+        self.assertEqual(len(self.runtime.rig), 2)
+
+    def test_a_refused_description_keeps_the_daemons_message_and_no_rig(self):
+        client = FakeClient([], capabilities=self.capable)
+        self.runtime.client = client
+        request_id = self.runtime.describe_rig()
+        client._messages.append(
+            {"Response": {"id": request_id, "result": {"Err": "this daemon has no skeleton 'x'"}}}
+        )
+        self.runtime.drain()
+        self.assertIsNone(self.runtime.rig)
+        self.assertEqual(self.runtime.last_error, "this daemon has no skeleton 'x'")
+
+    def test_disconnecting_forgets_the_rig(self):
+        client = FakeClient([], capabilities=self.capable)
+        self.runtime.client = client
+        request_id = self.runtime.describe_rig()
+        client._messages.append(rig_reply(request_id, JOINTS))
+        self.runtime.drain()
+        self.assertTrue(self.runtime.rig_described)
+        self.runtime.disconnect()
+        self.assertIsNone(self.runtime.rig)
+        self.assertEqual(self.runtime.groups, ())
+        self.assertEqual(self.runtime.rig_line, "rig: not connected")
+
+    def test_nothing_is_asked_for_without_a_connection(self):
+        self.assertIsNone(self.runtime.describe_rig())
+        self.assertEqual(self.runtime.rig_line, "rig: not connected")
 
 
 if __name__ == "__main__":

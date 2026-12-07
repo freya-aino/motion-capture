@@ -5,8 +5,19 @@ automatically, and everything else gets a **bone mapping UI with a conformance r
 module is the name matching behind both, and it is pure names: no `bpy`, no armature geometry,
 so it is testable outside Blender exactly as `faceit` is.
 
-The canonical joint list is `clip.CANONICAL_JOINTS`, which `tests/test_clip.py` compares with
-`crates/mocap-rig/data/canonical_rig.toml` bone by bone, so there is one copy of it in the addon.
+The canonical joint *names* are `CANONICAL_NAMES` below, and this module owns them (`ADD-8`).
+The joint **groups** are not here and are not anywhere in the addon any more: they come from the
+daemon, as `Command::DescribeRig` describes the session's rig. The names cannot, and the reason
+is the code path: matching an armature's bones is Character setup, which a user does on a scene
+with **no daemon connection** -- the Conformance panel draws its report before anything has been
+launched or connected, so there is no handshake to ask. What a name list can be held to instead
+is a cross-check: `tests/test_rigmap.py` compares it with `crates/mocap-rig/data/canonical_rig.toml`
+bone by bone, so it cannot drift silently.
+
+Matching against a *described* rig -- a session whose target character has 53 joints rather than
+55, so the map's indices are that rig's -- is not here either: `match_name`'s rewrite tables are
+keyed by canonical name and the map is indexed by `CANONICAL_INDEX`, so another joint list is a
+change to this module, not a parameter it already has. Recorded as `ADD-9`.
 
 What matching tolerates
 -----------------------
@@ -63,8 +74,6 @@ from __future__ import annotations
 
 import re
 
-from .clip import CANONICAL_JOINTS
-
 __all__ = [
     "CANONICAL_NAMES",
     "CANONICAL_INDEX",
@@ -75,8 +84,69 @@ __all__ = [
     "map_bones",
 ]
 
-#: The Canonical Rig's joints, in `PoseFrame.pose.rotations` order.
-CANONICAL_NAMES: tuple[str, ...] = tuple(name for name, _group in CANONICAL_JOINTS)
+#: The Canonical Rig's joint names, in `PoseFrame.pose.rotations` (= topology) order: the
+#: `[[bone]]` list of `crates/mocap-rig/data/canonical_rig.toml`, in file order.
+#:
+#: The fallback for a map built before any daemon has been asked; `map_bones(names=...)` takes
+#: the described rig's names instead when a caller has them. See the module docstring for why
+#: this list stays and the groups did not.
+CANONICAL_NAMES: tuple[str, ...] = (
+    "pelvis",
+    "spine",
+    "chest",
+    "upper_chest",
+    "neck",
+    "head",
+    "jaw",
+    "eye_l",
+    "eye_r",
+    "clavicle_l",
+    "upper_arm_l",
+    "forearm_l",
+    "hand_l",
+    "thumb_1_l",
+    "thumb_2_l",
+    "thumb_3_l",
+    "index_1_l",
+    "index_2_l",
+    "index_3_l",
+    "middle_1_l",
+    "middle_2_l",
+    "middle_3_l",
+    "ring_1_l",
+    "ring_2_l",
+    "ring_3_l",
+    "pinky_1_l",
+    "pinky_2_l",
+    "pinky_3_l",
+    "clavicle_r",
+    "upper_arm_r",
+    "forearm_r",
+    "hand_r",
+    "thumb_1_r",
+    "thumb_2_r",
+    "thumb_3_r",
+    "index_1_r",
+    "index_2_r",
+    "index_3_r",
+    "middle_1_r",
+    "middle_2_r",
+    "middle_3_r",
+    "ring_1_r",
+    "ring_2_r",
+    "ring_3_r",
+    "pinky_1_r",
+    "pinky_2_r",
+    "pinky_3_r",
+    "thigh_l",
+    "shin_l",
+    "foot_l",
+    "toe_l",
+    "thigh_r",
+    "shin_r",
+    "foot_r",
+    "toe_r",
+)
 
 #: Canonical joint name -> index into `PoseFrame.pose.rotations`.
 CANONICAL_INDEX: dict[str, int] = {n: i for i, n in enumerate(CANONICAL_NAMES)}

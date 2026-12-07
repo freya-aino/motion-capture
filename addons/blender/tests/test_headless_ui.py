@@ -45,6 +45,7 @@ import unittest
 from pathlib import Path
 
 import blender_env
+from mock_daemon import CAPABILITIES as MOCK_CAPABILITIES
 
 #: A Mixamo export's bone names: the non-baseline rig `ADD-2` asks to be mapped through the UI.
 MIXAMO = [
@@ -71,6 +72,24 @@ for _side in ("Left", "Right"):
         f"mixamorig:{_side}ToeBase",
         f"mixamorig:{_side}Toe_End",
     ]
+
+#: The rig this daemon describes when the addon asks (`Command::DescribeRig`, `ADD-8`). Short
+#: on purpose: the layer partition over the real 55 joints is `test_headless_blender.py`'s, and
+#: what the UI session is for is that the Bake panel says where the grouping came from and that
+#: the Bake operator takes it from the daemon rather than from a copy.
+DESCRIBED_RIG = {
+    "skeleton_id": "canonical55",
+    "joints": [
+        {"name": "pelvis", "group": "torso"},
+        {"name": "hand_l", "group": "hand"},
+        {"name": "jaw", "group": "face"},
+        {"name": "tail", "group": "tail"},
+    ],
+    "face_set": "arkit52",
+}
+
+#: A daemon that predates the additive command: the mock's list without `describe_rig`.
+OLDER_CAPABILITIES = [c for c in MOCK_CAPABILITIES if c != "describe_rig"]
 
 #: The daemon's own refusal of a command, which the conformance panel must show verbatim.
 REFUSAL = "the rig has no jaw bone, and the face set needs one"
@@ -134,6 +153,8 @@ with open(os.environ["MOCAP_FIXTURE"]) as f:
 
 BONES = fixture["bones"]
 REFUSAL = fixture["refusal"]
+DESCRIBED_RIG = fixture["rig"]
+OLDER_CAPABILITIES = fixture["older_capabilities"]
 CALIBRATION_PATH = os.environ["MOCAP_CALIBRATION"]
 TAKE = os.environ["MOCAP_TAKE"]
 JOB = 11
@@ -262,6 +283,10 @@ def serve(daemon, message):
         return
     if command == "SetStyle":
         daemon.respond_err(body["id"], REFUSAL)
+        return
+    if command == "DescribeRig":
+        asked = protocol.variant_payload(body["command"])
+        daemon.respond(body["id"], {"Rig": dict(DESCRIBED_RIG, skeleton_id=asked["skeleton_id"])})
         return
     if command == "Bake":
         daemon.respond(body["id"], {"JobStarted": {"job": JOB}})
@@ -443,6 +468,21 @@ try:
 
     assert bpy.ops.mocap.create_session() == {"FINISHED"}
     pump(lambda: runtime.session == 4)
+
+    # -- the rig, asked for rather than mirrored (`ADD-8`) -------------------------------
+    # The addon sends `DescribeRig` itself, because the handshake advertised it, and asks about
+    # the session by name (`CORE-11`).
+    pump(lambda: runtime.rig_described)
+    assert runtime.rig.names == ("pelvis", "hand_l", "jaw", "tail"), runtime.rig.names
+    assert runtime.groups == ("torso", "hand", "face", protocol.JointGroup.OTHER)
+    described = [protocol.variant_payload(c) for c in sent("DescribeRig")]
+    assert described[-1]["session"] == 4, described
+    assert described[-1]["skeleton_id"] == protocol.CANONICAL_SKELETON, described
+    # A joint in a group the addon cannot place is said out loud, not placed anyway.
+    assert runtime.rig.unplaceable == (3,), runtime.rig.unplaceable
+    bake_panel = draw_all("a described rig")["MOCAP_PT_bake"]
+    assert any("4 joints" in text for text in bake_panel.labels), bake_panel.labels
+    assert any("does not know" in text for text in bake_panel.labels), bake_panel.labels
     options = protocol.variant_payload(sent("CreateSession")[0])
     assert options["mode"] == "live", options
     assert options["tier"] == "balanced", options
@@ -575,9 +615,22 @@ try:
     settings.bake_end = 0
     settings.bake_step = 1
     previous = runtime.last_bake
+    # Creating a session asks about *that* session's rig (`CORE-11`), which supersedes the
+    # description in hand until the new answer lands. Asked here explicitly rather than relying
+    # on the BVH session above, whose answer may already have been drained: what has to be
+    # deterministic is that the Bake operator refuses while an answer is in flight, rather than
+    # quietly baking one body layer for this one bake.
+    runtime.describe_rig(runtime.session)
+    assert runtime.rig_pending, runtime.rig_line
+    refuses(bpy.ops.mocap.bake, "waiting for the daemon's rig description", "bake while waiting")
+    pump(lambda: runtime.rig_described)
     assert bpy.ops.mocap.bake() == {"FINISHED"}
     assert runtime.bake is not None, "mocap.bake started no writer"
     assert runtime.bake.bone_names is not None, "the bake ignored the bone map"
+    # The layer partition's joint groups are the daemon's answer, handed to the writer.
+    assert runtime.bake.groups == tuple(j["group"] for j in DESCRIBED_RIG["joints"][:3]) + (
+        protocol.JointGroup.OTHER,
+    ), runtime.bake.groups
     assert (
         runtime.bake.bone_names[rigmap.CANONICAL_INDEX["upper_arm_l"]] == "mixamorig:LeftArm"
     )
@@ -621,6 +674,39 @@ try:
     style_panel = draw_all("a scene camera and no calibration camera")["MOCAP_PT_style"]
     assert any("does not resolve on the daemon yet" in t for t in style_panel.labels)
 
+    # -- a daemon that cannot describe its rig: the bake still lands, and says what is lost --
+    # `ADD-8`: the addon must work against a daemon that does not advertise `describe_rig`, and
+    # must not send the command to one. The mock is the only instrument for this, because the
+    # real `mocap serve` always advertises it.
+    assert bpy.ops.mocap.disconnect() == {"FINISHED"}
+    older = MockDaemon(handler=serve, capabilities=OLDER_CAPABILITIES).start()
+    try:
+        settings.socket_path = older.socket_path
+        assert bpy.ops.mocap.connect() == {"FINISHED"}
+        runtime.client.wait_until_connected(timeout=30.0)
+        assert not runtime.client.supports(protocol.CAPABILITY_DESCRIBE_RIG)
+        for _ in range(5):
+            runtime.drain()
+        assert not runtime.rig_described, runtime.rig_line
+        assert not runtime.rig_pending, runtime.rig_line
+        older_sent = [
+            protocol.variant_name(protocol.variant_payload(m)["command"])
+            for m in older.received
+            if protocol.variant_name(m) == "Request"
+        ]
+        assert "DescribeRig" not in older_sent, (
+            f"an additive command went to a daemon that cannot decode it: {older_sent}"
+        )
+        older_panel = draw_all("a daemon that cannot describe its rig")["MOCAP_PT_bake"]
+        assert any("cannot describe it" in t for t in older_panel.labels), older_panel.labels
+        previous = runtime.last_bake
+        assert bpy.ops.mocap.bake() == {"FINISHED"}, "the bake refused instead of degrading"
+        assert runtime.bake.groups == (), runtime.bake.groups
+        pump(lambda: runtime.last_bake is not previous)
+    finally:
+        older.stop()
+
+    assert bpy.ops.mocap.connect() == {"FINISHED"}
     assert bpy.ops.mocap.disconnect() == {"FINISHED"}
     after = draw_all("after disconnecting")
     assert "not connected" in after["MOCAP_PT_connection"].labels
@@ -662,7 +748,16 @@ class HeadlessUI(unittest.TestCase):
         script = work / "ui_session.py"
         script.write_text(SESSION)
         fixture = work / "fixture.json"
-        fixture.write_text(json.dumps({"bones": MIXAMO, "refusal": REFUSAL}))
+        fixture.write_text(
+            json.dumps(
+                {
+                    "bones": MIXAMO,
+                    "refusal": REFUSAL,
+                    "rig": DESCRIBED_RIG,
+                    "older_capabilities": OLDER_CAPABILITIES,
+                }
+            )
+        )
         calibration = work / "calibration.json"
         calibration.write_text(json.dumps(CALIBRATION))
         take = work / "take.take"

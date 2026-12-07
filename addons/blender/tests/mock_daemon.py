@@ -29,6 +29,9 @@ CAPABILITIES = [
     "gltf",
     "bake",
     "accepts_3d_only",
+    # `DMN-13`'s additive command, which the real daemon advertises and the addon now sends
+    # (`ADD-8`). `test_daemon_launch.py` holds this list to the real `CAPABILITIES`.
+    "describe_rig",
 ]
 
 
@@ -50,6 +53,10 @@ class MockDaemon:
         Listen on a Unix domain socket (the default). Otherwise TCP on loopback.
     chunk_size:
         Split every outgoing write into pieces this big, to prove the client reassembles frames.
+    capabilities:
+        The capability list sent in `Welcome`. The default is `CAPABILITIES`; pass a list
+        without `describe_rig` to stand in for a daemon that predates an additive command, which
+        a client must then not send at all.
     """
 
     def __init__(
@@ -60,12 +67,14 @@ class MockDaemon:
         handler: Callable[["MockDaemon", Any], None] | None = None,
         unix: bool = True,
         chunk_size: int | None = None,
+        capabilities=None,
     ) -> None:
         self.protocol_version = protocol_version
         self.refuse = refuse
         self.refuse_kind = refuse_kind
         self.handler = handler
         self.chunk_size = chunk_size
+        self.capabilities = list(CAPABILITIES if capabilities is None else capabilities)
         self.received: list[Any] = []
         self.hello: Any = None
         self._conn: socket.socket | None = None
@@ -211,7 +220,7 @@ class MockDaemon:
                 "Welcome": {
                     "protocol": list(self.protocol_version),
                     "server": SERVER_NAME,
-                    "capabilities": list(CAPABILITIES),
+                    "capabilities": list(self.capabilities),
                 }
             }
         )

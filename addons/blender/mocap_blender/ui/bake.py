@@ -43,6 +43,13 @@ protocol's `Command::Bake` answers with a dense `Event::Pose` stream and carries
 set, so the writer keys every frame it is given and `addons/blender/SPEC.md` records the
 protocol field that would change that. `step` decimates in the Blender sense -- fewer keys, same
 timing -- which is a decimation, not a reduction.
+
+Where the layer of a bone comes from
+------------------------------------
+From the daemon: `groups` is the session rig's `JointGroup` per joint index as
+`Command::DescribeRig` described it (`ADD-8`), passed in by the Bake operator out of
+`runtime.groups`. The writer holds no rig of its own, and an empty `groups` -- a daemon that
+cannot describe its rig -- keys every bone into `body` rather than inventing a split.
 """
 
 from __future__ import annotations
@@ -176,6 +183,7 @@ class BakeWriter:
         confidence: bool = True,
         frame_offset: int = 1,
         bones=None,
+        groups=(),
     ) -> None:
         self.armature = armature
         self.face_mesh = face_mesh
@@ -191,6 +199,11 @@ class BakeWriter:
         #: the bones the poses were written to whichever way it is resolved. Which bones *should*
         #: be keyed on a Rigify rig is still `ADD-6`'s question.
         self.bone_names = tuple(bones) if bones is not None else None
+        #: `JointGroup` per joint index, as the daemon described the session's rig
+        #: (`runtime.groups`, `ADD-8`). Empty means no rig was described -- a daemon that does
+        #: not advertise `describe_rig` -- and then every bone keys into `body`, which is what
+        #: `clip.layer_of` answers for a joint whose group is unknown.
+        self.groups = tuple(groups)
         #: Layer name -> Action, for the layers that turned out to carry a curve.
         self.actions: dict[str, object] = {}
         #: Frames offered, frames kept, and the Blender frames the kept ones landed on.
@@ -287,7 +300,7 @@ class BakeWriter:
             bone = self.bone(index)
             if bone is None:
                 continue
-            layer = self._layer(clip.layer_of((clip.BONE, index)))
+            layer = self._layer(clip.layer_of((clip.BONE, index), self.groups))
             path = f'pose.bones["{bone.name}"].rotation_quaternion'
             for axis in range(4):
                 layer.key(

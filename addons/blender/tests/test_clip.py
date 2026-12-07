@@ -1,10 +1,18 @@
 """`clip.py` against the Rust it mirrors.
 
-`mocap-retarget`'s `clip.rs` owns the curve enumeration and the layer partition, and
-`crates/mocap-rig/data/canonical_rig.toml` owns the joint groups the partition reads. This
-module checks the Python copy against both, so the copy cannot drift silently: the joint
-test reads the TOML itself, and the partition tests restate `layer_of`'s rule rather than
-calling the function they are checking.
+`mocap-retarget`'s `clip.rs` owns the curve enumeration and the layer partition, and this module
+checks the Python copy of *that rule* against it: the partition tests restate `layer_of`'s rule
+rather than calling the function they are checking.
+
+Where the joint groups come from (`ADD-8`)
+------------------------------------------
+Not from `clip`. The addon has no copy of the rig any more: `layer_of` is given the groups of
+the rig the daemon described (`Command::DescribeRig` -> `Reply::Rig`). So the rig in these tests
+is a *fixture*, built out of `crates/mocap-rig/data/canonical_rig.toml` and fed through
+`protocol.rig_description` exactly as a reply would be -- which also puts the decode path in
+front of the partition. That the real daemon answers this description is
+`test_daemon_launch.py`'s `RealDaemon`; that the layer split a Blender bake writes comes from it
+is `test_headless_blender.py`'s.
 """
 
 from __future__ import annotations
@@ -13,7 +21,7 @@ import tomllib
 import unittest
 from pathlib import Path
 
-from mocap_blender import clip
+from mocap_blender import clip, protocol
 
 CANONICAL_RIG = (
     Path(__file__).resolve().parents[3] / "crates" / "mocap-rig" / "data" / "canonical_rig.toml"
@@ -25,23 +33,32 @@ def _rig_bones():
         return tomllib.load(f)["bone"]
 
 
-class TheJointMirror(unittest.TestCase):
-    """`CANONICAL_JOINTS` is `canonical_rig.toml`'s `[[bone]]` list, in file order."""
+def described_rig(bones=None) -> protocol.RigDescription:
+    """The Canonical Rig as a `Reply::Rig` payload would describe it, decoded."""
+    bones = _rig_bones() if bones is None else bones
+    return protocol.rig_description(
+        {
+            "skeleton_id": protocol.CANONICAL_SKELETON,
+            "joints": [{"name": b["name"], "group": b["group"]} for b in bones],
+            "face_set": "arkit52",
+        }
+    )
 
-    def test_the_names_and_groups_match_the_rust_data(self):
-        bones = _rig_bones()
-        self.assertEqual(len(bones), len(clip.CANONICAL_JOINTS))
-        for index, bone in enumerate(bones):
-            name, group = clip.CANONICAL_JOINTS[index]
-            self.assertEqual((name, group), (bone["name"], bone["group"]), f"joint {index}")
 
-    def test_the_skeleton_id_counts_the_joints(self):
-        self.assertEqual(clip.CANONICAL_SKELETON, f"canonical{len(clip.CANONICAL_JOINTS)}")
+class TheGroupVocabulary(unittest.TestCase):
+    def test_every_group_the_rig_uses_is_one_the_layer_rule_knows(self):
+        """A group the addon has never seen falls into `body`, so an unknown one must be loud.
 
-    def test_every_group_the_rig_uses_is_one_layer_of_knows(self):
-        """A group this module has never seen would silently fall into `body`."""
-        known = {"torso", "head", "face", "arm", "hand", "finger", "leg", "foot"}
-        self.assertEqual({group for _, group in clip.CANONICAL_JOINTS}, known)
+        The rig's groups are checked against the protocol's `JointGroup` vocabulary rather than
+        against a list in `clip`: the two are the same vocabulary on purpose (`CORE-8`).
+        """
+        used = {bone["group"] for bone in _rig_bones()}
+        self.assertEqual(used, set(protocol.JointGroup.ALL) - {protocol.JointGroup.OTHER})
+
+    def test_clip_names_no_rig_data_of_its_own(self):
+        """The mirror `ADD-8` deleted: no joint names, no groups, no joint count in this module."""
+        for gone in ("CANONICAL_JOINTS", "CANONICAL_GROUPS", "CANONICAL_SKELETON"):
+            self.assertFalse(hasattr(clip, gone), f"clip.{gone} is a rig mirror again")
 
 
 class TheCurveOrder(unittest.TestCase):
@@ -69,9 +86,10 @@ class TheCurveOrder(unittest.TestCase):
 
 class ThePartition(unittest.TestCase):
     def setUp(self):
-        self.joints = len(clip.CANONICAL_JOINTS)
+        self.rig = described_rig()
+        self.joints = len(self.rig)
         self.layers = clip.layers(
-            self.joints, face_len=52, channel_names=("squash", "stretch")
+            self.joints, face_len=52, channel_names=("squash", "stretch"), groups=self.rig.groups
         )
 
     def test_every_layer_is_present(self):
@@ -85,24 +103,53 @@ class ThePartition(unittest.TestCase):
 
     def test_the_rule_is_clip_rs_rule(self):
         """Restated from `layer_of`: hands take hand and finger bones, face takes face bones."""
-        for index, (name, group) in enumerate(clip.CANONICAL_JOINTS):
+        for index, (name, group) in enumerate(self.rig.joints):
             if group in ("hand", "finger"):
                 want = clip.HANDS
             elif group == "face":
                 want = clip.FACE
             else:
                 want = clip.BODY
-            self.assertEqual(clip.layer_of((clip.BONE, index)), want, name)
+            self.assertEqual(clip.layer_of((clip.BONE, index), self.rig.groups), want, name)
         self.assertEqual(clip.layer_of((clip.ROOT,)), clip.BODY)
         self.assertEqual(clip.layer_of((clip.WEIGHT, 7)), clip.FACE)
         self.assertEqual(clip.layer_of((clip.CHANNEL, "squash")), clip.DEFORMATION)
 
     def test_a_bone_past_the_end_of_the_rig_reads_as_body(self):
         """Rust's `_ => Layer::Body` for a joint index the rig does not have."""
-        self.assertEqual(clip.layer_of((clip.BONE, 10_000)), clip.BODY)
+        self.assertEqual(clip.layer_of((clip.BONE, 10_000), self.rig.groups), clip.BODY)
+
+    def test_an_undescribed_rig_is_one_body_layer_rather_than_a_guessed_split(self):
+        """A daemon that does not advertise `describe_rig`: no groups, so no split (`ADD-8`).
+
+        Every bone reads as `body` -- the same answer Rust gives a joint index its rig does not
+        have -- so the partition stays total and the bake still lands.
+        """
+        layers = clip.layers(self.joints, face_len=52, channel_names=("squash",))
+        self.assertEqual(len(layers[clip.BODY]), 1 + self.joints)
+        self.assertEqual(layers[clip.HANDS], [])
+        # The face *weights* are still the face layer: they are not rig data.
+        self.assertEqual(len(layers[clip.FACE]), 52)
+        self.assertEqual(len(layers[clip.DEFORMATION]), 1)
+
+    def test_a_group_the_addon_cannot_place_falls_into_body_and_is_reported(self):
+        bones = [{"name": "pelvis", "group": "torso"}, {"name": "tail", "group": "tail"}]
+        rig = described_rig(bones)
+        self.assertEqual(clip.layer_of((clip.BONE, 1), rig.groups), clip.BODY)
+        self.assertEqual(rig.unplaceable, (1,))
+
+    def test_a_shorter_rig_partitions_by_its_own_joints(self):
+        """The toe-less case: 53 joints, and nothing reads 55 off the skeleton id."""
+        bones = [b for b in _rig_bones() if b["name"] not in ("toe_l", "toe_r")]
+        rig = described_rig(bones)
+        self.assertEqual(len(rig), 53)
+        layers = clip.layers(len(rig), face_len=52, groups=rig.groups)
+        self.assertEqual(len(layers[clip.HANDS]), 32)
+        self.assertEqual(len(layers[clip.BODY]), 19)  # root + 20 - 2 toes
+        self.assertEqual(sum(len(v) for v in layers.values()), 1 + 53 + 52)
 
     def test_the_canonical_counts(self):
-        """The numbers the bake test asserts against, from the rig's own group counts."""
+        """The numbers the bake test asserts against, from the described rig's group counts."""
         self.assertEqual(len(self.layers[clip.HANDS]), 32)  # 2 hands + 30 fingers
         self.assertEqual(len(self.layers[clip.BODY]), 21)  # root + 20 non-hand, non-face bones
         self.assertEqual(len(self.layers[clip.FACE]), 55)  # 3 face bones + 52 weights

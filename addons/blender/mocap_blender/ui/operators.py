@@ -293,6 +293,19 @@ class MOCAP_OT_bake(bpy.types.Operator):
         if settings.target_armature is None:
             self.report({"ERROR"}, "no target armature")
             return {"CANCELLED"}
+        # The joint groups the layer partition needs are the daemon's answer, not a copy
+        # (`ADD-8`), and the two honest states are told apart rather than averaged:
+        #   * a description was asked for and has not landed -- refuse, because baking now
+        #     would silently collapse hands and face into `body` for this one bake;
+        #   * this daemon cannot describe its rig at all -- bake, and say what is lost.
+        if runtime.rig_pending:
+            self.report({"ERROR"}, "waiting for the daemon's rig description; try again")
+            return {"CANCELLED"}
+        if not runtime.rig_described:
+            self.report(
+                {"WARNING"},
+                "this daemon does not describe its rig, so the bake is one body layer",
+            )
         # The range and step go to the daemon as well, so a cooperative daemon sends less; the
         # writer applies them again locally, so one that ignores them still bakes what was asked.
         runtime.bake = bake.BakeWriter(
@@ -305,6 +318,10 @@ class MOCAP_OT_bake(bpy.types.Operator):
             interpolation=settings.bake_interpolation,
             confidence=settings.bake_confidence,
             bones=_bone_names(settings),
+            # The layer partition's joint groups, from the daemon's own description of this
+            # session's rig (`ADD-8`). Empty only when the daemon cannot describe it, which
+            # the refusal above has already ruled out for the case where one is coming.
+            groups=runtime.groups,
         )
         runtime.client.request(
             protocol.Commands.bake(

@@ -93,6 +93,7 @@ class ExternallyTagged(unittest.TestCase):
             protocol.Commands.load_take("a.take"),
             protocol.Commands.retarget("a.take", "out.glb"),
             protocol.Commands.bake("a.take", 4, 20, 4),
+            protocol.Commands.describe_rig(protocol.CANONICAL_SKELETON),
             protocol.Commands.cancel_job(2),
             protocol.Commands.shutdown(),
         ]
@@ -128,6 +129,109 @@ class ExternallyTagged(unittest.TestCase):
         self.assertEqual(
             protocol.source_bvh("a.bvh"), {"Bvh": {"path": "a.bvh", "realtime": False}}
         )
+
+
+class DescribeRig(unittest.TestCase):
+    """`Command::DescribeRig` and `Reply::Rig` (`ADD-8`, `CORE-8`, `CORE-11`).
+
+    There are no ciborium golden bytes for this command: the vectors in `CiboriumGoldenBytes`
+    came from a throwaway Rust program and no new one was built for it. What stands in is
+    stronger than a byte vector -- `test_daemon_launch.py`'s `RealDaemon` sends this command to
+    the real `mocap serve`, which decodes it with `ciborium` into the real `Command` enum and
+    answers, so the shape is checked by the consumer rather than against a recording of it.
+    """
+
+    def test_the_command_is_the_struct_variant_protocol_rs_declares(self):
+        self.assertEqual(
+            protocol.Commands.describe_rig("canonical55", 4),
+            {"DescribeRig": {"skeleton_id": "canonical55", "session": 4}},
+        )
+
+    def test_the_session_is_sent_as_an_explicit_null_when_there_is_none(self):
+        """`#[serde(default)] Option<SessionId>`, so omitting the key and sending a null are the
+        same thing on the wire; the null is sent because that is what every other optional field
+        in this module does. `test_daemon_launch.py` asserts the real daemon answers both."""
+        body = protocol.Commands.describe_rig("canonical55")["DescribeRig"]
+        self.assertIn("session", body)
+        self.assertIsNone(body["session"])
+        self.assertEqual(body["skeleton_id"], "canonical55")
+
+    def test_the_skeleton_id_travels_even_when_a_session_does(self):
+        """The safety property `CORE-11` kept: an older daemon that skips `session` still reads
+        a skeleton id it can refuse, rather than answering about the wrong rig."""
+        body = protocol.Commands.describe_rig("my-character", 2)["DescribeRig"]
+        self.assertEqual(body["skeleton_id"], "my-character")
+
+    def test_the_capability_names_are_the_crates_capability_names(self):
+        if not PROTOCOL_RS.exists():
+            self.skipTest("running outside the repository")
+        text = PROTOCOL_RS.read_text()
+        additive = re.search(r"ADDITIVE: &\[&str\] = &\[([^\]]*)\]", text)
+        self.assertIsNotNone(additive, "capability::ADDITIVE not found in protocol.rs")
+        constants = dict(re.findall(r'pub const (\w+): &str = "([^"]+)";', text))
+        self.assertEqual(
+            tuple(constants[name.strip()] for name in additive.group(1).split(",") if name.strip()),
+            protocol.ADDITIVE_CAPABILITIES,
+        )
+        self.assertEqual(protocol.CAPABILITY_DESCRIBE_RIG, "describe_rig")
+
+    def test_the_joint_groups_are_the_crates_joint_groups(self):
+        if not PROTOCOL_RS.exists():
+            self.skipTest("running outside the repository")
+        names = re.search(
+            r"impl JointGroup \{.*?NAMES: &'static \[&'static str\] = &\[(.*?)\]",
+            PROTOCOL_RS.read_text(),
+            re.S,
+        )
+        self.assertIsNotNone(names, "JointGroup::NAMES not found in protocol.rs")
+        self.assertEqual(
+            tuple(re.findall(r'"([^"]+)"', names.group(1))), protocol.JointGroup.ALL
+        )
+
+    def test_a_group_this_addon_has_never_heard_of_reads_as_other(self):
+        """`JointGroup`'s hand-written `Deserialize` answers its catch-all; so does this."""
+        self.assertEqual(protocol.joint_group("tail"), protocol.JointGroup.OTHER)
+        self.assertEqual(protocol.joint_group(None), protocol.JointGroup.OTHER)
+        self.assertEqual(protocol.joint_group("finger"), protocol.JointGroup.FINGER)
+
+    def test_the_reply_decodes_into_names_groups_and_a_face_set(self):
+        rig = protocol.rig_description(
+            {
+                "skeleton_id": "canonical55",
+                "joints": [
+                    {"name": "pelvis", "group": "torso"},
+                    {"name": "hand_l", "group": "hand"},
+                    {"name": "jaw", "group": "face"},
+                ],
+                "face_set": "arkit52",
+            }
+        )
+        self.assertEqual(rig.skeleton_id, "canonical55")
+        self.assertEqual(rig.names, ("pelvis", "hand_l", "jaw"))
+        self.assertEqual(rig.groups, ("torso", "hand", "face"))
+        self.assertEqual(rig.face_set, "arkit52")
+        self.assertEqual(len(rig), 3)
+        self.assertEqual(rig.joints[1], ("hand_l", "hand"))
+
+    def test_a_faceless_rig_and_an_unknown_group_are_described_not_refused(self):
+        rig = protocol.rig_description(
+            {
+                "skeleton_id": "beast",
+                "joints": [{"name": "pelvis", "group": "torso"}, {"name": "tail", "group": "tail"}],
+            }
+        )
+        self.assertIsNone(rig.face_set)
+        self.assertEqual(rig.groups[1], protocol.JointGroup.OTHER)
+        # A joint this client cannot place in a layer is reported, not guessed at.
+        self.assertEqual(rig.unplaceable, (1,))
+        self.assertIn("does not know", rig.summary())
+
+    def test_the_joint_count_comes_from_the_reply_and_not_from_the_skeleton_id(self):
+        """`RIG-5`'s toe-less profile: the same id, 53 joints. Nothing may read 55 off the name."""
+        joints = [{"name": f"j{i}", "group": "torso"} for i in range(53)]
+        rig = protocol.rig_description({"skeleton_id": "canonical55", "joints": joints})
+        self.assertEqual(len(rig), 53)
+        self.assertIn("53 joints", rig.summary())
 
 
 class RefusalCauses(unittest.TestCase):

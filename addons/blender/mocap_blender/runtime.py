@@ -17,6 +17,16 @@ from . import protocol
 __all__ = ["Runtime", "runtime"]
 
 
+class _Unasked:
+    """Sentinel: no rig description has been asked for yet. `None` is a session, not an absence."""
+
+    def __repr__(self) -> str:  # pragma: no cover - diagnostics only
+        return "<unasked>"
+
+
+_UNASKED = _Unasked()
+
+
 class Runtime:
     """Holds the current client, the active session and the last status seen per stream."""
 
@@ -40,6 +50,16 @@ class Runtime:
         self.daemon: daemon_mod.DaemonProcess | None = None
         #: The calibration last pushed, as `calibration.parse` returned it, for the UI to show.
         self.calibration: dict | None = None
+        #: The session's rig as the daemon described it (`protocol.RigDescription`), or `None`
+        #: while nothing has been described -- which is both "not asked yet" and "this daemon
+        #: does not advertise `describe_rig`". `ADD-8`: the layer partition reads its `groups`,
+        #: so the addon keeps no copy of the rig.
+        self.rig: Any = None
+        #: Which session `rig` describes, and the marker for "a description has been asked
+        #: for": `_UNASKED` until one has. `None` is a real value here -- the daemon's own rig.
+        self.rig_session: Any = _UNASKED
+        #: Request id of the description in flight, so a superseded answer is not adopted.
+        self._rig_request: int | None = None
         self.last_error: str | None = None
         self.messages_seen = 0
 
@@ -105,7 +125,66 @@ class Runtime:
         self.job = None
         self.governor = None
         self.progress = None
+        self.rig = None
+        self.rig_session = _UNASKED
+        self._rig_request = None
         self.finish_bake()
+
+    # -- the session's rig (`ADD-8`) --------------------------------------------------
+
+    def describe_rig(self, session: Any = _UNASKED) -> int | None:
+        """Ask the daemon to describe a session's rig; returns the request id, or `None`.
+
+        `None` is returned, and nothing sent, when there is no connection or when the handshake
+        did not advertise `describe_rig` -- which is how a daemon that predates the command is
+        respected: an additive command it cannot decode would cost the connection (`DMN-16`),
+        not earn a refusal.
+
+        The answer lands asynchronously, in `_on_response`, so this never blocks the main
+        thread. `session` defaults to the active session: `None` asks about the daemon's own
+        rig and an id asks about that session's own target character (`CORE-11`).
+        """
+        c = self.client
+        if c is None:
+            return None
+        if session is _UNASKED:
+            session = self.session
+        request_id = c.request_describe_rig(protocol.CANONICAL_SKELETON, session)
+        if request_id is None:
+            return None
+        # Mark it asked *and* drop any earlier description: a reply for the previous session
+        # must not be read as this one's while the new answer is in flight.
+        self.rig_session = session
+        self.rig = None
+        self._rig_request = request_id
+        return request_id
+
+    @property
+    def groups(self) -> tuple:
+        """`JointGroup` per joint index for the bake's layer partition; `()` if undescribed."""
+        return self.rig.groups if self.rig is not None else ()
+
+    @property
+    def rig_described(self) -> bool:
+        return self.rig is not None
+
+    @property
+    def rig_pending(self) -> bool:
+        """A description was asked for and has not arrived: the bake must not guess yet."""
+        return self.rig is None and self.rig_session is not _UNASKED
+
+    @property
+    def rig_line(self) -> str:
+        """One line for the Bake panel, which is where a missing grouping has to be visible."""
+        if self.rig is not None:
+            return f"rig {self.rig.summary()}"
+        if self.client is None:
+            return "rig: not connected"
+        if self.rig_session is not _UNASKED:
+            return "rig: waiting for the daemon's description"
+        if not self.client.supports(protocol.CAPABILITY_DESCRIBE_RIG):
+            return "rig: this daemon cannot describe it; a bake is one body layer"
+        return "rig: not described yet"
 
     @property
     def status_line(self) -> str:
@@ -139,6 +218,16 @@ class Runtime:
         c = self.client
         if c is None:
             return 0
+        # Asked from the pump rather than from `connect`, because the handshake lands on the
+        # worker thread and the capability is only known once it has: one ask per session
+        # value, including the `None` that means the daemon's own rig.
+        asked = self.rig_session
+        if (
+            c.connected
+            and (asked is _UNASKED or asked != self.session)
+            and c.supports(protocol.CAPABILITY_DESCRIBE_RIG)
+        ):
+            self.describe_rig()
         handled = 0
         for message in c.drain(limit):
             handled += 1
@@ -149,11 +238,11 @@ class Runtime:
             elif kind == "Refused":
                 self.last_error = body.get("reason")
             elif kind == "Response":
-                self._on_response(body.get("result"))
+                self._on_response(body.get("result"), body.get("id"))
         self.messages_seen += handled
         return handled
 
-    def _on_response(self, result: Any) -> None:
+    def _on_response(self, result: Any, request_id: Any = None) -> None:
         """`Result<Reply, String>` for a request: adopt the ids, keep the daemon's message.
 
         `SessionCreated` and `JobStarted` are the only replies that carry state the UI needs,
@@ -174,8 +263,18 @@ class Runtime:
         body = protocol.variant_payload(reply)
         if name == "SessionCreated":
             self.session = body.get("session")
+            # A session may drive a character of its own, whose skeleton is not the daemon's
+            # (`CORE-11`), so the rig is asked for again naming it.
+            self.describe_rig(self.session)
         elif name == "JobStarted":
             self.job = body.get("job")
+        elif name == "Rig":
+            # Keyed by the request it answers, not by the reply's own `skeleton_id`: the id a
+            # client asks with is echoed whichever rig answered (measured -- a session driving
+            # a 53-joint character answers `canonical55` with 53 joints), so the echo cannot
+            # say which question this is. An answer to a superseded ask is dropped.
+            if request_id is None or request_id == self._rig_request:
+                self.rig = protocol.rig_description(body)
 
     def _on_event(self, event: Any, apply_pose) -> None:
         name = protocol.variant_name(event)

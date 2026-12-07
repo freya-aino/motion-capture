@@ -1,6 +1,6 @@
 # 07 Blender Addon
 
-Status: Python layer implemented, UI and packaging exercised in a headless Blender · Owner: freya · Last revised: 2026-12-07
+Status: Python layer implemented, UI and packaging exercised in a headless Blender, the rig asked for rather than mirrored · Owner: freya · Last revised: 2026-12-07
 
 ## Principle
 A **thin, pure-Python addon** with no native code. All computation lives in `mocap-daemon`; the addon only manages UI, scene data and a socket connection. This keeps GPU contexts and long-running work out of Blender's process.
@@ -297,9 +297,10 @@ Rigify rig should be driven through is still `ADD-6`'s open question and this it
 place to answer it. The UI session asserts the difference: with the map on, a rotation lands on
 `mixamorig:LeftArm` by name while the bone at that joint's *index* stays at rest.
 
-Still absent: **proportion fit**. It needs the Canonical Rig's rest measurements, which the addon
-does not carry and the protocol will not describe until `DescribeRig` exists ("Protocol gaps the
-bake found"), so there is nothing to fit against yet; and the **deformation-channel declaration**
+Still absent: **proportion fit**. It needs the Canonical Rig's rest *measurements*: the joint
+names and groups are askable now (`ADD-8`, "Asking the daemon for the rig"), but
+`RigDescription` carries no geometry, so there is still nothing to fit against; and the
+**deformation-channel declaration**
 that would let a channel drive bone scale rather than a shape key or a custom property.
 
 ### Launching the daemon
@@ -332,11 +333,12 @@ exit with a message, to never bind, or to not exist, so losing them to the real 
 lose the only coverage the rule above has.
 
 **What the real daemon does that the mock did not.** Five differences, all now asserted:
-- **It advertises one capability more.** `describe_rig` (`DMN-13`) is in the real `CAPABILITIES`
-  and was not in `tests/mock_daemon.py`'s list, so no client test had ever seen it. The addon
-  reads capabilities but has **no `Commands` constructor for `DescribeRig`**: the only thing the
-  real handshake offers that the mock did not is a command the addon cannot send. Recorded, with
-  an assertion that fires if either side grows one without the other.
+- **It advertised one capability more.** `describe_rig` (`DMN-13`) was in the real
+  `CAPABILITIES` and not in `tests/mock_daemon.py`'s list, so no client test had ever seen it,
+  and the addon read capabilities but had **no `Commands` constructor for `DescribeRig`**: the
+  only thing the real handshake offered that the mock did not was a command the addon could not
+  send. `ADD-8` added both, so the two lists are now asserted **equal** in both directions and a
+  capability added on either side fails until the other follows.
 - **A command it cannot decode closes the connection**, rather than answering `Err`. The mock
   decodes with this package's own CBOR codec and accepts anything the addon can encode; the real
   daemon decodes into a Rust enum, and a `StreamKind` in the wrong case drops the connection
@@ -362,6 +364,82 @@ to this workspace, so an idle Push session is the truth rather than a gap in the
 protocol's own `Shutdown` exits 0 and removes the socket, which is what makes the signal path a
 defect rather than a fact of life.
 
+### Asking the daemon for the rig
+`ADD-8`. The addon does not carry the rig any more. `Command::DescribeRig` -> `Reply::Rig`
+(`CORE-8`, `CORE-11`) is the question `protocol.Commands.describe_rig` asks and
+`protocol.rig_description` decodes, and the joint **groups** the four-layer bake partition reads
+are that answer: `runtime.rig` holds the description, `runtime.groups` is what the Bake operator
+hands the writer, and `clip.layer_of` takes them as an argument. What `clip.py` kept is the
+*rule* that maps a group to a layer, which is `mocap-retarget`'s and is not rig data.
+
+**What was deleted**: `clip.CANONICAL_JOINTS` (55 `(name, group)` pairs copied from
+`crates/mocap-rig/data/canonical_rig.toml`), `clip.CANONICAL_GROUPS` and
+`clip.CANONICAL_SKELETON`, with `test_clip.py`'s bone-by-bone cross-check against that file.
+`tests/test_clip.py` now feeds the partition a rig *fixture* through `protocol.rig_description`,
+exactly as a reply would arrive.
+
+**What was deliberately kept, and why.** `rigmap.CANONICAL_NAMES` -- the joint *names*, which
+moved from `clip` into `rigmap`, where the one consumer is. Bone matching is Character setup: a
+user maps an armature on a scene with **no daemon connection**, and the Conformance panel draws
+its report before anything has been launched or connected, so there is no handshake to ask. A
+name list can still be held to a cross-check, so `tests/test_rigmap.py` compares it with
+`canonical_rig.toml` bone by bone. Matching against a *described* rig (a 53-joint character, so
+the map's indices are that rig's) is a change to `rigmap` rather than a parameter it has, and is
+`ADD-9`.
+
+**How the capability is respected.** `describe_rig` is an additive *command*, so a daemon that
+predates it cannot decode the variant and **drops the connection** (`DMN-16`) instead of
+refusing the request -- a blind send costs the connection. So `DaemonClient.supports` reads the
+handshake's own `capabilities`, `request_describe_rig` returns `None` without sending when the
+name is absent, and `describe_rig` raises `client.Unsupported` without sending. Against such a
+daemon the addon still works: no groups, and `clip.layer_of` answers `body` for every bone --
+which is what Rust answers for a joint its rig does not have -- so the bake lands as one body
+layer with no hands/face split. That loss is said out loud rather than noticed afterwards: the
+Bake panel draws `runtime.rig_line`, and `mocap.bake` reports it as a `WARNING`.
+
+**When it is asked.** From the main-thread pump, once per session value, because the handshake
+lands on the worker thread and the capability is only known once it has: on connect for the
+daemon's own rig (`session: None`), and again naming each new session, because a session may
+drive a character of its own whose skeleton is not the daemon's (`CORE-11`). The answer is
+adopted out of the drained `Response` the way `SessionCreated` is, so nothing blocks Blender's
+UI on a socket. While an answer is in flight `mocap.bake` **refuses** with "waiting for the
+daemon's rig description" rather than baking one body layer for that one bake -- the two honest
+states (not described *yet* and cannot be described *at all*) are told apart instead of averaged.
+
+**Measured against the real daemon**, not the mock (`test_daemon_launch.py`'s `RealDaemon`,
+since `ADD-7` exists because a mock concealed differences): `mocap serve` answers the daemon's
+own rig as 55 joints in topology order with `face_set` `arkit52`, matching `canonical_rig.toml`
+name for name; an unknown `skeleton_id` is refused *without* dropping the connection; an unknown
+session is refused with `no session 999`; and **omitting `session` and sending an explicit null
+are the same question** -- `#[serde(default)] Option<SessionId>` -- asserted by running both
+against the real decoder. The addon sends the null, which is what every other optional field in
+`protocol.py` does. The **53-joint toe-less case** is reached through the protocol rather than
+simulated: a session created with `SessionOptions::target` dropping `toe_l`/`toe_r` is described
+as 53 joints, and the layer partition over it is asserted. (The target is a literal in the test:
+the addon has no `TargetCharacter` builder, because character setup does not collect one --
+`ADD-2`.) There is no ciborium golden byte vector for the command; the real daemon decoding it
+into the real `Command` enum and answering is what stands in, which is the consumer rather than
+a recording of it.
+
+**One thing found doing it, and the answer is the daemon's stated design, not a defect.**
+`DescribeRig { skeleton_id: "canonical55", session: <a session driving a 53-joint character> }`
+is **answered**, with 53 joints, echoing `canonical55` back -- a name whose own topology is 55
+joints (`topology(CANONICAL_BODY).unwrap().len() == 55`) describing a rig that is not it. This
+was first written up here as a daemon defect; it is not. `mocap_daemon::server::describe_rig`'s
+own doc comment says so in as many words: the `session` resolves *whose* skeleton and the id
+matches only *which spelling* of it, deliberately separable, and "**the length is not a
+constant** ... this answers 55 joints or 53 for the same `skeleton_id`; `rig.joints` is the
+answer and nothing here names a count". `mocap-core` states the purpose of the echo too -- "so a
+client can key what it gets by what it sent" -- which is a *request* key, not a rig identity.
+`describe_rig_does_not_assume_a_bone_count` has asserted both lengths for one id since `DMN-13`.
+
+What is real is the client-side hazard, and it is this addon's to carry: **the echoed
+`skeleton_id` identifies the question, not the rig that answered it**, so nothing here may key
+identity or a joint count off it. `runtime` keys a description by the request it answers, and
+`len(rig)` is the only honest joint count. Asserted by
+`test_the_echoed_skeleton_id_does_not_identify_the_rig_that_answered`, which is worth keeping
+precisely because the hazard is by design and will not be removed.
+
 ### The camera the addon can honestly offer
 `PushCalibration` now has a UI: the Camera setup panel takes the file the **external capture
 system** wrote, `calibration.py` validates its shape field by field, and the session gets it
@@ -386,7 +464,8 @@ Camera *sources* are still a plain text field, and there are no preview thumbnai
 capture system's listing, which is not defined yet (`ADD-5`).
 
 ### Protocol gaps the bake found
-Two fields `mocap-core` does not have, proposed rather than invented here:
+Two fields `mocap-core` did not have, proposed rather than invented here. One of the two has
+since landed; it is kept here because they were proposed together and the other is still open:
 
 - **A reduction on the bake job.** `Command::Bake` has `take`, `start`, `end` and `step` and no
   tolerance, and no message carries the resulting key set. The smallest honest shape is
@@ -395,11 +474,9 @@ Two fields `mocap-core` does not have, proposed rather than invented here:
   Vec<(Curve, Vec<u64>)> }` -- which needs `Curve` and `ReduceOptions` to move from
   `mocap-retarget` into `mocap-core`, since the protocol cannot depend on the retargeter.
   Without it the addon cannot bake reduced keys without re-implementing `reduce`.
-- **A rig description.** Nothing in the protocol names the session's skeleton beyond
-  `PoseFrame.skeleton_id`, so a client that needs the joint *groups* -- which the layer partition
-  does -- has to carry its own copy (`clip.py`). `Command::DescribeRig { skeleton_id } ->
-  Reply::Rig { joints: Vec<(String, Group)>, face_set: Option<String> }` would remove the copy,
-  and with it the risk that the addon's partition and the daemon's disagree after a rig change.
+- **A rig description. Landed, on both sides** -- `CORE-8`/`CORE-11` in the protocol,
+  `DMN-13` in the daemon, `ADD-8` here. What the addon does with it is "Asking the daemon for
+  the rig", above.
 
 `tests/test_rig_baseline.py` is the measurement the version pin rests on. It re-runs
 `tools/extract_rigify_rest.py` against the installed Blender in a throwaway copy of its input
@@ -429,9 +506,11 @@ field is `f32`, and explicit CBOR nulls for `Option` fields).
 - The **debug overlays** do not exist: the Debug panel's three toggles are drawn and read by
   nothing. An overlay is a GPU draw handler, which no headless test could exercise either.
 - **Proportion fit** is absent, and so is the **deformation-channel declaration** that would let
-  a channel drive bone scale instead of a shape key or a custom property. Proportion fit has
-  nothing to fit against until the protocol describes the rig (`DescribeRig`, "Protocol gaps the
-  bake found").
+  a channel drive bone scale instead of a shape key or a custom property. `DescribeRig` has
+  landed (`ADD-8`, "Asking the daemon for the rig"), so the joint names and groups are now
+  askable -- but a proportion fit needs the Canonical Rig's rest *measurements*, which
+  `RigDescription` does not carry, so what it still has nothing to fit against is the geometry.
+  That remainder is `ADD-2`'s.
 - Which bones a bake keys is still `ADD-6`'s question. The bone map makes a non-baseline rig
   drivable *by name*, but it is off by default and the applier's index zip is still the baseline
   path, because this item is not the place to decide that.
@@ -448,7 +527,7 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 | `ADD-2` | **What is left of the UI.** Every operator runs and every panel's `draw` is asserted against real RNA (see "The UI, and what a headless run cannot see"), and a non-baseline rig is mapped through the UI with its conformance report. What is *not* there: **proportion fit**, the **deformation-channel declaration** bone scale needs, and the **debug overlays** (the toggles are drawn and drive nothing). `MOCAP_OT_stream`'s modal path and Blender's layout engine stay unexercisable for want of a window and a GPU. | Proportion fit fits the Canonical Rig to the character and is asserted on a non-baseline rig; a declared channel drives bone scale; the overlays draw. | `DescribeRig` (proportion fit) | P3 |
 | `ADD-3` | **Reduced keys on the bake.** The bake path is implemented and asserted -- layered Actions matching `Clip::layers`, Faceit shape keys, deformation channels, a confidence channel, range/step/interpolation (see "The bake") -- but it bakes **dense**, because `Command::Bake` answers with a dense `Event::Pose` stream and no message carries a key set, and `reduce` is `mocap-retarget`'s to own. | `mocap-core` gains `Command::Bake { reduce }` and an event carrying `Reduced`'s key set (see "Protocol gaps the bake found"), the daemon sends them, and the session asserts the baked keys are `reduce`'s own output rather than one key per frame. | `mocap-core` protocol item, daemon bake job | P2 |
 | `ADD-6` | **Which bones are keyed** — Rigify control bones, the underlying deform bones, or both. The applier and the bake writer now agree on a bone *list*, which the character setup's map can supply by name, but the default is still the meta-rig bone at the joint's index and nothing decides which bones of a Rigify rig mocap *should* drive. | Decided (recommendation: deform bones as the contract, with an optional pass onto the FK controls so animators can refine) and asserted in the bake test. | decision | P2 |
-| `ADD-8` | **The addon cannot send `DescribeRig`.** `ADD-7` ran the addon against a real daemon and found the one capability the real handshake offers that the mock never did — `describe_rig` — is a command `protocol.Commands` has **no constructor for**. So the reply that exists precisely to stop a client mirroring the rig (`CORE-8`, `CORE-11`) cannot be asked for, and `clip.py` still carries its copy of the joint grouping. | `Commands.describe_rig(session, skeleton_id)` plus handling for `Reply::Rig`, and `clip.py`'s mirrored grouping **deleted** in favour of the reply (its `canonical_rig.toml` cross-check goes with it). Covers the 53-bone toe-less case. | `ADD-7`, `CORE-11` | P3 |
+| `ADD-9` | **Bone matching still knows only the 55-joint canonical name list.** `ADD-8` deleted the addon's copy of the joint *groups* in favour of `Reply::Rig`, but `rigmap.CANONICAL_NAMES` stayed, for a stated reason: bone matching is Character setup, which runs on a scene with **no daemon connection**, so there is no handshake to ask. The consequence is that a session whose target character is not the Canonical Rig -- 53 joints rather than 55 -- is mapped against the wrong joint list and the wrong indices. | `rigmap` matches against a described rig's joints when one is in hand (`match_name`'s rewrite tables and `CANONICAL_INDEX` are keyed by canonical name, so this is a change to the module, not a parameter), with the name list as the no-connection fallback; asserted on the toe-less 53-joint description `test_daemon_launch.py` already obtains. | `ADD-8`, `ADD-2` | P4 |
 | `ADD-5` | **Camera sources.** Launching a daemon and pushing a calibration have landed (see "Launching the daemon" and "The camera the addon can honestly offer"), but the *source* list is still a plain text field with no thumbnails, because the external capture system has no listing to read. A scene camera also still cannot stage, which is `CORE-6`. | Camera sources are listed and previewed from the capture system's own enumeration. | capture system, `CORE-6` | P4 |
 
 ## Decided: the minimum Blender version (DEC-10)
