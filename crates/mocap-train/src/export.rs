@@ -51,7 +51,9 @@ impl Tier {
 }
 
 impl Precision {
-    fn as_str(self) -> &'static str {
+    /// The name the header and the file name carry, which is also what a caller names in a
+    /// message about a precision it could not honour.
+    pub fn as_str(self) -> &'static str {
         match self {
             Precision::F32 => "f32",
             Precision::F16 => "f16",

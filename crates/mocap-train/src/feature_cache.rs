@@ -19,7 +19,28 @@
 //! The *storage* of the features themselves (encoding tensors, laying them out under
 //! `ObjectStore`) belongs to `mocap-data`, whose SPEC owns the feature cache as a dataset
 //! concern. This module is the training-loop side: the validity rules above, the
-//! [`FeatureStore`] seam a `mocap-data` cache implements, and [`fit_head_only`].
+//! [`FeatureStore`] seam a `mocap-data` cache implements, [`StoredFeatures`] (that seam over
+//! an `ObjectStore`), [`build_cache`] and [`fit_head_only`].
+//!
+//! # The cache in a store
+//!
+//! [`CacheKey::cache`] derives the layout from the key, so the path a cache lives at is a
+//! function of everything that produced it, and `mocap-data`'s part/manifest layout holds the
+//! rest ([`mocap_data::feature_cache`]):
+//!
+//! ```text
+//! <root>/<backbone>/<fingerprint>/manifest.txt               what status reads
+//! <root>/<backbone>/<fingerprint>/maps/<layer>/<id>.mcfc     one entry per sample per layer
+//! <root>/<backbone>/<fingerprint>/targets/<id>.mcfc          the boxes
+//! ```
+//!
+//! [`build_cache`] runs the frozen backbone once per sample, writes those entries, and only
+//! then seals the cache with the manifest — whose entry count it takes from the store rather
+//! than from the sample list it was handed. So a build that is cut short leaves a cache with
+//! entries and no manifest, which [`status`] reports as [`CacheStatus::Missing`], and a build
+//! that ran over a short sample list seals with a count the dataset disagrees with, which is
+//! [`CacheStatus::Stale`]. There is no path from an interrupted build to
+//! [`CacheStatus::Valid`].
 
 use crate::backend::StepMetrics;
 use crate::checkpoint::{Checkpoint, CheckpointError};
@@ -27,10 +48,18 @@ use crate::fit::FitConfig;
 use crate::metrics::{MetricsError, MetricsLog, epoch_rows};
 use crate::schedule::cosine_lr;
 use mocap_data::rng::Rng;
-use mocap_data::{DataError, ObjectStore, TensorF32};
+use mocap_data::{DataError, Example, FeatureCache, ObjectStore, TensorF32};
+use std::sync::Arc;
 
 /// Layout version of the cache; a change invalidates every cache written before it.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// The part of a cache holding the box targets; the feature maps live under `maps/<layer>`.
+pub const TARGETS_PART: &str = "targets";
+
+fn map_part(layer: &str) -> String {
+    format!("maps/{layer}")
+}
 
 /// FNV-1a over the bytes a cache key contributes to its fingerprint.
 struct Fnv(u64);
@@ -73,6 +102,8 @@ pub struct CacheKey {
     pub weights_id: String,
     /// Which feature maps were cached, in order.
     pub layers: Vec<String>,
+    /// `(height, width)` of the preprocessed input, in the order a `[3, H, W]`
+    /// [`Example::image`] carries them.
     pub input_size: (u32, u32),
     pub max_boxes: usize,
     /// Preprocessing description (resize rule, normalisation); any change invalidates.
@@ -118,6 +149,22 @@ impl CacheKey {
 
     pub fn manifest_key(&self, root: &str) -> String {
         format!("{}/manifest.txt", self.prefix(root))
+    }
+
+    /// The stored cache of this key under `root`: one `mocap-data` cache per
+    /// [`prefix`](Self::prefix), whose parts are `maps/<layer>` and [`TARGETS_PART`]. Deriving
+    /// it here is what keeps the path a function of the key, so a run can only ever address
+    /// the cache its own inputs would have produced.
+    pub fn cache(
+        &self,
+        store: Arc<dyn ObjectStore>,
+        root: &str,
+    ) -> Result<FeatureCache, DataError> {
+        FeatureCache::new(
+            store,
+            root,
+            &format!("{}/{:016x}", self.backbone, self.fingerprint()),
+        )
     }
 }
 
@@ -222,6 +269,13 @@ pub enum FeatureCacheError {
     EmptySet(&'static str),
     #[error("cached features of entry {id} have {got} map(s), expected {want}")]
     MapCount { id: String, got: usize, want: usize },
+    #[error("entry {id}: layer `{layer}` has shape {got:?}, the rest of the cache holds {want:?}")]
+    MapShape {
+        id: String,
+        layer: String,
+        got: Vec<usize>,
+        want: Vec<usize>,
+    },
 }
 
 /// Whether the cache under `root` can serve a run over `expected_entries` samples.
@@ -291,6 +345,274 @@ pub trait FeatureStore: Send + Sync {
     }
 
     fn get(&self, index: usize) -> Result<CachedFeatures, DataError>;
+}
+
+/// A built cache read through an [`ObjectStore`]: the [`FeatureStore`] seam over
+/// `mocap-data`'s storage.
+///
+/// One `mocap-data` cache part per cached layer plus one for the targets, addressed by sample
+/// id, in the order the caller gives the ids — which is the split's order, not the store's
+/// listing order, so a train and a validation view of one cache are two `StoredFeatures` over
+/// different id lists.
+///
+/// Opening refuses a cache that was never sealed. That is deliberate: an unsealed cache has no
+/// manifest, so nothing says what shape its entries have or how many there should be, and the
+/// build that wrote it did not finish.
+pub struct StoredFeatures {
+    /// One per [`CacheKey::layers`], in that order.
+    maps: Vec<FeatureCache>,
+    targets: FeatureCache,
+    ids: Vec<String>,
+    /// Per-layer entry shape, as the manifest records it; an entry that disagrees is an error.
+    shapes: Vec<Vec<usize>>,
+    /// `[max_boxes, 4]`, from the key.
+    box_shape: Vec<usize>,
+    layers: Vec<String>,
+}
+
+impl StoredFeatures {
+    pub fn open(
+        store: Arc<dyn ObjectStore>,
+        root: &str,
+        key: &CacheKey,
+        ids: Vec<String>,
+    ) -> Result<StoredFeatures, FeatureCacheError> {
+        if let Some(reason) = key.uncacheable_reason() {
+            return Err(FeatureCacheError::Unusable(reason));
+        }
+        let cache = key.cache(store, root)?;
+        let Some(text) = cache.manifest()? else {
+            return Err(FeatureCacheError::Unusable(format!(
+                "cache at {} has no manifest, so the build that wrote it never finished",
+                key.prefix(root)
+            )));
+        };
+        let manifest = CacheManifest::decode(&text)?;
+        if manifest.shapes.len() != key.layers.len() {
+            return Err(FeatureCacheError::Unusable(format!(
+                "cache at {} records {} feature map shape(s), the run asks for {} layer(s)",
+                key.prefix(root),
+                manifest.shapes.len(),
+                key.layers.len()
+            )));
+        }
+        let mut maps = Vec::with_capacity(key.layers.len());
+        for layer in &key.layers {
+            maps.push(cache.part(&map_part(layer))?);
+        }
+        Ok(StoredFeatures {
+            maps,
+            targets: cache.part(TARGETS_PART)?,
+            ids,
+            shapes: manifest.shapes,
+            box_shape: vec![key.max_boxes, 4],
+            layers: key.layers.clone(),
+        })
+    }
+
+    /// The manifest's record of what shape each cached layer has.
+    pub fn shapes(&self) -> &[Vec<usize>] {
+        &self.shapes
+    }
+}
+
+/// A sealed cache that is missing an entry is a store error naming it, not a miss: the
+/// manifest said it was there.
+fn entry(
+    part: &FeatureCache,
+    what: &str,
+    id: &str,
+    shape: &[usize],
+) -> Result<TensorF32, DataError> {
+    part.get_shaped(id, shape)?.ok_or_else(|| {
+        DataError::Store(format!(
+            "sealed feature cache has no {what} for sample `{id}` (at `{}`)",
+            part.key(id).unwrap_or_else(|_| id.to_string())
+        ))
+    })
+}
+
+impl FeatureStore for StoredFeatures {
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn get(&self, index: usize) -> Result<CachedFeatures, DataError> {
+        let id = self.ids.get(index).ok_or(DataError::OutOfRange {
+            index,
+            len: self.ids.len(),
+        })?;
+        let mut maps = Vec::with_capacity(self.maps.len());
+        for ((part, shape), layer) in self.maps.iter().zip(&self.shapes).zip(&self.layers) {
+            maps.push(entry(part, &format!("layer `{layer}`"), id, shape)?);
+        }
+        Ok(CachedFeatures {
+            id: id.clone(),
+            maps,
+            boxes: entry(&self.targets, "boxes", id, &self.box_shape)?,
+        })
+    }
+}
+
+/// The frozen backbone, as the builder sees it: one forward pass per sample, producing the
+/// feature maps [`CacheKey::layers`] names.
+///
+/// It is a seam for the same reason [`HeadOnlyBackend`] is — this crate must never depend on
+/// `burn` (`tools/check_deps.py`), so the implementation lives in `mocap-burn` and the tests
+/// here drive a stub. "Frozen" is the caller's promise, not something checkable from here:
+/// nothing in this trait can train, but nothing stops an implementation from returning
+/// different features for the same sample, and a cache built from one would be wrong in a way
+/// no rule in this module detects.
+pub trait FrozenBackbone {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// The cached feature maps of one preprocessed example, in [`CacheKey::layers`] order.
+    fn features(&mut self, example: &Example) -> Result<Vec<TensorF32>, Self::Error>;
+}
+
+/// What a build wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildReport {
+    /// Where the cache lives, as [`CacheKey::prefix`] derives it.
+    pub prefix: String,
+    /// Samples this build ran the backbone over.
+    pub samples: usize,
+    /// The manifest the build sealed the cache with. Its `entries` is what the *store* holds,
+    /// which is not `samples` when a build wrote over a cache that already had entries.
+    pub manifest: CacheManifest,
+}
+
+/// Runs the frozen backbone once over `examples`, writes the features, and seals the cache.
+///
+/// The order is the guarantee: every entry is written before the manifest is, and the
+/// manifest's entry count is read back out of the store rather than taken from the sample
+/// list. A build killed partway therefore leaves entries and no manifest ([`status`] says
+/// [`CacheStatus::Missing`]), and a build driven over fewer samples than the dataset has seals
+/// with a count the run's `expected_entries` disagrees with ([`CacheStatus::Stale`]). Nothing
+/// a build can be interrupted into reads as [`CacheStatus::Valid`].
+///
+/// Re-running a build over the same key recomputes and overwrites every entry; it is not a
+/// resume. Since the key names everything that produced the features, the overwritten entries
+/// are the ones already there — unless the backbone is not in fact frozen.
+pub fn build_cache<B, I>(
+    backbone: &mut B,
+    examples: I,
+    store: Arc<dyn ObjectStore>,
+    root: &str,
+    key: &CacheKey,
+) -> Result<BuildReport, FeatureCacheError>
+where
+    B: FrozenBackbone,
+    I: IntoIterator<Item = Result<Example, DataError>>,
+{
+    if let Some(reason) = key.uncacheable_reason() {
+        return Err(FeatureCacheError::Unusable(reason));
+    }
+    if key.layers.is_empty() {
+        return Err(FeatureCacheError::EmptySet("cached layer"));
+    }
+    let cache = key.cache(store, root)?;
+    let parts: Vec<FeatureCache> = key
+        .layers
+        .iter()
+        .map(|l| cache.part(&map_part(l)))
+        .collect::<Result<_, _>>()?;
+    let targets = cache.part(TARGETS_PART)?;
+
+    let image_shape = vec![3, key.input_size.0 as usize, key.input_size.1 as usize];
+    let box_shape = vec![key.max_boxes, 4];
+    let mut shapes: Vec<Vec<usize>> = Vec::new();
+    let mut samples = 0usize;
+
+    for example in examples {
+        let example = example?;
+        // The key declares the preprocessing; an example of another size means it is lying,
+        // and the features would be cached under a description that does not describe them.
+        if example.image.shape() != image_shape {
+            return Err(FeatureCacheError::Unusable(format!(
+                "sample `{}` is {:?}, but the key declares an input of {image_shape:?}",
+                example.id,
+                example.image.shape()
+            )));
+        }
+        if example.boxes.shape() != box_shape {
+            return Err(FeatureCacheError::Unusable(format!(
+                "sample `{}` has boxes {:?}, but the key declares {box_shape:?}",
+                example.id,
+                example.boxes.shape()
+            )));
+        }
+        let maps = backbone
+            .features(&example)
+            .map_err(|e| FeatureCacheError::Backend(e.to_string()))?;
+        if maps.len() != key.layers.len() {
+            return Err(FeatureCacheError::MapCount {
+                id: example.id,
+                got: maps.len(),
+                want: key.layers.len(),
+            });
+        }
+        if shapes.is_empty() {
+            shapes = maps.iter().map(|m| m.shape().to_vec()).collect();
+        }
+        for ((map, part), (layer, want)) in maps
+            .iter()
+            .zip(&parts)
+            .zip(key.layers.iter().zip(shapes.iter()))
+        {
+            // One shape per layer for the whole cache: the manifest records one, and a head
+            // takes a stacked batch, which a drifting shape could not be collated into.
+            if map.shape() != want.as_slice() {
+                return Err(FeatureCacheError::MapShape {
+                    id: example.id.clone(),
+                    layer: layer.clone(),
+                    got: map.shape().to_vec(),
+                    want: want.clone(),
+                });
+            }
+            part.put(&example.id, map)?;
+        }
+        targets.put(&example.id, &example.boxes)?;
+        samples += 1;
+    }
+
+    if samples == 0 {
+        return Err(FeatureCacheError::EmptySet("build"));
+    }
+
+    // What the store actually holds, part by part. A part short of the others means entries
+    // went missing between the puts above and here, so there is nothing honest to seal with.
+    let mut entries = targets.entry_count()?;
+    for (layer, part) in key.layers.iter().zip(&parts) {
+        let got = part.entry_count()?;
+        if got != entries {
+            return Err(FeatureCacheError::Unusable(format!(
+                "layer `{layer}` holds {got} entries and `{TARGETS_PART}` holds {entries};                  refusing to seal a cache whose parts disagree"
+            )));
+        }
+        entries = got;
+    }
+
+    let manifest = CacheManifest {
+        format_version: FORMAT_VERSION,
+        fingerprint: key.fingerprint(),
+        entries,
+        shapes,
+    };
+    // Last, and only now: before this put there is no cache, after it there is a whole one.
+    cache.put_manifest(&manifest.encode())?;
+    tracing::info!(
+        prefix = %key.prefix(root),
+        samples,
+        entries,
+        backbone = %key.backbone,
+        "feature cache sealed"
+    );
+    Ok(BuildReport {
+        prefix: key.prefix(root),
+        samples,
+        manifest,
+    })
 }
 
 /// What a head consumes: the cached maps stacked over the batch.
@@ -923,6 +1245,475 @@ mod tests {
             (head.w, r)
         };
         assert_eq!(run(), run());
+    }
+
+    // ---- the cache in a store ----
+
+    /// Like [`key`] but declaring a tiny input, so the fixtures below are small; nothing in
+    /// the rules cares how big it is, only that the examples agree with what the key says.
+    fn skey() -> CacheKey {
+        CacheKey {
+            input_size: (8, 8),
+            ..key()
+        }
+    }
+
+    fn store() -> Arc<dyn ObjectStore> {
+        Arc::new(MemoryStore::new())
+    }
+
+    /// One example per id, whose first pixel is the value the stub backbone turns into the
+    /// cached feature — the same values the in-memory `Features` above serve.
+    fn examples(ids: std::ops::Range<usize>) -> Vec<Result<Example, DataError>> {
+        ids.map(|i| {
+            let v = 0.5 + 0.001 * i as f32;
+            let mut image = TensorF32::zeros(vec![3, 8, 8]);
+            image.data_mut()[0] = v;
+            Ok(Example {
+                id: i.to_string(),
+                image,
+                boxes: TensorF32::new(vec![5, 4], vec![v; 20])?,
+                keypoints: None,
+            })
+        })
+        .collect()
+    }
+
+    /// Stand-in for the frozen backbone of `mocap-burn`: one `[4]` map per sample, taken from
+    /// the example's first pixel. `fail_at` is how a build gets interrupted in a test.
+    struct StubBackbone {
+        calls: usize,
+        fail_at: Option<usize>,
+    }
+
+    impl StubBackbone {
+        fn new() -> StubBackbone {
+            StubBackbone {
+                calls: 0,
+                fail_at: None,
+            }
+        }
+
+        fn dying_on_call(n: usize) -> StubBackbone {
+            StubBackbone {
+                calls: 0,
+                fail_at: Some(n),
+            }
+        }
+    }
+
+    impl FrozenBackbone for StubBackbone {
+        type Error = StubError;
+
+        fn features(&mut self, example: &Example) -> Result<Vec<TensorF32>, StubError> {
+            self.calls += 1;
+            if self.fail_at == Some(self.calls) {
+                return Err(StubError(format!("died on `{}`", example.id)));
+            }
+            let v = example.image.data()[0];
+            Ok(vec![
+                TensorF32::new(vec![4], vec![v; 4]).map_err(|e| StubError(e.to_string()))?,
+            ])
+        }
+    }
+
+    /// `StoredFeatures` holds stores and so is not `Debug`; this is `unwrap_err` for it.
+    fn open_err(store: Arc<dyn ObjectStore>, k: &CacheKey) -> FeatureCacheError {
+        match StoredFeatures::open(store, ROOT, k, vec!["0".into()]) {
+            Err(e) => e,
+            Ok(_) => panic!(
+                "opening the cache at {} should have been refused",
+                k.prefix(ROOT)
+            ),
+        }
+    }
+
+    fn built(store: Arc<dyn ObjectStore>, n: usize) -> BuildReport {
+        build_cache(
+            &mut StubBackbone::new(),
+            examples(0..n),
+            store,
+            ROOT,
+            &skey(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_stored_layout_is_the_one_the_rules_read() {
+        let k = skey();
+        let cache = k.cache(store(), ROOT).unwrap();
+        assert_eq!(cache.manifest_key(), k.manifest_key(ROOT));
+        assert!(cache.manifest_key().starts_with(&k.prefix(ROOT)));
+        let maps = cache.part(&map_part("stage3")).unwrap();
+        assert_eq!(
+            maps.key("a/b.jpg").unwrap(),
+            format!("{}/maps/stage3/a/b.jpg.mcfc", k.prefix(ROOT))
+        );
+        assert_eq!(
+            cache.part(TARGETS_PART).unwrap().key("a/b.jpg").unwrap(),
+            format!("{}/targets/a/b.jpg.mcfc", k.prefix(ROOT))
+        );
+    }
+
+    #[test]
+    fn a_built_cache_validates_against_the_key_that_built_it() {
+        let store = store();
+        let report = built(store.clone(), 48);
+        assert_eq!(report.samples, 48);
+        assert_eq!(report.prefix, skey().prefix(ROOT));
+        assert_eq!(report.manifest.entries, 48);
+        assert_eq!(report.manifest.shapes, vec![vec![4]]);
+        assert_eq!(report.manifest.fingerprint, skey().fingerprint());
+        assert_eq!(
+            status(&*store, ROOT, &skey(), 48).unwrap(),
+            CacheStatus::Valid
+        );
+        // The entry count in the manifest is the store's, not the sample list's.
+        let cache = skey().cache(store.clone(), ROOT).unwrap();
+        assert_eq!(cache.part(TARGETS_PART).unwrap().entry_count().unwrap(), 48);
+        assert_eq!(
+            cache.entry_count().unwrap(),
+            96,
+            "one map and one target each"
+        );
+    }
+
+    #[test]
+    fn a_build_cut_short_leaves_no_manifest_and_never_reads_as_valid() {
+        let store = store();
+        let e = build_cache(
+            &mut StubBackbone::dying_on_call(20),
+            examples(0..48),
+            store.clone(),
+            ROOT,
+            &skey(),
+        )
+        .unwrap_err();
+        assert!(matches!(e, FeatureCacheError::Backend(_)), "{e:?}");
+
+        // Nineteen samples made it in, so this is a genuinely half-written cache …
+        let cache = skey().cache(store.clone(), ROOT).unwrap();
+        assert_eq!(cache.part(TARGETS_PART).unwrap().entry_count().unwrap(), 19);
+        // … and it is unsealed, which is the only state an interruption can leave.
+        assert!(cache.manifest().unwrap().is_none());
+        assert_eq!(
+            status(&*store, ROOT, &skey(), 48).unwrap(),
+            CacheStatus::Missing,
+            "a half-written cache must never read as valid"
+        );
+        // Not even for the 19 entries it does hold: there is nothing to validate against.
+        assert_eq!(
+            status(&*store, ROOT, &skey(), 19).unwrap(),
+            CacheStatus::Missing
+        );
+        let e = open_err(store, &skey());
+        assert!(e.to_string().contains("never finished"), "{e}");
+    }
+
+    #[test]
+    fn a_cache_sealed_over_too_few_samples_is_stale_for_the_whole_dataset() {
+        let store = store();
+        // A build driven over half the dataset: it finishes, so it seals — honestly, with
+        // what the store holds.
+        let report = built(store.clone(), 24);
+        assert_eq!(report.manifest.entries, 24);
+        assert_eq!(
+            status(&*store, ROOT, &skey(), 24).unwrap(),
+            CacheStatus::Valid,
+            "it is a valid cache of those 24 samples"
+        );
+        let CacheStatus::Stale { reason } = status(&*store, ROOT, &skey(), 48).unwrap() else {
+            panic!("a cache of 24 entries must be stale for a 48-sample run");
+        };
+        assert!(reason.contains("24"), "{reason}");
+        assert!(reason.contains("48"), "{reason}");
+
+        // And the fit refuses, rather than training a head on half the data.
+        let ids: Vec<String> = (0..48).map(|i| i.to_string()).collect();
+        let train = StoredFeatures::open(store.clone(), ROOT, &skey(), ids[..32].to_vec()).unwrap();
+        let val = StoredFeatures::open(store.clone(), ROOT, &skey(), ids[32..].to_vec()).unwrap();
+        let r = fit_head_only(
+            &mut StubHead {
+                w: 0.0,
+                train_calls: 0,
+            },
+            &train,
+            &val,
+            &*store,
+            ROOT,
+            &skey(),
+            &head_cfg("head"),
+        );
+        match r {
+            Err(FeatureCacheError::Unusable(m)) => assert!(m.contains("24"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(store.get("head/last.ckpt").is_err());
+    }
+
+    #[test]
+    fn head_only_training_over_a_store_backed_cache_matches_the_in_memory_run() {
+        let store = store();
+        built(store.clone(), 48);
+        let ids: Vec<String> = (0..48).map(|i| i.to_string()).collect();
+        let train = StoredFeatures::open(store.clone(), ROOT, &skey(), ids[..32].to_vec()).unwrap();
+        let val = StoredFeatures::open(store.clone(), ROOT, &skey(), ids[32..].to_vec()).unwrap();
+        assert_eq!(train.len(), 32);
+        assert_eq!(train.shapes(), &[vec![4]]);
+        assert_eq!(train.get(0).unwrap().id, "0");
+        assert_eq!(train.get(0).unwrap().boxes.shape(), &[5, 4]);
+        assert!(train.get(32).is_err(), "past the end of the id list");
+
+        let mut head = StubHead {
+            w: 0.0,
+            train_calls: 0,
+        };
+        let stored = fit_head_only(
+            &mut head,
+            &train,
+            &val,
+            &*store,
+            ROOT,
+            &skey(),
+            &head_cfg("head"),
+        )
+        .unwrap();
+
+        // The same features served from memory must train to the same numbers: the store is
+        // storage and nothing else.
+        let mem = MemoryStore::new();
+        build(&mem, &skey(), 48);
+        let in_memory = fit_head_only(
+            &mut StubHead {
+                w: 0.0,
+                train_calls: 0,
+            },
+            &Features {
+                offset: 0,
+                count: 32,
+            },
+            &Features {
+                offset: 32,
+                count: 16,
+            },
+            &mem,
+            ROOT,
+            &skey(),
+            &head_cfg("head"),
+        )
+        .unwrap();
+        assert_eq!(stored, in_memory);
+        assert!(stored.history.last().unwrap().val_loss < stored.history[0].val_loss);
+        assert_eq!(head.train_calls, 10 * 4);
+    }
+
+    #[test]
+    fn a_cache_built_with_one_backbone_is_refused_to_another() {
+        let store = store();
+        built(store.clone(), 48);
+
+        // Same backbone, different weights: a different fingerprint, so a different prefix,
+        // and the refusal names the backbone and the path it looked under.
+        let mut other = skey();
+        other.weights_id = "sha:def".into();
+        assert_ne!(other.prefix(ROOT), skey().prefix(ROOT));
+        assert_eq!(
+            status(&*store, ROOT, &other, 48).unwrap(),
+            CacheStatus::Missing
+        );
+        let e = open_err(store.clone(), &other);
+        assert!(e.to_string().contains(&other.prefix(ROOT)), "{e}");
+
+        // A different backbone altogether is named in the path, so in the refusal too.
+        let mut renamed = skey();
+        renamed.backbone = "convnextv2_femto".into();
+        let e = open_err(store.clone(), &renamed);
+        assert!(e.to_string().contains("convnextv2_femto"), "{e}");
+
+        // The cache that was built is untouched by either refusal.
+        assert_eq!(
+            status(&*store, ROOT, &skey(), 48).unwrap(),
+            CacheStatus::Valid
+        );
+    }
+
+    #[test]
+    fn a_cache_built_with_one_preprocessing_is_refused_to_another() {
+        let store = store();
+        built(store.clone(), 48);
+        let mut other = skey();
+        other.preprocess = "resize-stretch/imagenet".into();
+
+        // Copy the built manifest to where the other preprocessing would look, so the
+        // refusal cannot come from the path alone: the fingerprint has to catch it.
+        let text = skey()
+            .cache(store.clone(), ROOT)
+            .unwrap()
+            .manifest()
+            .unwrap()
+            .unwrap();
+        other
+            .cache(store.clone(), ROOT)
+            .unwrap()
+            .put_manifest(&text)
+            .unwrap();
+
+        let CacheStatus::Stale { reason } = status(&*store, ROOT, &other, 48).unwrap() else {
+            panic!("features of another preprocessing must not read as valid");
+        };
+        assert!(
+            reason.contains(&format!("{:016x}", skey().fingerprint())),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&format!("{:016x}", other.fingerprint())),
+            "{reason}"
+        );
+
+        // It opens — the manifest is well-formed — and the fit still refuses it.
+        let ids: Vec<String> = (0..48).map(|i| i.to_string()).collect();
+        let train = StoredFeatures::open(store.clone(), ROOT, &other, ids[..32].to_vec()).unwrap();
+        let val = StoredFeatures::open(store.clone(), ROOT, &other, ids[32..].to_vec()).unwrap();
+        let r = fit_head_only(
+            &mut StubHead {
+                w: 0.0,
+                train_calls: 0,
+            },
+            &train,
+            &val,
+            &*store,
+            ROOT,
+            &other,
+            &head_cfg("head"),
+        );
+        assert!(matches!(r, Err(FeatureCacheError::Unusable(_))), "{r:?}");
+    }
+
+    #[test]
+    fn the_builder_refuses_what_it_cannot_cache_honestly() {
+        // Augmentation: refused before a single forward pass.
+        let mut augmented = skey();
+        augmented.augment = Some("hflip0.5".into());
+        let mut backbone = StubBackbone::new();
+        let store = store();
+        let e = build_cache(
+            &mut backbone,
+            examples(0..4),
+            store.clone(),
+            ROOT,
+            &augmented,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("hflip0.5"), "{e}");
+        assert_eq!(backbone.calls, 0);
+        assert!(
+            augmented
+                .cache(store.clone(), ROOT)
+                .unwrap()
+                .manifest()
+                .unwrap()
+                .is_none()
+        );
+
+        // An example that is not the size the key declares: the key would be describing
+        // features it did not produce.
+        let mut big = skey();
+        big.input_size = (16, 16);
+        let e = build_cache(
+            &mut StubBackbone::new(),
+            examples(0..4),
+            store.clone(),
+            ROOT,
+            &big,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("[3, 16, 16]"), "{e}");
+
+        // Boxes that are not `[max_boxes, 4]`.
+        let mut slots = skey();
+        slots.max_boxes = 7;
+        let e = build_cache(
+            &mut StubBackbone::new(),
+            examples(0..4),
+            store.clone(),
+            ROOT,
+            &slots,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("[7, 4]"), "{e}");
+
+        // An empty build has nothing to seal.
+        let e = build_cache(
+            &mut StubBackbone::new(),
+            vec![],
+            store.clone(),
+            ROOT,
+            &skey(),
+        )
+        .unwrap_err();
+        assert!(matches!(e, FeatureCacheError::EmptySet("build")), "{e:?}");
+        assert!(
+            skey()
+                .cache(store, ROOT)
+                .unwrap()
+                .manifest()
+                .unwrap()
+                .is_none(),
+            "no refused build may leave a seal behind"
+        );
+    }
+
+    #[test]
+    fn a_backbone_whose_maps_change_shape_is_refused_mid_build() {
+        struct Drifting(usize);
+        impl FrozenBackbone for Drifting {
+            type Error = StubError;
+            fn features(&mut self, _: &Example) -> Result<Vec<TensorF32>, StubError> {
+                self.0 += 1;
+                Ok(vec![TensorF32::zeros(vec![if self.0 > 2 { 6 } else { 4 }])])
+            }
+        }
+        let store = store();
+        let e = build_cache(
+            &mut Drifting(0),
+            examples(0..4),
+            store.clone(),
+            ROOT,
+            &skey(),
+        )
+        .unwrap_err();
+        assert!(matches!(e, FeatureCacheError::MapShape { .. }), "{e:?}");
+        assert!(
+            skey()
+                .cache(store, ROOT)
+                .unwrap()
+                .manifest()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_entry_missing_from_a_sealed_cache_is_an_error_rather_than_a_miss() {
+        // A seal with no entries under it: the only way this arises is a cache damaged after
+        // it was built, and it must not read as a tensor of anything.
+        let store = store();
+        let m = CacheManifest {
+            format_version: FORMAT_VERSION,
+            fingerprint: skey().fingerprint(),
+            entries: 1,
+            shapes: vec![vec![4]],
+        };
+        skey()
+            .cache(store.clone(), ROOT)
+            .unwrap()
+            .put_manifest(&m.encode())
+            .unwrap();
+        let features = StoredFeatures::open(store, ROOT, &skey(), vec!["0".into()]).unwrap();
+        let e = features.get(0).unwrap_err();
+        assert!(e.to_string().contains("stage3"), "{e}");
+        assert!(e.to_string().contains("sample `0`"), "{e}");
     }
 
     #[test]

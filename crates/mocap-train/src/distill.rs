@@ -472,6 +472,7 @@ mod tests {
                 id: i.to_string(),
                 image: TensorF32::new(vec![3, 2, 2], [b.to_vec(), vec![0.0; 8]].concat())?,
                 boxes: TensorF32::new(vec![1, 4], b.to_vec())?,
+                keypoints: None,
             })
         }
     }

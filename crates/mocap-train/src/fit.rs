@@ -360,6 +360,7 @@ mod tests {
                 id: i.to_string(),
                 image: TensorF32::zeros(vec![3, 2, 2]),
                 boxes: TensorF32::new(vec![2, 4], [b.to_vec(), vec![0.0; 4]].concat())?,
+                keypoints: None,
             })
         }
     }

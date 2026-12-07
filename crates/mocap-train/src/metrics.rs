@@ -6,10 +6,11 @@
 //! * a run that gains a metric (the Live gap of [`crate::gap`], a distillation agreement term)
 //!   does not change the file's columns, so appending after a resume never has to rewrite
 //!   earlier epochs;
-//! * it is the shape MLflow's own run history has (`run`, `key`, `step`, `value`), so an
-//!   exporter to MLflow stays possible without the format committing to it. Whether to keep
-//!   MLflow-compatible tracking at all is still an open question (`docs/open-questions.md`);
-//!   nothing here depends on the answer;
+//! * it is the shape MLflow's own run history has (`run`, `key`, `step`, `value`). That is
+//!   deliberate, and it is **not** a tracking dependency: `TRAIN-4` decided plain metric files
+//!   only, and anyone who wants MLflow writes an exporter against the shape documented here —
+//!   one row of this file is one `log_metric(key, value, step)` call. Nothing in this crate
+//!   speaks to a tracking server, and nothing here will;
 //! * it is plain text with no quoting rules: run and metric names may not contain a comma,
 //!   a quote or a newline, which is checked on write.
 //!

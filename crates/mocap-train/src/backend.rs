@@ -29,3 +29,23 @@ pub trait TrainBackend {
     fn save_state(&self) -> Result<Vec<u8>, Self::Error>;
     fn load_state(&mut self, bytes: &[u8]) -> Result<(), Self::Error>;
 }
+
+/// The keypoint seam, separate from [`TrainBackend`] because a pose head is a different head.
+///
+/// A backend that has one implements this *as well*, and the Live gap over pose metrics
+/// ([`crate::gap::live_pose_gap`]) is defined for a pair that does. Keeping it separate means a
+/// detector-only backend is still a complete [`TrainBackend`], and a pose backend does not have
+/// to invent box predictions to be measured.
+pub trait PoseBackend {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Keypoint predictions for `images` `[N, 3, H, W]` as `[N, M, K, 3]`: one `K`-point pose
+    /// per box slot, `(x, y, confidence)` per point, `x`/`y` normalised to the example's own
+    /// frame exactly as [`mocap_data::ExampleKeypoints`] stores them.
+    ///
+    /// The third channel is the model's own confidence and **is not read** by any metric here:
+    /// which points count is decided by the *target*'s visibility, never by the prediction. A
+    /// slot whose `3 * K` values are all zero is padding, the same rule a zero-area box slot
+    /// follows.
+    fn predict_keypoints(&mut self, images: &TensorF32) -> Result<TensorF32, Self::Error>;
+}
