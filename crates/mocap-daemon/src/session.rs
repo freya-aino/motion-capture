@@ -2,8 +2,9 @@
 //! budget governor. Threads: a source thread (Take/BVH replay) and a processing thread,
 //! connected by a bounded queue (block in Transfer, drop oldest in Live).
 
+use crate::clip::ClipRecorder;
 use crate::governor::{Governor, GpuProbe};
-use crate::pipeline::{EngineResampler, Stages};
+use crate::pipeline::Stages;
 use crate::queue::{Policy, Queue};
 use mocap_core::calibration::Calibration;
 use mocap_core::mode::{LiveBudget, Mode};
@@ -41,6 +42,8 @@ pub struct Session {
     state: Mutex<SessionState>,
     subscribers: Mutex<Vec<Subscriber>>,
     recording: Mutex<Option<TakeWriter>>,
+    /// The glTF clip recorder, when the session is recording one instead of a Take.
+    clip: Mutex<Option<ClipRecorder>>,
     style: Mutex<Style>,
     calibration: Mutex<Option<Calibration>>,
     governor: Mutex<Option<GovernorStatus>>,
@@ -56,6 +59,9 @@ pub struct Session {
 pub struct SessionEnv {
     pub rig: Arc<Rig>,
     pub budget: LiveBudget,
+    /// Simulation tick. The engine feed's rate is *not* read from here: the server resolves
+    /// `SessionOptions::engine_rate_hz` against it before building the stages, so the stage
+    /// factory and the session cannot end up on two different rates.
     pub sim_hz: f32,
     pub queue_capacity: usize,
     pub gpu: Box<dyn GpuProbe>,
@@ -77,6 +83,7 @@ impl Session {
             state: Mutex::new(SessionState::Idle),
             subscribers: Mutex::new(vec![]),
             recording: Mutex::new(None),
+            clip: Mutex::new(None),
             style: Mutex::new(Style::default()),
             calibration: Mutex::new(None),
             governor: Mutex::new(None),
@@ -129,13 +136,24 @@ impl Session {
             frames_in: self.frames_in.load(Ordering::Relaxed),
             frames_out: self.frames_out.load(Ordering::Relaxed),
             dropped: self.input.dropped(),
-            recording: self
-                .recording
-                .lock()
-                .expect("lock")
-                .as_ref()
-                .map(|w| w.path().display().to_string()),
+            recording: self.recording_path(),
+            // The character this session was *given*, which is the one its retarget stage was
+            // built for (`DMN-12`): the server refuses the session outright if the description
+            // does not conform, so a listed target is one that was understood.
+            target: self.options.target.as_ref().map(|t| t.name.clone()),
         }
+    }
+
+    /// Path of whatever this session is recording: a Take, or a glTF clip.
+    fn recording_path(&self) -> Option<String> {
+        if let Some(w) = self.recording.lock().expect("lock").as_ref() {
+            return Some(w.path().display().to_string());
+        }
+        self.clip
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .map(|c| c.path().display().to_string())
     }
 
     pub fn subscribe(&self, connection: u64, streams: Vec<StreamKind>, outbox: Arc<Outbox>) {
@@ -283,10 +301,17 @@ impl Session {
         }
     }
 
+    /// Start recording: a glTF clip of the engine feed when `path` ends in `.glb`
+    /// (see [`crate::clip`]), otherwise a Take of the Perception Stream.
     pub fn start_recording(&self, path: &str) -> Result<(), String> {
         let mut rec = self.recording.lock().expect("lock");
-        if rec.is_some() {
+        let mut clip = self.clip.lock().expect("lock");
+        if rec.is_some() || clip.is_some() {
             return Err("already recording".into());
+        }
+        if crate::clip::is_clip_path(path) {
+            *clip = Some(ClipRecorder::new(path, format!("session-{}", self.id)));
+            return Ok(());
         }
         let mut h = TakeHeader::new(format!("session-{}", self.id), self.options.mode);
         h.calibration = self.calibration.lock().expect("lock").clone();
@@ -297,20 +322,30 @@ impl Session {
     }
 
     /// Finish the recording, waiting for the frames already queued to be written.
+    ///
+    /// For a glTF clip this is also the point the file is written, whole: the session may be
+    /// mid-capture and the clip still holds every engine sample accepted up to here. A sample
+    /// the processing thread produces after the recorder has been taken is not in the clip,
+    /// which is why the queued input is drained first.
     pub fn stop_recording(&self) -> Result<(String, u64), String> {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !self.input.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
-        let w = self
-            .recording
+        if let Some(w) = self.recording.lock().expect("lock").take() {
+            let path = w.path().display().to_string();
+            let idx = w.finish().map_err(|e| e.to_string())?;
+            return Ok((path, idx.frames));
+        }
+        let clip = self
+            .clip
             .lock()
             .expect("lock")
             .take()
             .ok_or("not recording")?;
-        let path = w.path().display().to_string();
-        let idx = w.finish().map_err(|e| e.to_string())?;
-        Ok((path, idx.frames))
+        let path = clip.path().display().to_string();
+        let frames = clip.finish(&self.rig)?;
+        Ok((path, frames))
     }
 
     pub fn governor_status(&self) -> Option<GovernorStatus> {
@@ -320,7 +355,7 @@ impl Session {
     /// Stop everything and wait for the threads.
     pub fn close(&self) {
         self.stop_capture();
-        if self.recording.lock().expect("lock").is_some() {
+        if self.recording_path().is_some() {
             let _ = self.stop_recording();
         }
         self.input.close();
@@ -331,8 +366,6 @@ impl Session {
 
     fn process(&self, mut stages: Stages, env: SessionEnv) {
         let mode = self.options.mode;
-        let rate = self.options.engine_rate_hz.unwrap_or(env.sim_hz);
-        let mut engine = EngineResampler::new(rate);
         let mut governor = (mode == Mode::Live).then(|| {
             Governor::new(
                 env.budget,
@@ -347,6 +380,9 @@ impl Session {
         while let Some(input) = self.input.pop() {
             let (frame, arrived) = match input {
                 Input::Calibration(c) => {
+                    // In input order, so a frame is styled against the cameras known when it
+                    // arrived rather than whichever calibration the thread happened to see.
+                    stages.mapper.set_calibration(&c);
                     *self.calibration.lock().expect("lock") = Some(c);
                     continue;
                 }
@@ -393,7 +429,7 @@ impl Session {
                 false,
             );
             for p in poses {
-                engine.push(p.clone(), &mut engine_out);
+                stages.engine.push(p.clone(), &mut engine_out);
                 self.publish(
                     StreamKind::Poses,
                     Event::Pose {
@@ -402,6 +438,13 @@ impl Session {
                     },
                     false,
                 );
+            }
+            if !engine_out.is_empty()
+                && let Some(c) = self.clip.lock().expect("lock").as_mut()
+            {
+                for p in &engine_out {
+                    c.push(p);
+                }
             }
             for p in engine_out.drain(..) {
                 self.publish(
@@ -441,6 +484,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::front_calibration;
     use crate::governor::NoGpu;
     use crate::pipeline::{Extraction, Identity, Mapper, PassThrough};
     use mocap_core::math::Quat;
@@ -473,6 +517,7 @@ mod tests {
             tier: None,
             source,
             engine_rate_hz: None,
+            target: None,
         }
     }
 
@@ -554,6 +599,7 @@ mod tests {
             extraction: Box::new(PassThrough),
             mapper: Box::new(Slow(d)),
             retarget: Box::new(Identity),
+            engine: Box::new(crate::pipeline::EngineResampler::new(60.0)),
         }
     }
 
@@ -811,6 +857,281 @@ mod tests {
         s.close();
     }
 
+    /// Collects the engine samples a subscriber receives, waiting only on silence.
+    fn drain_engine(outbox: &Outbox, want: usize) -> Vec<PoseFrame> {
+        let mut got = vec![];
+        while got.len() < want {
+            match outbox.pop_timeout(Duration::from_secs(10)) {
+                Some(ServerMessage::Event(Event::Engine { frame, .. })) => got.push(frame),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        got
+    }
+
+    /// Waits for `n` frames to come out of the pipeline, bounded by a lack of progress rather
+    /// than by the clock, so a real regression fails instead of hanging.
+    fn wait_processed(s: &Session, n: u64) {
+        let mut idle = Instant::now();
+        let mut seen = 0;
+        while s.info().frames_out < n {
+            let now = s.info().frames_out;
+            if now > seen {
+                seen = now;
+                idle = Instant::now();
+            } else if idle.elapsed() > Duration::from_secs(10) {
+                panic!("only {now} of {n} frames were processed");
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// docs/modes.md, "Engine-ready output": *output is sampled at a fixed rate with
+    /// timestamps*. The grid is in the session clock, so it is fixed whatever the frames'
+    /// arrival rate is — here they are pushed as fast as the loop runs while claiming 30 Hz
+    /// timestamps, and the feed still comes out at 60 Hz on those timestamps.
+    #[test]
+    fn the_engine_feed_is_fixed_rate_and_timestamped() {
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Live, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 32),
+        );
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
+        s.subscribe(1, vec![StreamKind::Engine], outbox.clone());
+        for i in 0..9 {
+            assert!(s.push_frame(frame(&rig, i, &[(1, 0.1)])));
+        }
+        // 9 frames spanning 8/30 s: sample 0 plus one every 1/60 s up to 16/60.
+        let samples = drain_engine(&outbox, 17);
+        assert_eq!(samples.len(), 17, "60 Hz over 8/30 s");
+        for (i, p) in samples.iter().enumerate() {
+            let want = i as f64 / 60.0;
+            assert!(
+                (p.timestamp - want).abs() < 1e-9,
+                "sample {i} at {} wanted {want}",
+                p.timestamp
+            );
+        }
+        s.close();
+    }
+
+    /// docs/modes.md: *only the deform skeleton plus `root` is exported; system bones (IK
+    /// effectors, centre of mass) never leave the daemon*. The feed is the place that could
+    /// break it, because the poses it resamples do carry effector names in their contacts.
+    #[test]
+    fn no_system_bone_reaches_the_engine_feed() {
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Live, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 32),
+        );
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(512));
+        s.subscribe(
+            1,
+            vec![StreamKind::Poses, StreamKind::Engine],
+            outbox.clone(),
+        );
+        for i in 0..8 {
+            assert!(s.push_frame(frame(&rig, i, &[(1, 0.1)])));
+        }
+        wait_processed(&s, 8);
+        let mut poses = vec![];
+        let mut samples = vec![];
+        while let Some(m) = outbox.pop_timeout(Duration::from_millis(200)) {
+            match m {
+                ServerMessage::Event(Event::Pose { frame, .. }) => poses.push(frame),
+                ServerMessage::Event(Event::Engine { frame, .. }) => samples.push(frame),
+                _ => {}
+            }
+        }
+        assert_eq!(poses.len(), 8);
+        assert!(samples.len() >= 14, "{}", samples.len());
+        // Not vacuous: the poses the feed resamples do name system bones.
+        let named: Vec<&str> = poses
+            .iter()
+            .flat_map(|p| p.contacts.iter().map(|c| c.effector.as_str()))
+            .collect();
+        assert!(!named.is_empty(), "the poses stream carries no contacts");
+        for name in &named {
+            assert!(
+                rig.system_bone(name).is_some(),
+                "{name} is not a system bone, so this test proves nothing"
+            );
+        }
+        // ...and none of them reaches the feed, which carries the deform bones and nothing else.
+        for p in &samples {
+            assert!(p.contacts.is_empty(), "a system bone reached the feed");
+            assert_eq!(
+                p.pose.rotations.len(),
+                rig.joints.len(),
+                "the feed carries exactly the deform bones"
+            );
+            for channel in p.pose.channels.keys() {
+                assert!(
+                    rig.system_bone(channel).is_none(),
+                    "channel {channel} names a system bone"
+                );
+            }
+        }
+        s.close();
+    }
+
+    /// docs/modes.md: *no Blender-specific conventions leak into the stream (conversion at the
+    /// edges)*. The feed is in mocap-core's conventions — Y-up, metres — and the addon converts
+    /// on its own side, so a pelvis lifted along +Y arrives lifted along +Y.
+    #[test]
+    fn the_engine_feed_is_y_up_metres() {
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Live, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 32),
+        );
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
+        s.subscribe(1, vec![StreamKind::Engine], outbox.clone());
+        let root = [0.2f32, 1.3, 0.4];
+        for i in 0..4 {
+            let mut f = Frame::new("session", i, i as f64 / 30.0);
+            let mut p = mocap_rig::rest_pose(&rig);
+            p.root_position = root;
+            let mut sub = Subject::new(1);
+            sub.body = Some(mocap_rig::canonical::observe(&rig, &p, true));
+            f.subjects.push(sub);
+            assert!(s.push_frame(f));
+        }
+        let samples = drain_engine(&outbox, 6);
+        assert!(!samples.is_empty());
+        let got = samples.last().expect("a sample").pose.root_position;
+        for (a, b) in got.iter().zip(&root) {
+            assert!((a - b).abs() < 1e-3, "{got:?} is not {root:?} in metres");
+        }
+        // Explicitly not Blender's Z-up: that conversion would move the 1.3 m into z.
+        let blender = mocap_core::math::blender::position_to_blender(root);
+        assert!(
+            (got[1] - blender[1]).abs() > 0.5,
+            "the stream looks Z-up: {got:?}"
+        );
+        s.close();
+    }
+
+    /// A Live session records its engine output as a glTF clip, written through mocap-io's
+    /// writer (docs/modes.md, "Engine-ready output", delivery (b)).
+    #[test]
+    fn a_live_session_records_a_gltf_clip() {
+        let path = tmp("session.glb");
+        let _ = std::fs::remove_file(&path);
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Live, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 32),
+        );
+        s.start_recording(&path.display().to_string())
+            .expect("start");
+        assert_eq!(s.info().recording, Some(path.display().to_string()));
+        // A Take recording and a clip recording are the same exclusive slot.
+        assert_eq!(
+            s.start_recording(&tmp("also.take").display().to_string()),
+            Err("already recording".into())
+        );
+        for i in 0..8 {
+            assert!(s.push_frame(frame(&rig, i, &[(1, 0.2)])));
+        }
+        wait_processed(&s, 8);
+        let (got, frames) = s.stop_recording().expect("stop");
+        assert_eq!(got, path.display().to_string());
+        assert!(frames >= 14, "{frames} samples at 60 Hz over 7/30 s");
+        assert_eq!(s.info().recording, None);
+        // The file mocap-io's reader accepts, with a keyframe per recorded sample.
+        let bytes = std::fs::read(&path).expect("the clip landed");
+        let (doc, _) = mocap_io::gltf::read_glb(&bytes).expect("mocap-io accepts the clip");
+        let input = doc["animations"][0]["samplers"][0]["input"]
+            .as_u64()
+            .expect("a sampler input");
+        let keys = doc["accessors"][input as usize]["count"].as_u64();
+        assert_eq!(keys, Some(frames), "a keyframe per recorded sample");
+        s.close();
+    }
+
+    /// Stopping in the middle of a session leaves a complete clip, not a truncated one: the
+    /// document is built whole and moved into place, and the session keeps running afterwards.
+    #[test]
+    fn stopping_a_clip_mid_session_leaves_a_complete_clip() {
+        let path = tmp("mid-session.glb");
+        let _ = std::fs::remove_file(&path);
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Live, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 32),
+        );
+        s.start_capture().expect("start");
+        s.start_recording(&path.display().to_string())
+            .expect("record");
+        for i in 0..6 {
+            assert!(s.push_frame(frame(&rig, i, &[(1, 0.2)])));
+        }
+        wait_processed(&s, 6);
+        // Stop while the session is still capturing.
+        let (_, frames) = s.stop_recording().expect("stop");
+        assert_eq!(s.state(), SessionState::Capturing);
+        let bytes = std::fs::read(&path).expect("the clip landed");
+        let (doc, _) = mocap_io::gltf::read_glb(&bytes).expect("a complete document");
+        let input = doc["animations"][0]["samplers"][0]["input"]
+            .as_u64()
+            .expect("a sampler input");
+        let keys = doc["accessors"][input as usize]["count"].as_u64();
+        assert_eq!(keys, Some(frames), "the clip is complete, not cut off");
+        // The session goes on, and what it produces afterwards does not reach the stopped clip.
+        for i in 6..14 {
+            assert!(s.push_frame(frame(&rig, i, &[(1, 0.4)])));
+        }
+        wait_processed(&s, 14);
+        assert_eq!(
+            std::fs::read(&path).expect("still there"),
+            bytes,
+            "a stopped clip must not keep growing"
+        );
+        s.close();
+    }
+
+    /// Recording nothing leaves no file: a path that exists holds a clip.
+    #[test]
+    fn a_clip_that_recorded_nothing_leaves_no_file() {
+        let path = tmp("never-captured.glb");
+        let _ = std::fs::remove_file(&path);
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Live, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 8),
+        );
+        s.start_recording(&path.display().to_string())
+            .expect("start");
+        assert!(s.stop_recording().is_err(), "nothing was recorded");
+        assert!(!path.exists());
+        // The slot is free again after a failed stop.
+        s.start_recording(&path.display().to_string())
+            .expect("start again");
+        s.close();
+    }
+
     #[test]
     fn subscriptions_are_one_per_connection_and_removable() {
         let rig = Arc::new(Rig::canonical());
@@ -889,6 +1210,7 @@ mod tests {
                 // 40 ms per frame against a 33 ms deadline: p99 is over budget at once.
                 mapper: Box::new(Slow(Duration::from_millis(40))),
                 retarget: Box::new(Identity),
+                engine: Box::new(crate::pipeline::EngineResampler::new(60.0)),
             },
             env(&rig, 2),
         );
@@ -963,6 +1285,232 @@ mod tests {
         assert_eq!(poses.len(), 2, "the duplicate frame must be dropped");
         assert_eq!(s.info().frames_out, 2);
         s.close();
+    }
+
+    /// The **unstyled** pipeline, as the baseline the default session is measured against: a
+    /// plain `CanonicalMapper` with no style stack over it, carrying the same post-processing
+    /// pass the shipped stages do (`DMN-11`) because that pass is not style — only its
+    /// deformation channels are scaled by `s`, and those are exactly zero at `s = 0`.
+    ///
+    /// Keeping it hand-built is the point: the assertions below cannot be satisfied by the
+    /// default stages comparing themselves.
+    fn unstyled_stages(rig: &Rig) -> Stages {
+        Stages {
+            extraction: Box::new(PassThrough),
+            mapper: Box::new(crate::stages::PostMapper::new(
+                crate::pipeline::CanonicalMapper::new(rig.clone()),
+                rig.clone(),
+                Mode::Live,
+            )),
+            retarget: Box::new(Identity),
+            engine: Box::new(crate::pipeline::EngineResampler::new(60.0)),
+        }
+    }
+
+    /// Runs `frames` through a Transfer session built from `stages` at style `style`, and
+    /// collects the poses a subscriber sees. Transfer blocks rather than dropping, so the output
+    /// is a function of the input alone.
+    fn session_poses(stages: Stages, style: &Style, frames: &[Frame]) -> Vec<PoseFrame> {
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Transfer, SourceSpec::Push),
+            "canonical".into(),
+            stages,
+            env(&rig, 64),
+        );
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
+        s.subscribe(1, vec![StreamKind::Poses], outbox.clone());
+        s.set_style(style.clone());
+        for f in frames {
+            s.push_frame(f.clone());
+        }
+        let poses = drain_poses(&outbox, frames.len());
+        s.close();
+        poses
+    }
+
+    /// `DMN-8` at the level that matters: a session configured with a target character
+    /// delivers that character's poses to a subscriber, through the whole session machinery
+    /// rather than through a stage held in a test.
+    #[test]
+    fn a_session_configured_with_a_target_delivers_that_characters_poses() {
+        let rig = Rig::canonical();
+        let frames = varied_frames(&rig, 8);
+        let canonical = Rig::canonical();
+        let mut target_rig = canonical.with_proportions(&mocap_rig::rig::Proportions {
+            scale: 1.4,
+            ..Default::default()
+        });
+        target_rig.name = "tall".into();
+        let target = mocap_retarget::TargetRig::automapped(&canonical, target_rig)
+            .expect("a scaled canonical conforms");
+        let factory = crate::stages::stages_retargeting_onto(target);
+        let hot = Style {
+            s: 1.0,
+            ..Style::default()
+        };
+        let onto = session_poses(
+            factory(&options(Mode::Transfer, SourceSpec::Push), &rig),
+            &hot,
+            &frames,
+        );
+        assert!(!onto.is_empty());
+        assert!(
+            onto.iter().all(|p| p.skeleton_id == "tall"),
+            "a session's poses must name the character it was given"
+        );
+        // And the default session is still canonical, so this is not a change of baseline.
+        let plain = session_poses(default_stages(&rig), &hot, &frames);
+        assert!(plain.iter().all(|p| p.skeleton_id != "tall"));
+        assert_ne!(onto, plain);
+    }
+
+    /// `DMN-12`/`CORE-10` end to end through the session machinery: the character arrives in the
+    /// session's **own options**, the stages are resolved from them, and the poses a subscriber
+    /// receives are that character's — with `SessionInfo` naming it, which is how a client knows
+    /// its description was understood rather than ignored by a daemon that predates the field.
+    #[test]
+    fn a_session_that_named_its_own_character_delivers_and_reports_it() {
+        let rig = Arc::new(Rig::canonical());
+        let frames = varied_frames(&rig, 8);
+        let opts = SessionOptions {
+            target: Some(mocap_core::protocol::TargetCharacter {
+                proportions: mocap_core::protocol::TargetProportions {
+                    scale: 1.3,
+                    group: Default::default(),
+                },
+                ..mocap_core::protocol::TargetCharacter::new("sessions")
+            }),
+            ..options(Mode::Transfer, SourceSpec::Push)
+        };
+        let stages = crate::stages::stages_for(&opts, &rig, &crate::pipeline::default_stages)
+            .expect("a scaled canonical conforms");
+        let s = Session::new(1, opts, "canonical".into(), stages, env(&rig, 64));
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
+        s.subscribe(1, vec![StreamKind::Poses], outbox.clone());
+        for f in &frames {
+            s.push_frame(f.clone());
+        }
+        let poses = drain_poses(&outbox, frames.len());
+        let info = s.info();
+        s.close();
+
+        assert_eq!(poses.len(), frames.len());
+        assert!(
+            poses.iter().all(|p| p.skeleton_id == "sessions"),
+            "the poses must name the character the session asked for"
+        );
+        assert_eq!(
+            info.target.as_deref(),
+            Some("sessions"),
+            "and so must the session listing"
+        );
+        // Not the identity case: a default session's poses stay canonical.
+        let plain = session_poses(default_stages(&rig), &Style::default(), &frames);
+        assert!(plain.iter().all(|p| p.skeleton_id != "sessions"));
+    }
+
+    /// `DMN-7` at the level that matters: not that a `StyledMapper` styles, but that the session
+    /// a client can actually create does. `DaemonConfig::stages` defaults to
+    /// `pipeline::default_stages`, which is what this builds.
+    #[test]
+    fn a_default_configured_session_styles_at_s_above_zero() {
+        let rig = Rig::canonical();
+        let frames = varied_frames(&rig, 8);
+        let hot = Style {
+            s: 1.0,
+            ..Style::default()
+        };
+        let styled = session_poses(default_stages(&rig), &hot, &frames);
+        let plain = session_poses(unstyled_stages(&rig), &hot, &frames);
+        assert_eq!(styled.len(), frames.len());
+        assert_eq!(styled.len(), plain.len());
+        assert_ne!(
+            styled, plain,
+            "a default session must apply the style stage at s = 1"
+        );
+
+        // The contract that bounds it, at session level: at s = 0 the two agree bitwise, so
+        // styling by default costs the realism path nothing. Since `DMN-11` the baseline is
+        // post-processed too, so what this says is that at s = 0 a default session is exactly
+        // the canonical solve post-processed with no style — not that it is the bare solve.
+        let cold = Style::default();
+        assert_eq!(cold.s, 0.0, "Style::default must be the s = 0 baseline");
+        assert_eq!(
+            session_poses(default_stages(&rig), &cold, &frames),
+            session_poses(unstyled_stages(&rig), &cold, &frames)
+        );
+        // And no deformation channel is written at all, exactly rather than nearly.
+        for p in session_poses(default_stages(&rig), &cold, &frames) {
+            for (k, v) in &p.pose.channels {
+                assert_eq!(*v, 0.0, "{k} must be exactly zero at s = 0");
+            }
+        }
+    }
+
+    /// Frames of varied poses: a pose the camera already reads clearly gives the staging search
+    /// nothing to improve, which would make the test below vacuous.
+    fn varied_frames(rig: &Rig, n: u64) -> Vec<Frame> {
+        let mut rng = Lcg(0xcafe);
+        (0..n)
+            .map(|i| {
+                let p = random_pose(rig, &mut rng, 0.3);
+                let mut f = Frame::new("session", i, i as f64 / 30.0);
+                let mut s = Subject::new(1);
+                s.body = Some(mocap_rig::canonical::observe(rig, &p, true));
+                f.subjects.push(s);
+                f
+            })
+            .collect()
+    }
+
+    /// Runs `frames` through a default-configured session, with and without a calibration to
+    /// resolve the style's camera against.
+    fn staged_session(calibration: Option<Calibration>, frames: &[Frame]) -> Vec<PoseFrame> {
+        let rig = Arc::new(Rig::canonical());
+        let s = Session::new(
+            1,
+            options(Mode::Transfer, SourceSpec::Push),
+            "canonical".into(),
+            default_stages(&rig),
+            env(&rig, 64),
+        );
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
+        s.subscribe(1, vec![StreamKind::Poses], outbox.clone());
+        s.set_style(Style {
+            s: 1.0,
+            camera: Some("front".into()),
+            ..Style::default()
+        });
+        if let Some(c) = calibration {
+            s.push_calibration(c);
+        }
+        for f in frames {
+            s.push_frame(f.clone());
+        }
+        let poses = drain_poses(&outbox, frames.len());
+        s.close();
+        poses
+    }
+
+    #[test]
+    fn a_pushed_calibration_reaches_the_style_stage() {
+        // DMN-6 end to end, now over the default stages (`DMN-7`): the camera the client names
+        // resolves through the calibration the client pushed, and the staging operator changes
+        // the session's own output. Both runs are styled at s = 1 and name the same camera, so
+        // the calibration is the only difference -- the assertion cannot be satisfied by styling
+        // alone.
+        let rig = Rig::canonical();
+        let frames = varied_frames(&rig, 8);
+        let staged = staged_session(Some(front_calibration()), &frames);
+        let abstained = staged_session(None, &frames);
+        assert_eq!(staged.len(), frames.len());
+        assert_eq!(staged.len(), abstained.len());
+        assert_ne!(
+            staged, abstained,
+            "a pushed calibration must make the staging operator fire"
+        );
     }
 
     #[test]

@@ -3,9 +3,12 @@
 //! Stages are traits so the extraction models (mocap-vision), the physics mapper
 //! (mocap-physics/rl/style) and the retargeting engine (mocap-retarget) plug in without
 //! changing the daemon. The defaults run today's pipeline: Perception Stream sources pass
-//! through extraction unchanged, the mapper is the canonical solve on the Canonical Rig (the
-//! `s = 0` path), and the Canonical Rig is the output character.
+//! through extraction unchanged, the mapper is the canonical solve on the Canonical Rig behind
+//! the procedural style stack ([`crate::stages::StyledMapper`], which is the `s = 0` path
+//! exactly when `s = 0`) and the animation post-processing pass over that
+//! ([`crate::stages::PostMapper`], `DMN-11`), and the Canonical Rig is the output character.
 
+use mocap_core::calibration::Calibration;
 use mocap_core::pose::PoseFrame;
 use mocap_core::protocol::{SessionOptions, Style};
 use mocap_core::stream::Frame;
@@ -34,6 +37,13 @@ impl Extraction for PassThrough {
 /// Perception Stream to poses (the Motion Intent / Body State side).
 pub trait Mapper: Send {
     fn map(&mut self, frame: &Frame, style: &Style) -> Vec<PoseFrame>;
+
+    /// Hands the session's camera calibration to the mapper, for a stage that stages for a
+    /// camera ([`crate::stages::StyledMapper`]). Called when a calibration arrives — pushed by
+    /// the client or read from a Take header — in input order with the frames, so the cameras a
+    /// frame is styled against are the ones that arrived before it. A mapper that reads no
+    /// camera ignores it, which is why this has a default body.
+    fn set_calibration(&mut self, _calibration: &Calibration) {}
 }
 
 /// Canonical solve with the Canonical Rig (causal, Live solver). Style here is limited to what
@@ -89,29 +99,125 @@ impl Retargeter for Identity {
     }
 }
 
+/// Rate the engine feed falls back to when the session names none: the simulation tick of
+/// docs/modes.md ("the simulation ticks at 60 Hz on timestamps"). The server resolves
+/// `SessionOptions::engine_rate_hz` against `DaemonConfig::sim_hz` before building the stages,
+/// so this only applies to a factory called without going through a daemon.
+pub const DEFAULT_ENGINE_RATE_HZ: f32 = 60.0;
+
+/// The engine output (docs/modes.md, "Engine-ready output"): the retargeted poses resampled
+/// onto a fixed grid of timestamps for an engine-side consumer.
+///
+/// A stage like any other, so it is injected through [`StageFactory`] and runs inside the
+/// causality harness rather than beside it.
+pub trait EngineOutput: Send {
+    /// Feed one retargeted pose; append the engine-rate samples that became due.
+    fn push(&mut self, pose: PoseFrame, out: &mut Vec<PoseFrame>);
+}
+
 pub struct Stages {
     pub extraction: Box<dyn Extraction>,
     pub mapper: Box<dyn Mapper>,
     pub retarget: Box<dyn Retargeter>,
+    pub engine: Box<dyn EngineOutput>,
 }
 
 /// Builds the stages for a new session.
 pub type StageFactory = dyn Fn(&SessionOptions, &Rig) -> Stages + Send + Sync;
 
-pub fn default_stages(_opts: &SessionOptions, rig: &Rig) -> Stages {
+/// The stages a session a client creates really runs.
+///
+/// The mapper is **styled** ([`crate::stages::StyledMapper`] over [`CanonicalMapper`]): a client
+/// sets `s` over the protocol and has no way to supply a stage factory, so a plain
+/// `CanonicalMapper` here would leave the procedural operators — and `STY-1`'s camera-referenced
+/// staging — reachable only from a test (`DMN-7`). docs/modes.md asks both modes for the
+/// procedural operators scaled by `s`, so this is the default rather than an opt-in.
+///
+/// Over the style stack sits the **animation post-processing pass**
+/// ([`crate::stages::PostMapper`], `DMN-11`): `mocap_retarget::post` on the Canonical Rig, fed
+/// the session's per-frame `s`. docs/modes.md puts post-processing between physics alignment and
+/// export in both modes, and the Live path had none of it — no contact locking, no residual
+/// skate removal, no jitter or pop limiting, no limit clamp, no deformation channels. It now has
+/// the cleanup and the channels; the IK re-apply and the contact locks stay out, for a measured
+/// cost, and there is still **no physics alignment** in this pipeline for any of it to follow, so
+/// it runs on the canonical solve's output. `PostMapper` has both arguments and the figures.
+///
+/// `s = 0` is unaffected, bitwise: the style stack is identity at `s = 0` operator by operator
+/// and the stage adds no bypass, and the post pass's deformation step is exactly off at `s = 0`
+/// while its cleanup runs at every temperature. `crate::stages`' tests assert that
+/// against a plain `CanonicalMapper` carrying the same post pass rather than against this
+/// factory.
+pub fn default_stages(opts: &SessionOptions, rig: &Rig) -> Stages {
     Stages {
         extraction: Box::new(PassThrough),
-        mapper: Box::new(CanonicalMapper::new(rig.clone())),
+        mapper: Box::new(crate::stages::PostMapper::new(
+            crate::stages::StyledMapper::new(
+                CanonicalMapper::new(rig.clone()),
+                rig.clone(),
+                crate::stages::DEFAULT_STYLE_RATE_HZ,
+            ),
+            rig.clone(),
+            opts.mode,
+        )),
         retarget: Box::new(Identity),
+        engine: Box::new(EngineResampler::new(
+            opts.engine_rate_hz.unwrap_or(DEFAULT_ENGINE_RATE_HZ),
+        )),
     }
 }
 
-/// Engine output: poses resampled at a fixed rate (docs/modes.md, "Engine-ready output").
-/// Interpolates between the two most recent poses of each track, so it adds at most one input
-/// frame of latency and never looks ahead.
+/// One track's place on the sample grid.
+struct Resampled {
+    /// Newest pose seen: the right-hand end of every interpolation.
+    last: PoseFrame,
+    /// Timestamp of the track's first sample. Sample `n` sits at `origin + n * period`,
+    /// rather than at a sum of periods accumulated one sample at a time.
+    origin: f64,
+    /// Samples emitted so far, which is the index of the next one.
+    next: u64,
+}
+
+/// Engine output: poses resampled onto a fixed grid of timestamps.
+///
+/// # Rate, clock and what a sample carries
+///
+/// The grid is in the *session clock* (`PoseFrame::timestamp`), not wall time, so the same
+/// poses resample bit-identically twice over however they were timed on the way in. Each track
+/// gets its own grid, anchored on its first pose; sample `n` is at `origin + n / rate`.
+///
+/// A sample carries what docs/modes.md asks the engine output to carry and nothing more: the
+/// deform bones' rotations and the root motion (`pose.root_position` — `root` itself is a system
+/// bone, so it is a node the glTF writer derives, never a bone in the feed), the face weights
+/// of `face_set` (ARKit-52 as the Faceit baseline), with head pose and gaze as the `head` and
+/// `eye_*` bones the canonical solve drives, and the deformation channels. Contacts are
+/// **dropped**: `Contact::effector` names a system bone (`ik_foot_l`), and system bones never
+/// leave the daemon. In mocap-core's conventions throughout (Y-up, metres); the Blender addon's
+/// Z-up conversion happens at its own edge, not here.
+///
+/// # Late and early, and why this cannot look ahead
+///
+/// A sample is emitted only once a pose with a timestamp at or past it has arrived, and is
+/// interpolated between the two most recent poses *already seen*. So:
+/// - **late** (the pipeline falls behind, or a frame is dropped — Live's policy is drop oldest):
+///   nothing is emitted while there is nothing to interpolate towards, and when the next pose
+///   arrives the whole backlog of due samples is emitted at once, each at its exact grid
+///   timestamp. The grid never breaks and no sample is invented for a span the feed has not
+///   seen both ends of, so the feed holds rather than extrapolates — a consumer that needs a
+///   pose for *now* holds the newest sample it has.
+/// - **early** (poses arrive faster than the rate): the surplus poses produce no samples; the
+///   newest becomes the next interpolation's left-hand end. That is drop-oldest again, applied
+///   to the sample grid.
+/// - **out of order**: a pose older than the newest seen is dropped outright rather than
+///   rewinding a grid that has already passed it.
+///
+/// This adds at most one input frame of latency and never lookahead, which is why the causality
+/// gate still holds at tolerance zero with the feed in the pipeline ([`crate::causality`] runs
+/// the harness over the samples too). Samples are labelled with the `frame_index` of the newest
+/// input frame they were computed from, which is what lets the harness place them in time; the
+/// sample's own position on the grid is its timestamp.
 pub struct EngineResampler {
     period: f64,
-    tracks: BTreeMap<u64, (PoseFrame, f64, u64)>,
+    tracks: BTreeMap<u64, Resampled>,
 }
 
 impl EngineResampler {
@@ -122,37 +228,51 @@ impl EngineResampler {
         }
     }
 
-    /// Feed a pose; append the engine-rate samples that became available.
-    pub fn push(&mut self, pose: PoseFrame, out: &mut Vec<PoseFrame>) {
-        let Some((prev, next_t, count)) = self.tracks.get_mut(&pose.track_id) else {
-            // First pose of the track: emit it and start the clock there.
-            let t = pose.timestamp;
-            out.push(pose.clone());
-            self.tracks
-                .insert(pose.track_id, (pose, t + self.period, 1));
+    /// Strips what must not reach an engine: contacts name system bones.
+    fn sanitise(mut pose: PoseFrame) -> PoseFrame {
+        pose.contacts.clear();
+        pose
+    }
+}
+
+impl EngineOutput for EngineResampler {
+    fn push(&mut self, pose: PoseFrame, out: &mut Vec<PoseFrame>) {
+        let Some(track) = self.tracks.get_mut(&pose.track_id) else {
+            // First pose of the track: emit it as sample 0 and anchor the grid there.
+            let origin = pose.timestamp;
+            out.push(EngineResampler::sanitise(pose.clone()));
+            self.tracks.insert(
+                pose.track_id,
+                Resampled {
+                    last: pose,
+                    origin,
+                    next: 1,
+                },
+            );
             return;
         };
-        while *next_t <= pose.timestamp {
-            let span = pose.timestamp - prev.timestamp;
+        if pose.timestamp < track.last.timestamp {
+            // Out of order: the grid is already past it.
+            return;
+        }
+        loop {
+            let due = track.origin + track.next as f64 * self.period;
+            if due > pose.timestamp {
+                break;
+            }
+            let span = pose.timestamp - track.last.timestamp;
             let a = if span > 0.0 {
-                ((*next_t - prev.timestamp) / span) as f32
+                ((due - track.last.timestamp) / span) as f32
             } else {
                 1.0
             };
-            let mut sample = pose.clone();
-            sample.timestamp = *next_t;
-            sample.frame_index = *count;
-            sample.pose = prev.pose.interpolate(&pose.pose, a.clamp(0.0, 1.0));
-            sample.contacts = if a < 0.5 {
-                prev.contacts.clone()
-            } else {
-                pose.contacts.clone()
-            };
+            let mut sample = EngineResampler::sanitise(pose.clone());
+            sample.timestamp = due;
+            sample.pose = track.last.pose.interpolate(&pose.pose, a.clamp(0.0, 1.0));
             out.push(sample);
-            *next_t += self.period;
-            *count += 1;
+            track.next += 1;
         }
-        *prev = pose;
+        track.last = pose;
     }
 }
 
@@ -162,12 +282,12 @@ mod tests {
     use mocap_core::math::Quat;
     use mocap_core::pose::Pose;
 
-    fn pose(t: f64, angle: f32) -> PoseFrame {
+    fn pose_at(frame_index: u64, t: f64, angle: f32) -> PoseFrame {
         let mut p = Pose::rest(2, [0.0; 3]);
         p.rotations[1] = Quat::from_axis_angle([0.0, 1.0, 0.0], angle);
         PoseFrame {
             track_id: 1,
-            frame_index: 0,
+            frame_index,
             timestamp: t,
             skeleton_id: "x".into(),
             face_set: None,
@@ -177,13 +297,22 @@ mod tests {
         }
     }
 
+    fn pose(t: f64, angle: f32) -> PoseFrame {
+        pose_at(0, t, angle)
+    }
+
+    /// The angle of the one moving joint, for reading a sample back.
+    fn angle(p: &PoseFrame) -> f32 {
+        p.pose.rotations[1].angle_to(Quat::IDENTITY)
+    }
+
     #[test]
     fn engine_output_is_fixed_rate_and_interpolated() {
         let mut r = EngineResampler::new(60.0);
         let mut out = vec![];
         // 30 Hz input with irregular timing.
         for (i, t) in [0.0, 0.034, 0.066, 0.1].iter().enumerate() {
-            r.push(pose(*t, i as f32 * 0.1), &mut out);
+            r.push(pose_at(i as u64, *t, i as f32 * 0.1), &mut out);
         }
         let times: Vec<f64> = out.iter().map(|p| p.timestamp).collect();
         assert_eq!(times.len(), 7);
@@ -191,9 +320,137 @@ mod tests {
             assert!((w[1] - w[0] - 1.0 / 60.0).abs() < 1e-9);
         }
         // Halfway between the first two inputs.
-        let mid = out[1].pose.rotations[1].angle_to(Quat::IDENTITY);
-        assert!((mid - 0.1 * (1.0 / 60.0) / 0.034).abs() < 1e-3);
-        assert!(out.iter().map(|p| p.frame_index).eq(0..7));
+        assert!((angle(&out[1]) - 0.1 * (1.0 / 60.0) / 0.034).abs() < 1e-3);
+        // Each sample is labelled with the newest input frame it was computed from, which is
+        // what lets the causality harness place it in time. Several samples can fall inside one
+        // input frame's span, and an input frame that spans no sample time labels none.
+        let from: Vec<u64> = out.iter().map(|p| p.frame_index).collect();
+        assert_eq!(from, vec![0, 1, 1, 2, 3, 3, 3]);
+    }
+
+    /// Late: the pipeline stalls for half a second (or Live dropped the frames in between).
+    /// Nothing is emitted while there is only one end of the span, and the backlog then arrives
+    /// at its exact grid timestamps rather than being skipped or invented earlier.
+    #[test]
+    fn a_late_pipeline_emits_the_backlog_at_its_exact_grid_times() {
+        let mut r = EngineResampler::new(60.0);
+        let mut out = vec![];
+        r.push(pose_at(0, 0.0, 0.0), &mut out);
+        assert_eq!(out.len(), 1, "only the pose in hand");
+        out.clear();
+        // Half a second later: 30 sample times are now bracketed, and all 30 are emitted.
+        r.push(pose_at(1, 0.5, 0.5), &mut out);
+        assert_eq!(out.len(), 30);
+        for (i, p) in out.iter().enumerate() {
+            let want = (i + 1) as f64 / 60.0;
+            assert!(
+                (p.timestamp - want).abs() < 1e-12,
+                "sample {i}: {}",
+                p.timestamp
+            );
+            assert_eq!(p.frame_index, 1, "the span's newest frame");
+        }
+        // Interpolated across the gap, so the grid has no hole in it.
+        assert!(
+            (angle(&out[14]) - 0.5 * 0.25 / 0.5).abs() < 2e-3,
+            "{}",
+            angle(&out[14])
+        );
+    }
+
+    /// Early: poses faster than the rate are decimated, not queued up. One sample per grid
+    /// time, no duplicated timestamps.
+    #[test]
+    fn an_early_pipeline_is_decimated_onto_the_grid() {
+        let mut r = EngineResampler::new(60.0);
+        let mut out = vec![];
+        // 120 Hz input over a sixth of a second.
+        for i in 0..20u64 {
+            r.push(pose_at(i, i as f64 / 120.0, 0.0), &mut out);
+        }
+        let times: Vec<f64> = out.iter().map(|p| p.timestamp).collect();
+        assert_eq!(times.len(), 10, "60 Hz out of 120 Hz in: {times:?}");
+        for (i, t) in times.iter().enumerate() {
+            assert!((t - i as f64 / 60.0).abs() < 1e-12);
+        }
+    }
+
+    /// The grid is anchored on the track's first sample rather than accumulated, so sample `n`
+    /// sits at `origin + n / rate`. Over ten seconds of 60 Hz output every timestamp is within
+    /// a nanosecond of its nominal time — which is the claim the feed makes to an engine.
+    #[test]
+    fn the_sample_grid_stays_on_the_nominal_rate() {
+        let mut r = EngineResampler::new(60.0);
+        let mut out = vec![];
+        for i in 0..=300u64 {
+            r.push(pose_at(i, i as f64 / 30.0, 0.0), &mut out);
+        }
+        assert_eq!(out.len(), 601);
+        for (i, p) in out.iter().enumerate() {
+            let drift = (p.timestamp - i as f64 / 60.0).abs();
+            assert!(drift < 1e-9, "sample {i} is {drift} off the grid");
+        }
+    }
+
+    /// The same poses resample bit-identically twice over: the grid is a function of their
+    /// timestamps, not of when they arrived.
+    #[test]
+    fn resampling_the_same_poses_twice_is_bit_identical() {
+        let poses: Vec<PoseFrame> = (0..24u64)
+            .map(|i| pose_at(i, i as f64 / 30.0, 0.02 * i as f32))
+            .collect();
+        let run = || {
+            let mut r = EngineResampler::new(60.0);
+            let mut out = vec![];
+            for p in &poses {
+                r.push(p.clone(), &mut out);
+            }
+            out
+        };
+        let (a, b) = (run(), run());
+        assert_eq!(a.len(), 47);
+        assert_eq!(a, b);
+    }
+
+    /// Out of order: a pose older than the newest seen would rewind a grid that has already
+    /// passed it, so it is dropped — drop-oldest, again.
+    #[test]
+    fn a_pose_older_than_the_newest_seen_is_dropped() {
+        let mut r = EngineResampler::new(60.0);
+        let mut out = vec![];
+        r.push(pose_at(0, 0.0, 0.0), &mut out);
+        r.push(pose_at(1, 0.1, 0.5), &mut out);
+        let after = out.len();
+        out.clear();
+        r.push(pose_at(2, 0.05, 1.0), &mut out);
+        assert!(out.is_empty(), "a stale pose must not emit samples");
+        // ...and it did not move the grid either: the next pose continues where it left off.
+        r.push(pose_at(3, 0.2, 0.5), &mut out);
+        assert!(!out.is_empty());
+        assert!((out[0].timestamp - after as f64 / 60.0).abs() < 1e-12);
+    }
+
+    /// docs/modes.md: *system bones (IK effectors, centre of mass) never leave the daemon*.
+    /// `Contact::effector` is the one field of a `PoseFrame` that names one, so the feed drops
+    /// contacts. The poses stream still carries them; the engine feed does not.
+    #[test]
+    fn the_feed_drops_contacts_because_they_name_system_bones() {
+        let mut r = EngineResampler::new(60.0);
+        let mut out = vec![];
+        let contact = mocap_core::pose::Contact {
+            effector: "ik_foot_l".into(),
+            position: [0.0; 3],
+            confidence: 1.0,
+        };
+        for i in 0..4u64 {
+            let mut p = pose_at(i, i as f64 / 30.0, 0.1 * i as f32);
+            p.contacts = vec![contact.clone()];
+            r.push(p, &mut out);
+        }
+        assert!(out.len() >= 4, "{}", out.len());
+        for p in &out {
+            assert!(p.contacts.is_empty(), "a system bone reached the feed");
+        }
     }
 
     use mocap_core::stream::Subject;
@@ -354,18 +611,27 @@ mod tests {
         let mut r = EngineResampler::new(60.0);
         let mut out = vec![];
         r.push(pose(0.0, 0.0), &mut out);
-        out.clear();
-        // Same timestamp as the sample that is due: span is zero.
+        // Same timestamp as the sample that is due: span is zero, so the sample is the pose.
         r.push(pose(1.0 / 60.0, 0.3), &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((angle(&out[1]) - 0.3).abs() < 1e-3);
         out.clear();
+        // A second pose at that same timestamp emits nothing and replaces the newer end...
         r.push(pose(1.0 / 60.0, 0.6), &mut out);
-        for p in &out {
-            assert!(
-                p.pose
-                    .rotations
-                    .iter()
-                    .all(|q| q.0.iter().all(|c| c.is_finite()))
-            );
-        }
+        assert!(out.is_empty());
+        // ...so the next sample interpolates from it, not from the one it replaced, and no NaN
+        // escaped the zero-length span. Two samples are due: t = 2/60 halfway between 0.6 and
+        // 1.0, and t = 3/60 on the newest pose itself.
+        r.push(pose(3.0 / 60.0, 1.0), &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((angle(&out[0]) - 0.8).abs() < 2e-3, "{}", angle(&out[0]));
+        assert!((angle(&out[1]) - 1.0).abs() < 2e-3, "{}", angle(&out[1]));
+        assert!(
+            out[0]
+                .pose
+                .rotations
+                .iter()
+                .all(|q| q.0.iter().all(|c| c.is_finite()))
+        );
     }
 }

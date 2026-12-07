@@ -3,8 +3,9 @@
 use mocap_core::math::Quat;
 use mocap_core::mode::Mode;
 use mocap_core::protocol::{
-    ClientMessage, Command, Event, JobOutcome, RefusalKind, Reply, ServerMessage, SessionOptions,
-    SessionState, SourceSpec, StreamKind, Style,
+    ClientMessage, Command, Event, JobOutcome, JointGroup, RefusalKind, Reply, ServerMessage,
+    SessionOptions, SessionState, SourceSpec, StreamKind, Style, TargetCharacter,
+    TargetProportions, capability,
 };
 use mocap_core::stream::{Frame, Subject};
 use mocap_core::wire;
@@ -101,6 +102,50 @@ fn handshake_and_major_version_refusal() {
 }
 
 #[test]
+fn a_first_message_that_is_not_hello_is_refused_with_its_own_kind() {
+    let d = start(|_| {});
+    let mut s = std::net::TcpStream::connect(d.tcp_addr.unwrap()).unwrap();
+    wire::write_message(
+        &mut s,
+        &ClientMessage::Request {
+            id: 1,
+            command: Command::Status,
+        },
+    )
+    .unwrap();
+    match wire::read_message::<_, ServerMessage>(&mut s).unwrap() {
+        Some(ServerMessage::Refused { kind, .. }) => assert_eq!(kind, RefusalKind::ExpectedHello),
+        other => panic!("{other:?}"),
+    }
+    d.shutdown();
+}
+
+/// Every refusal the daemon emits carries a kind, and a kind a client can act on: `Other` would
+/// put the client back to reading the prose. `ServerMessage::Refused` makes `kind` mandatory at
+/// compile time, so what is left to enforce is the *choice* — hence reading the source. A new
+/// refusal site fails this until it is given a cause of its own and listed here, which is also
+/// the cue to teach the clients about it (`protocol.REFUSAL_*` in the addon).
+#[test]
+fn every_refusal_site_in_the_server_names_a_cause() {
+    const SERVER: &str = include_str!("../src/server.rs");
+
+    let mut kinds = Vec::new();
+    for (i, _) in SERVER.match_indices("ServerMessage::Refused") {
+        let site = &SERVER[i..];
+        // The construction is short; the kind is the first field of the literal.
+        let head = &site[..site.len().min(200)];
+        let (_, after) = head
+            .split_once("kind: RefusalKind::")
+            .unwrap_or_else(|| panic!("a refusal without a kind: {head}"));
+        let name: String = after.chars().take_while(|c| c.is_alphanumeric()).collect();
+        assert_ne!(name, "Other", "a refusal site needs a cause of its own");
+        kinds.push(name);
+    }
+    kinds.sort();
+    assert_eq!(kinds, ["ExpectedHello", "IncompatibleVersion"]);
+}
+
+#[test]
 fn refuses_remote_addresses() {
     let mut c = DaemonConfig::new(Rig::canonical());
     c.tcp = Some("0.0.0.0:0".parse().unwrap());
@@ -121,6 +166,7 @@ fn pushed_frames_become_poses_and_engine_output() {
             tier: None,
             source: SourceSpec::Push,
             engine_rate_hz: Some(60.0),
+            target: None,
         }))
         .unwrap()
     else {
@@ -219,6 +265,7 @@ fn take_replay_is_recorded_identically() {
                 looped: false,
             },
             engine_rate_hz: None,
+            target: None,
         }))
         .unwrap()
     else {
@@ -301,6 +348,8 @@ fn retarget_and_bake_jobs_report_progress_and_results() {
             start: Some(4),
             end: Some(20),
             step: 4,
+            // The daemon does not advertise `bake_reduce`, so a bake is the dense stream.
+            reduce: None,
         })
         .unwrap()
     else {
@@ -355,6 +404,7 @@ fn jobs_can_be_cancelled() {
             start: None,
             end: None,
             step: 1,
+            reduce: None,
         })
         .unwrap()
     else {
@@ -389,6 +439,7 @@ fn backpressure(mode: Mode) -> (u64, u64) {
             extraction: Box::new(PassThrough),
             mapper: Box::new(Slow(Duration::from_millis(15))),
             retarget: Box::new(Identity),
+            engine: Box::new(mocap_daemon::pipeline::EngineResampler::new(60.0)),
         });
     });
     let mut c = connect(&d);
@@ -398,6 +449,7 @@ fn backpressure(mode: Mode) -> (u64, u64) {
             tier: None,
             source: SourceSpec::Push,
             engine_rate_hz: None,
+            target: None,
         }))
         .unwrap()
     else {
@@ -441,6 +493,7 @@ fn live_sessions_report_the_governor() {
             tier: None,
             source: SourceSpec::Push,
             engine_rate_hz: None,
+            target: None,
         }))
         .unwrap()
     else {
@@ -457,7 +510,8 @@ fn live_sessions_report_the_governor() {
             mode: Mode::Live,
             tier: Some("huge".into()),
             source: SourceSpec::Push,
-            engine_rate_hz: None
+            engine_rate_hz: None,
+            target: None
         }))
         .is_err()
     );
@@ -501,4 +555,370 @@ fn unix_socket_transport_and_shutdown_request() {
     assert!(d.is_shut_down());
     d.wait();
     assert!(!path.exists());
+}
+
+/// A Live session records its engine output as a glTF clip, over the protocol: the recording
+/// path's extension is what chooses the clip recorder over the Take writer, and the file that
+/// lands is one `mocap-io` reads back with a keyframe per recorded sample.
+#[test]
+fn a_live_session_records_an_engine_clip() {
+    let src = tmp("clip-src.take");
+    let out = tmp("clip-out.glb");
+    let _ = std::fs::remove_file(&out);
+    write_take(&src, 30);
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    let Reply::SessionCreated { session } = c
+        .request(Command::CreateSession(SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Take {
+                path: src.display().to_string(),
+                realtime: false,
+                looped: false,
+            },
+            engine_rate_hz: Some(60.0),
+            target: None,
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    c.request(Command::Subscribe {
+        session,
+        streams: vec![StreamKind::Engine],
+    })
+    .unwrap();
+    c.request(Command::StartRecording {
+        session,
+        path: out.display().to_string(),
+    })
+    .unwrap();
+    // The clip and a Take share one exclusive recording slot.
+    assert!(
+        c.request(Command::StartRecording {
+            session,
+            path: tmp("clip-also.take").display().to_string(),
+        })
+        .is_err()
+    );
+    let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+        panic!()
+    };
+    assert_eq!(list[0].recording, Some(out.display().to_string()));
+    c.request(Command::StartCapture { session }).unwrap();
+    let mut samples = vec![];
+    wait_for(&mut c, Duration::from_secs(10), |e| match e {
+        Event::Engine { frame, .. } => {
+            samples.push(frame);
+            None
+        }
+        Event::SessionState {
+            state: SessionState::Finished,
+            ..
+        } => Some(()),
+        _ => None,
+    });
+    // The source finishes before the pipeline has drained, so collect what is still in flight.
+    while let Some(e) = c.next_event(Duration::from_millis(200)).unwrap() {
+        if let Event::Engine { frame, .. } = e {
+            samples.push(frame);
+        }
+    }
+    let Reply::Recorded { path, frames } = c.request(Command::StopRecording { session }).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(path, out.display().to_string());
+    let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+        panic!()
+    };
+    // The session is Finished and the recording stopped, so these counts are final. A Take
+    // replayed into a Live session at no particular rate is mostly dropped (drop oldest), and
+    // the clip is of what the pipeline actually produced: at 60 Hz that is at least one sample
+    // per processed frame, since the Take's frames are 30 Hz apart.
+    assert_eq!(list[0].recording, None);
+    assert!(
+        frames >= list[0].frames_out && list[0].frames_out > 0,
+        "{frames} samples for {} frames",
+        list[0].frames_out
+    );
+    // Every sample sits on the same 1/60 s grid. Not *consecutive* grid points: this is a Live
+    // session, so back-pressure may drop an event on its way to the client — but a dropped
+    // event never moves the samples that do arrive off the grid.
+    assert!(samples.len() >= 2, "{} samples", samples.len());
+    let origin = samples[0].timestamp;
+    for s in &samples {
+        let n = ((s.timestamp - origin) * 60.0).round();
+        assert!(
+            (s.timestamp - origin - n / 60.0).abs() < 1e-9,
+            "{} is not on the grid",
+            s.timestamp
+        );
+    }
+    let bytes = std::fs::read(&out).unwrap();
+    let (doc, _) = mocap_io::gltf::read_glb(&bytes).expect("mocap-io accepts the clip");
+    let input = doc["animations"][0]["samplers"][0]["input"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        doc["accessors"][input as usize]["count"].as_u64(),
+        Some(frames),
+        "a keyframe per recorded sample"
+    );
+    d.shutdown();
+}
+
+/// `CORE-10`/`DMN-12` as a client sees it: a session created with a character in its options
+/// delivers that character's poses over the socket, and the session listing names it.
+///
+/// This is the acceptance criterion in full, over a real socket: nothing in the test builds a
+/// `TargetRig` — the description travels as the message, and the daemon resolves it.
+#[test]
+fn a_client_can_create_a_session_that_names_its_own_output_character() {
+    let rig = Rig::canonical();
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    let character = TargetCharacter {
+        proportions: TargetProportions {
+            scale: 1.3,
+            group: Default::default(),
+        },
+        ..TargetCharacter::new("clients")
+    };
+    let Reply::SessionCreated { session } = c
+        .request(Command::CreateSession(SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: Some(60.0),
+            target: Some(character),
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        list[0].target.as_deref(),
+        Some("clients"),
+        "the listing must name the character the session was given"
+    );
+    c.request(Command::Subscribe {
+        session,
+        streams: vec![StreamKind::Poses],
+    })
+    .unwrap();
+    c.request(Command::StartCapture { session }).unwrap();
+    for i in 0..6 {
+        c.push_frame(session, frame(&rig, i, 0.05 * i as f32))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let skeleton = wait_for(&mut c, Duration::from_secs(5), |e| match e {
+        Event::Pose { frame, .. } => Some(frame.skeleton_id),
+        _ => None,
+    });
+    assert_eq!(
+        skeleton, "clients",
+        "the poses must name that character's skeleton"
+    );
+    d.shutdown();
+}
+
+/// A character that cannot be driven is refused when the session is created, with
+/// `mocap-retarget`'s conformance report as the reason — and no session is created.
+#[test]
+fn a_session_naming_a_non_conformant_character_is_refused_with_the_report() {
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    let mut character = TargetCharacter::new("broken");
+    character.drop.push("forearm_l".into());
+    let err = c
+        .request(Command::CreateSession(SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: None,
+            target: Some(character),
+        }))
+        .expect_err("a character missing a required bone cannot be driven");
+    let message = err.to_string();
+    assert!(message.contains("not conformant"), "{message}");
+    assert!(message.contains("forearm_l"), "{message}");
+    // Nothing partially configured left behind.
+    let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+        panic!()
+    };
+    assert!(list.is_empty(), "{list:?}");
+    d.shutdown();
+}
+
+/// `DMN-13`: the capability is advertised in the handshake and the command behind it is
+/// answered, which is the pairing a client depends on — it sends `DescribeRig` only because the
+/// handshake said it could.
+#[test]
+fn describe_rig_is_advertised_and_answered_over_the_socket() {
+    let rig = Rig::canonical();
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    assert!(
+        c.capabilities.iter().any(|s| s == capability::DESCRIBE_RIG),
+        "{:?}",
+        c.capabilities
+    );
+    let Reply::Rig(description) = c
+        .request(Command::DescribeRig {
+            skeleton_id: mocap_core::topology::CANONICAL_BODY.into(),
+            session: None,
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(description.joints.len(), rig.len());
+    assert_eq!(description.joints[0].name, "pelvis");
+    assert_eq!(description.face_set.as_deref(), Some("arkit52"));
+    // The layer partition a client would otherwise mirror: no joint is unplaceable.
+    assert!(
+        description
+            .joints
+            .iter()
+            .all(|j| j.group != mocap_core::protocol::JointGroup::Other)
+    );
+    // An unknown skeleton is an error, not the canonical rig under another name.
+    assert!(
+        c.request(Command::DescribeRig {
+            skeleton_id: "clients".into(),
+            session: None,
+        })
+        .is_err()
+    );
+    d.shutdown();
+}
+
+/// `CORE-11` as a client sees it, over a real socket: the client that supplied a character
+/// reads that character's joint list and groups back, which before this it could not — the
+/// command named only a skeleton, so its own character was an unknown `skeleton_id`.
+///
+/// The character here is also the **toe-less** case `RIG-5` named: dropping `toe_l`/`toe_r`
+/// describes as **53** joints, and nothing in the reply names a count.
+#[test]
+fn a_client_that_supplied_a_character_reads_back_its_joints_and_groups() {
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    let character = TargetCharacter {
+        drop: vec!["toe_l".into(), "toe_r".into()],
+        names: [("pelvis".to_string(), "Hips".to_string())]
+            .into_iter()
+            .collect(),
+        ..TargetCharacter::new("toeless_client")
+    };
+    let Reply::SessionCreated { session } = c
+        .request(Command::CreateSession(SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: None,
+            target: Some(character),
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+
+    // Without naming the session this is still a skeleton the daemon does not hold, which is
+    // the refusal `CORE-11` exists to answer — and the proof that the session is what answers it.
+    assert!(
+        c.request(Command::DescribeRig {
+            skeleton_id: "toeless_client".into(),
+            session: None,
+        })
+        .is_err(),
+        "the daemon's own rig is not this character"
+    );
+
+    let Reply::Rig(described) = c
+        .request(Command::DescribeRig {
+            skeleton_id: "toeless_client".into(),
+            session: Some(session),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        described.skeleton_id, "toeless_client",
+        "the reply echoes the id that was asked for"
+    );
+    assert_eq!(
+        described.joints.len(),
+        53,
+        "the toe-less profile's length, not the canonical 55"
+    );
+    assert!(
+        !described.joints.iter().any(|j| j.name.starts_with("toe_")),
+        "{:?}",
+        described.joints
+    );
+    assert_eq!(
+        described.joints[0].name, "Hips",
+        "the character's own name for the bone, not the canonical one"
+    );
+    assert_eq!(described.joints[0].group, JointGroup::Torso);
+    // The layer partition the addon would otherwise mirror: every joint is placeable, and the
+    // groups survive the rename.
+    assert!(
+        described
+            .joints
+            .iter()
+            .all(|j| j.group != JointGroup::Other)
+    );
+    assert!(
+        described
+            .joints
+            .iter()
+            .filter(|j| j.group == JointGroup::Foot)
+            .count()
+            == 2,
+        "a foot each and no toes"
+    );
+    assert_eq!(described.face_set.as_deref(), Some("arkit52"));
+
+    // A session that named no character describes the daemon's rig, by either spelling, so the
+    // field changes whose skeleton is described and nothing else.
+    let Reply::SessionCreated { session: plain } = c
+        .request(Command::CreateSession(SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: None,
+            target: None,
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Reply::Rig(canonical) = c
+        .request(Command::DescribeRig {
+            skeleton_id: mocap_core::topology::CANONICAL_BODY.into(),
+            session: Some(plain),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(canonical.joints.len(), Rig::canonical().len());
+    assert_eq!(canonical.joints[0].name, "pelvis");
+    // And an unknown session is refused the way every other session command refuses one.
+    assert!(
+        c.request(Command::DescribeRig {
+            skeleton_id: mocap_core::topology::CANONICAL_BODY.into(),
+            session: Some(9999),
+        })
+        .is_err()
+    );
+    d.shutdown();
 }

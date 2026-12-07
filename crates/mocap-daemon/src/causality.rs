@@ -21,6 +21,12 @@
 //! emit frame `t`'s pose several frames late and still pass, while a stage that emits frame
 //! `t`'s pose computed from frame `t + 1` fails at `k = 1`.
 //!
+//! The engine feed ([`crate::pipeline::EngineOutput`]) is checked the same way and in the same
+//! run, because a fixed-rate resampler is exactly the kind of stage that could smuggle in
+//! lookahead: it is matched on the input frame each sample was computed from, and both the
+//! samples' poses and their grid timestamps have to be identical. A resampler that interpolated
+//! towards a pose it had not seen yet would fail here rather than pass quietly.
+//!
 //! A violation is a hard failure, never something to tune away: it means the pipeline reads the
 //! future, and the smallest reproducing case is reported as such.
 
@@ -86,9 +92,10 @@ pub struct Violation {
 pub struct CausalityReport {
     pub lookahead: u32,
     pub tolerance: f32,
-    /// Outputs the baseline run produced.
+    /// Poses the baseline run produced (the engine samples are counted in `comparisons`).
     pub outputs: usize,
-    /// Output comparisons the harness actually made. Zero means the test proved nothing.
+    /// Output comparisons the harness actually made, over the poses and the engine feed both.
+    /// Zero means the test proved nothing.
     pub comparisons: usize,
     pub violations: Vec<Violation>,
 }
@@ -169,18 +176,36 @@ pub fn pose_delta(a: &PoseFrame, b: &PoseFrame) -> (f32, &'static str) {
     worst
 }
 
-/// Feed `clip` through freshly built stages and collect every pose it emits, keyed by the frame
-/// it claims to describe: `(track_id, frame_index)`. Keying by the *reported* frame rather than
-/// by the call that produced it is what makes the check correct for stages that add latency: a
-/// stage may emit frame `t`'s pose late, but the content must still be frame `t`'s.
-fn run(make: &StagesUnderTest, clip: &[Frame], style: &Style) -> BTreeMap<(u64, u64), PoseFrame> {
+/// What one run of the clip produced, keyed by the frame each output claims to describe.
+#[derive(Default)]
+struct Outputs {
+    /// One pose per `(track_id, frame_index)`.
+    poses: BTreeMap<(u64, u64), PoseFrame>,
+    /// Engine samples in order, under the input frame they were computed from. The feed is
+    /// resampled, so one frame's span may carry several samples or none at all.
+    engine: BTreeMap<(u64, u64), Vec<PoseFrame>>,
+}
+
+/// Feed `clip` through freshly built stages and collect everything it emits, keyed by the frame
+/// each output claims to describe: `(track_id, frame_index)`. Keying by the *reported* frame
+/// rather than by the call that produced it is what makes the check correct for stages that add
+/// latency: a stage may emit frame `t`'s pose late, but the content must still be frame `t`'s.
+fn run(make: &StagesUnderTest, clip: &[Frame], style: &Style) -> Outputs {
     let mut stages = make();
-    let mut out = BTreeMap::new();
+    let mut out = Outputs::default();
+    let mut samples = vec![];
     for f in clip {
         let frame = stages.extraction.process(f.clone());
         for p in stages.mapper.map(&frame, style) {
             let p = stages.retarget.retarget(p);
-            out.entry((p.track_id, p.frame_index)).or_insert(p);
+            stages.engine.push(p.clone(), &mut samples);
+            for s in samples.drain(..) {
+                out.engine
+                    .entry((s.track_id, s.frame_index))
+                    .or_default()
+                    .push(s);
+            }
+            out.poses.entry((p.track_id, p.frame_index)).or_insert(p);
         }
     }
     out
@@ -211,7 +236,7 @@ pub fn check(
     let mut report = CausalityReport {
         lookahead: opts.lookahead,
         tolerance: opts.tolerance,
-        outputs: baseline.len(),
+        outputs: baseline.poses.len(),
         comparisons: 0,
         violations: vec![],
     };
@@ -233,7 +258,7 @@ pub fn check(
             continue;
         }
         let got = run(make, &perturbed_clip, style);
-        for (&(track, frame_index), want) in &baseline {
+        for (&(track, frame_index), want) in &baseline.poses {
             // An output not traceable to an input frame cannot be placed in time; skip it
             // rather than guess (`comparisons` then shows the check covered less than it looks).
             let Some(&t) = position.get(&frame_index) else {
@@ -244,7 +269,7 @@ pub fn check(
             }
             let k = p - t;
             report.comparisons += 1;
-            match got.get(&(track, frame_index)) {
+            match got.poses.get(&(track, frame_index)) {
                 None => report.violations.push(Violation {
                     perturbed: p,
                     observed: t,
@@ -262,6 +287,58 @@ pub fn check(
                             delta,
                             what: format!("track {track} {what}"),
                         });
+                    }
+                }
+            }
+        }
+        // The engine feed, under the same rule: a sample computed from frames up to `t` cannot
+        // move when a later frame does. Its grid timestamps are compared too, since a sample
+        // emitted at the wrong time is as wrong as one with the wrong pose.
+        for (&(track, frame_index), want) in &baseline.engine {
+            let Some(&t) = position.get(&frame_index) else {
+                continue;
+            };
+            if p < t + lookahead + 1 {
+                continue;
+            }
+            let k = p - t;
+            report.comparisons += 1;
+            let mut violation = |delta: f32, what: String| {
+                report.violations.push(Violation {
+                    perturbed: p,
+                    observed: t,
+                    k,
+                    delta,
+                    what,
+                })
+            };
+            match got.engine.get(&(track, frame_index)) {
+                None => violation(
+                    f32::INFINITY,
+                    format!(
+                        "track {track} engine samples for frame {frame_index} were not emitted"
+                    ),
+                ),
+                Some(have) if have.len() != want.len() => violation(
+                    f32::INFINITY,
+                    format!(
+                        "track {track} emitted {} engine sample(s) for frame {frame_index}, not {}",
+                        have.len(),
+                        want.len()
+                    ),
+                ),
+                Some(have) => {
+                    for (w, h) in want.iter().zip(have) {
+                        if w.timestamp != h.timestamp {
+                            violation(
+                                f32::INFINITY,
+                                format!("track {track} engine sample timestamp"),
+                            );
+                        }
+                        let (delta, what) = pose_delta(w, h);
+                        if delta > opts.tolerance {
+                            violation(delta, format!("track {track} engine {what}"));
+                        }
                     }
                 }
             }
@@ -296,7 +373,7 @@ pub fn nudge_body(amount: f32) -> impl Fn(usize, &mut Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::{CanonicalMapper, Identity, Mapper, PassThrough};
+    use crate::pipeline::{CanonicalMapper, EngineResampler, Identity, Mapper, PassThrough};
     use mocap_core::stream::Subject;
     use mocap_rig::Rig;
     use mocap_rig::testutil::{Lcg, random_pose};
@@ -321,6 +398,7 @@ mod tests {
             extraction: Box::new(PassThrough),
             mapper: Box::new(CanonicalMapper::new(rig.clone())),
             retarget: Box::new(Identity),
+            engine: Box::new(EngineResampler::new(60.0)),
         }
     }
 
@@ -416,6 +494,7 @@ mod tests {
             extraction: Box::new(PassThrough),
             mapper,
             retarget: Box::new(Identity),
+            engine: Box::new(EngineResampler::new(60.0)),
         }
     }
 
@@ -470,6 +549,47 @@ mod tests {
             &CausalityOptions::with_lookahead(1),
         );
         declared.assert_holds();
+    }
+
+    /// An engine output that looks one pose ahead: it emits the newest pose under the
+    /// *previous* pose's frame index and timestamp. That is the resampling mistake the gate
+    /// exists to catch — a feed interpolating towards a pose it has not seen yet looks like
+    /// this — and it must be caught at `k = 1` even though the mapper above it is causal.
+    struct PeekingEngine {
+        pending: Option<PoseFrame>,
+    }
+
+    impl crate::pipeline::EngineOutput for PeekingEngine {
+        fn push(&mut self, pose: PoseFrame, out: &mut Vec<PoseFrame>) {
+            if let Some(previous) = self.pending.replace(pose.clone()) {
+                let mut sample = pose;
+                sample.frame_index = previous.frame_index;
+                sample.timestamp = previous.timestamp;
+                out.push(sample);
+            }
+        }
+    }
+
+    #[test]
+    fn harness_catches_an_engine_feed_that_looks_ahead() {
+        let rig = Rig::canonical();
+        let frames = clip(&rig, 10);
+        let report = check(
+            &|| Stages {
+                extraction: Box::new(PassThrough),
+                mapper: Box::new(CanonicalMapper::new(rig.clone())),
+                retarget: Box::new(Identity),
+                engine: Box::new(PeekingEngine { pending: None }),
+            },
+            &frames,
+            &Style::default(),
+            &nudge_body(0.2),
+            &CausalityOptions::default(),
+        );
+        assert!(!report.holds(), "a feed that looks ahead must be caught");
+        let v = report.smallest().expect("a violation");
+        assert_eq!(v.k, 1);
+        assert!(v.what.contains("engine"), "{}", v.what);
     }
 
     #[test]

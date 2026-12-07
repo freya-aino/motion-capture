@@ -1,6 +1,6 @@
 # mocap-daemon
 
-Status: implemented (CPU reference pipeline) · Owner: freya · Last revised: 2026-12-05
+Status: implemented (CPU reference pipeline) · Owner: freya · Last revised: 2026-12-07
 
 One Rust process owning GPU contexts, models and simulation, serving a local socket (Unix domain socket / named pipe, TCP loopback option).
 
@@ -17,18 +17,636 @@ The TCP port is published as `mocap_daemon::DEFAULT_TCP_PORT` (**9510**), with `
 ## Modes and budget governor
 Sessions are created with `mode = transfer|live`. Live sessions run a **budget governor**: it samples GPU/CPU/VRAM use and frame time, reserves VRAM up front for the chosen model tier (refusing a tier that does not fit), and steps the quality ladder when the 20 % cap or the frame deadline is at risk. It exposes current use and tier to clients. Transfer sessions are jobs with progress events and cancellation. See [modes](../../docs/modes.md).
 
+### The ladder's hysteresis, as a design
+`DMN-5` measured three behaviours of the ladder that nobody had chosen, and `DMN-10` is them
+chosen. Every part is now a named constant in `governor`, each with a test — a controller
+constant with no test is a comment — and the two that could plausibly be the other way round are
+**fields** on `Governor`, so a test runs the controller both ways instead of reading a comment
+about the way it does not run.
+
+| Constant | Value | What it decides |
+| --- | --- | --- |
+| `DEFAULT_INTERVAL` | 1 s | The controller's sample rate, and the *only* damping in the down direction: one rung per interval, never one per frame. |
+| `DEFAULT_PRESSURE_BEFORE_STEP_DOWN` | 0 s | How long pressure must last before a rung is given up. Zero by choice. |
+| `DEFAULT_RECOVER_AFTER` | 5 s | Continuous headroom before a rung comes back. A step up clears the clock, so each further rung costs another five seconds. |
+| `DEFAULT_RESET_RECOVERY_ON_PRESSURE` | true | Pressure inside the hold restarts it — the **ratchet**. |
+| `RECOVERY_FRACTION` | 0.6 | The margin recovery asks of *every* signal, and therefore the comparison hysteresis: the band between the cap and the margin is a dead zone in which a rung is held. |
+| `FRAME_TIME_WINDOW` | 600 samples | Depth of the frame-time and latency windows the p99 is taken over. |
+| `FRAME_TIME_RECOVERY_SAMPLES` | 594 | Good frames needed to clear a window full of bad ones, **derived**: the p99 reads index `round(599 × 0.99) = 593`, so at most 6 samples may be over the deadline. |
+| `frame_time_window_duration(rate_hz)` | 19.8 s at 30 Hz | That tail as a duration — the form the governor's other holds take. |
+
+**Down is immediate, up is slow.** A budget is a cap and not a target: a cap already exceeded is
+not a prediction, so there is nothing to confirm by waiting, and waiting would mean spending a
+budget the session does not have for as long as the hold lasted. So the first evaluation that
+sees pressure acts on it, and the rate limit that keeps that from being once per frame is
+`interval`, which is asserted separately. The hold is a field, so the chosen zero is pinned
+against a non-zero one: at three seconds the same pressure must *last* three seconds, and the
+oscillating load below never steps at all.
+
+**The ratchet is the policy, not an accident.** An oscillating load settles at the floor because
+pressure inside the recovery hold throws away the headroom that had accumulated, and for a budget
+that is the right way round: every rung given up is a cost paid once, whereas flapping across the
+cap pays it on every interval *and* exceeds the cap on half of them. With
+`reset_recovery_on_pressure` off, the same load climbs back through the oscillation — the
+behaviour the default deliberately does not have, reachable and tested rather than described.
+
+**The frame-time window is kept rather than decayed**, with its duration stated. The deadline
+statistic a Live session is judged on *is* a p99 over a window; a decay would make the recovery
+threshold depend on when the slow patch happened. What `DMN-10` asked for, and what landed, is
+the number being named and derived: 594 frames, paced by the frame rate rather than by any of the
+governor's durations, which is why it is exposed as a function of a rate — the governor is not
+told the frame rate.
+
+**VRAM is a cap in both directions** (`DMN-9`). `has_headroom` used to read CPU, GPU utilisation
+and frame time and not `vram_used`, so a session sitting at exactly its VRAM cap climbed back to
+full quality on the other signals — and the rung it climbed to is the one whose tier reservation
+was sized against that cap. The choice recorded is the symmetric one rather than a statement that
+VRAM is one-way: recovery asks VRAM for the same `RECOVERY_FRACTION` margin as everything else.
+Sitting *at* the cap is still not a violation — the cap is inclusive, as tier reservation asserts
+— but it is not headroom either, so the rung is held. An **unmeasured** figure stays no evidence
+either way, and so does a used figure with no total, because the cap is a fraction of the total:
+the probe seam's rule is unchanged, and VRAM does not become a cap by being unknown.
+
+### The GPU probe
+`governor::GpuProbe` is the seam the governor reads a device through: **GPU utilisation, VRAM used
+by this process, and the device's total VRAM**, and nothing else — because nothing else is decided
+on. `Governor::evaluate` compares utilisation against `LiveBudget::gpu_util` and the used VRAM
+against `LiveBudget::vram_bytes(total)`, which is a *fraction*, so the cap exists only once the
+total is known; and `reserve_tier` needs the total on its own, before a session has used any VRAM,
+to refuse a tier that does not fit.
+
+**Every figure is `Option`, and `None` means unmeasured rather than zero.** That is the whole
+point of the seam rather than a convenience: `mocap bench` reports an unmeasured figure as *not
+measured* and makes the Live verdict **undecided** instead of a pass
+([mocap-cli](../mocap-cli/SPEC.md)), and a probe answering `Some(0.0)` would turn an unmeasured
+cap into a satisfied one. `governor::NoGpu` — the daemon's default (`DaemonConfig::gpu`) and the
+CPU reference pipeline's probe — reports unmeasured on all three, which is asserted in both
+directions: `None`, and *not* `Some(0)`. The governor then has no opinion either way: with `NoGpu`
+the status carries no GPU numbers at all, `over_budget` is false because nothing was measured
+rather than because a cap was met, and no tier can be refused for not fitting a cap derived from
+an unknown total.
+
+**A real probe is one implementation of this**, swapped in at `DaemonConfig::gpu` with nothing
+else changing. Utilisation and per-process VRAM need a vendor or platform API (NVML, sysfs,
+Metal), none of which is in this workspace. The *total* cannot be taken from `mocap-nn`'s
+`smoke::DeviceFacts` either ([mocap-nn](../mocap-nn/SPEC.md), `NN-2`): its limits are the
+adapter's advertised maxima — `max_buffer_size` is not a device's memory — and it says so itself.
+So the total also waits for a device API; a probe must report `None` rather than the closest
+number to hand.
+
+`governor::ScriptedGpu` is the probe's test counterpart, and a handle as much as a probe: one
+clone goes to the governor and the other writes the next `GpuSample`, so a session's worth of load
+is a profile the test walks rather than a governor rebuilt per sample. Both of the governor's reads
+within one evaluation see the same sample, as they would of a device.
+
+#### What this does not establish
+**No real device has ever been probed.** The seam, the null implementation and a scripted probe
+are what landed; no implementation has ever read a GPU. The 20 % GPU and VRAM caps have therefore
+never been measured against hardware — on this machine the Vulkan *loader* is missing
+(`libvulkan.so.1`, though the Intel ICD manifest, the Mesa driver libraries and
+`/dev/dri/renderD128` are all present), so `mocap-nn`'s smoke check enumerates zero adapters and
+there is nothing for a real probe to read. The reference machine is still unconfirmed (`DEC-11`,
+[integration plan](../../docs/integration-plan.md): leave it unconfirmed and keep the verdict
+undecided; [modes](../../docs/modes.md) carries it as a proposal), so the caps do not even have a
+denominator. The Live verdict
+stays **undecided**, exactly as before: this makes the governor *testable*, not the budget
+*verified*. The scripted profile is also an **open loop** — the scripted load does not fall
+because the ladder stepped, since nothing here couples a rung to a device's utilisation, so what
+is asserted is the controller's action and its report and not that degrading relieved anything.
+
 ## Output targets
-Transfer jobs deliver to Blender (baked animation priors via the addon). Live sessions additionally expose an **engine output**: a streamed pose/blendshape feed (fixed rate, timestamped, engine-agnostic) for an engine-side plugin, and a clip recorder writing glTF animation. See [modes](../../docs/modes.md).
+Transfer jobs deliver to Blender (baked animation priors via the addon). Live sessions additionally expose the **engine output** of [modes](../../docs/modes.md): a streamed pose/blendshape feed and a clip recorder writing glTF animation. Both sit behind `DaemonConfig::stages` like every other stage, so the causality gate runs over them rather than around them.
+
+### The streamed feed
+`pipeline::EngineOutput` — implemented by `EngineResampler`, published as `StreamKind::Engine` / `Event::Engine`, and built by the stage factory.
+
+- **Rate**: `SessionOptions::engine_rate_hz`, resolved at session creation against `DaemonConfig::sim_hz` (60 Hz, the simulation tick) when the client names none, so the factory and the session cannot end up on two rates. Each track gets its own grid, anchored on its first pose: sample *n* sits at `origin + n / rate`, not at an accumulated sum of periods.
+- **Timestamp source**: the session clock (`PoseFrame::timestamp`), never wall time. The grid is a function of the poses' timestamps and not of when they arrived, so the same poses resample bit-identically twice over. Which frames survive a Live session's drop-oldest is still timing-dependent, as [modes](../../docs/modes.md) says of Live generally; the resampling of what does survive is not.
+- **Late or early**: a sample is emitted only once a pose at or past it has arrived, interpolated between the two most recent poses *already seen*. When the pipeline is late — or Live dropped frames, which is the same thing from here — nothing is emitted while only one end of the span is known, and the backlog then arrives at its exact grid timestamps; nothing is extrapolated, so a consumer that needs a pose for *now* holds the newest sample it has. When poses arrive faster than the rate the surplus is decimated onto the grid, which is drop-oldest applied to the samples. A pose older than the newest one seen is dropped outright rather than rewinding a grid that has passed it. This costs at most one input frame of latency and no lookahead.
+- **Carries**: the deform bones' rotations, root motion as `pose.root_position`, the `face_set` weights (ARKit-52 as the Faceit baseline), head pose and gaze as the `head` and `eye_*` bones the canonical solve drives, and the deformation channels. Contacts are **dropped**: `Contact::effector` names a system bone, and system bones never leave the daemon — `root` included, which is why root motion travels as a position and the `root` node is derived by [mocap-io](../mocap-io/SPEC.md)'s writer. In mocap-core's conventions throughout (Y-up, metres); the addon's Z-up conversion happens on the client side.
+- **Engine-agnostic**: this is the daemon's own event on the daemon's own protocol, not a live-link dialect. No engine has been chosen (an open question in [modes](../../docs/modes.md)) and nothing here commits to one.
+
+### The clip recorder
+`clip::ClipRecorder`, through `mocap_io::gltf` — the daemon writes no glTF of its own.
+
+- **Lifecycle**: `Command::StartRecording` with a path ending in `.glb` records a clip instead of a Take — the extension is the selector because that command carries only a path, and a command of its own would be a protocol change; the two share one exclusive slot, so a session records one or the other, and `SessionInfo::recording` reports whichever it is. What is recorded is the **engine feed**, so a recorded clip and a streamed session cannot disagree about rate, timestamps or contents. `StopRecording` drains the queued input, then builds the document and moves it into place; `Session::close` stops a clip that is still open.
+- **Stopping mid-session** is an ordinary stop: the document is built whole in memory and renamed into place, so the path either does not exist yet or holds a complete clip — never a truncated one — and the session goes on capturing afterwards without the stopped clip growing. A sample the processing thread produces after the recorder has been taken is simply not in the clip.
+- **Limits, stated rather than discovered**: the clip is held in memory until it is stopped, because a glTF document is written whole — a Take remains the way to record a long session. A clip is one animation on one skeleton, so the first track seen owns it and samples from other tracks are counted (`ClipRecorder::skipped`) and left out rather than interleaved. Stopping with nothing recorded is an error and leaves no file.
+
+### What this does not establish
+**No engine has ever consumed this feed.** No engine has been chosen, there is no engine-side plugin, and nothing outside this repository has read either the stream or a recorded clip. "Engine-ready" describes the *shape* of the output — fixed rate, timestamps, deform bones only, ARKit-52 weights, glTF the Blender import test accepts — not a verified integration. The clip's consumer evidence is Blender's importer ([mocap-io](../mocap-io/SPEC.md)), which is not a game engine. Separately, a Live **verdict** remains **undecided** for want of a GPU figure and a confirmed reference machine; this item does not change that.
+
+## What a session's stages are
+`DaemonConfig::stages` defaults to `pipeline::default_stages`, and that factory builds the
+**styled, post-processed** mapper: `stages::PostMapper` over `stages::StyledMapper` over
+`CanonicalMapper`. So a client that sets `s > 0`
+over the protocol gets the procedural operators, and a client that names a resolvable camera gets
+`STY-1`'s staging, without supplying a stage factory — which it has no way to supply, the factory
+being an in-process Rust hook and not part of the protocol.
+
+**Why the default styles rather than the SPEC explaining why it cannot.** Nothing is missing at
+session creation: `StyledMapper` needs the rig (`DaemonConfig::rig`, which the factory is already
+handed) and the style parameters, and those travel per frame on the `Style` message rather than
+being configuration. [modes](../../docs/modes.md) asks *both* modes for "the procedural operators
+scaled by `s`" — it is a rule about the mode, not about a particular deployment — so a plain
+`CanonicalMapper` default meant the eight operators and the staging were live only where a caller
+pointed the factory, which was the test gate. That was the state recorded as `DMN-7`, and a commit
+message reading "wired the style and retarget stages into the pipeline" had made it look done.
+
+The one thing the factory does not know is the session's **frame rate**: the camera rate is not a
+session option, and the engine rate is the output grid rather than the input. `OperatorContext::dt`
+is therefore seeded from the 60 Hz simulation tick (`stages::DEFAULT_STYLE_RATE_HZ`), which is a
+*fallback* only — the velocity-driven operators measure the interval from the two frames' own
+timestamps and fall back to `dt` only when that interval is not positive.
+
+**What is unchanged.** `s = 0` is still bitwise the unstyled *output* — which since `DMN-11` means
+the unstyled **post-processed** output, see the next section — and that is what makes styling
+by default cost the realism path nothing — in result, that is: the stack has no `s == 0` bypass by
+design, so at `s = 0` every Live session now pays for operators that write nothing (an FK over a
+window of up to `stages::DEFAULT_HISTORY` frames per track). That cost has never been measured
+against the Live budget, which has no device figure to measure against at all (*The GPU
+probe* above: no real device has ever been probed); it is the
+price of the guarantee being tested rather than arranged.
+
+Transfer **jobs** are not touched at all: `jobs::run` goes through
+`mocap_rig::canonical::solve_clip_with` and never builds a `Stages`, so the bake and retarget
+paths — and their determinism — are exactly as they were.
+
+### What this does not establish
+**Styling a session is not the same as anyone having looked at styled output.** What is asserted
+is that the default stages apply the stack, that `s = 0` is untouched and that the gate still
+holds; no artist has reviewed a styled or staged take, and `mocap-style`'s silhouette metric is a
+proxy measured on synthetic poses. And `STY-1`'s staging still needs a camera the Blender addon
+cannot supply: the addon sends a scene camera's *name*, which no session calibration holds, so the
+only client that can stage today is one whose camera is a capture camera (`DMN-6`, `CORE-6`).
+
+## The post-processing pass (`DMN-11`)
+`stages::PostMapper` runs `mocap_retarget::post` over the styled mapper's canonical poses, inside
+`pipeline::default_stages`, so **every** session gets it and every factory below inherits it. Not
+all of it: two steps are excluded for measured cost, named below.
+[modes](../../docs/modes.md) puts post-processing between physics alignment and export in both
+modes, and the Live path had none of it: no contact locking, no residual-skate removal, no jitter
+smoothing, no pop slew-rate limit, no limit clamp, no physical deformation channels.
+
+**What a session runs**: the temporal cleanup — exponential jitter smoothing against the previous
+processed frame, a per-joint slew-rate limit for pops, and the clamp to the Canonical Rig's
+limits — and then the style-dependent deformation channels: axial stretch and squash from root
+acceleration, the smear vector, and overlap/follow-through as `deformation::OverlapState`
+spring-damper offsets. `post`'s step 1, the IK re-application with contact locks, is **excluded**
+(below); its skate measurement still runs, so a session reports the residual it does not correct.
+The profile comes from the session's `mode`, the same way the retarget stage's does: Live is
+causal at the smaller iteration budget. State is **per track** — previous frame, previous
+velocity, overlap springs — so two performers in one frame do not share a take, which is asserted
+rather than assumed.
+
+**Why it is a mapper and not part of the retarget stage.** `post` is a Canonical-Rig pass that
+belongs before retarget-out, so it is mapper-side work; *Driving an output character* above has
+the argument, and the retarget stage is still asserted to add no style of its own.
+
+**The API change this needed** (`mocap-retarget`): the style temperature used to be fixed when the
+pass was constructed (`PostOptions::style`, 1.0 in `live_options`) while a session's `s` arrives
+**per frame** on the `Style` message, so wiring the pass in as it stood would have written
+deformation channels at `s = 1` under a client asking for `s = 0`. `Post::process` now takes `s`
+per call and `PostOptions` carries none; `mocap_retarget::Pipeline` holds the temperature a bake
+runs at, defaulting to 1.0, so no baked figure moves and `mocap-cli` needed no change.
+
+**`s = 0` is still bitwise the unstyled path, and the unstyled path has moved.** The post pass is
+not style: only its deformation channels are scaled by `s`, and those are *exactly* zero at
+`s = 0` (`mocap-retarget` asserts the channels are exactly zero and the rotations and root
+bitwise untouched there), while the temporal cleanup runs at every temperature, because
+de-jittering is realism rather than style. So the baseline
+the contract is asserted against is now **the canonical solve carrying this same pass at `s = 0`,
+with no style stack** — at stage level and at session level both — and a companion test pins that
+the shipped path at `s = 0` is *not* the bare solve, so neither assertion can pass for a pass that
+does nothing. `DMN-8`'s bitwise equality against the bare solve was true only because the Live
+path had no post pass at all; it pinned that absence, and it is gone.
+
+**Nothing is excluded for causality.** Every step of the pass reads this frame and the state it
+carried out of its own previous output, so the declared lookahead stays zero and the gate holds at
+tolerance zero across the whole matrix, including a clip that plants contacts so the stateful half
+is gated rather than left inert.
+
+**Two things are excluded for cost, both measured.** First, **the IK re-apply with its contact
+locks** — `post`'s step 1, and the step the `DMN-11` row expected to be the point of the item. It
+is one `solver::WholeBody` solve per frame on every frame that carries a contact, and on a clip
+the canonical solver plants it costs **415 ms per frame** in a debug build against **1.2 ms** for
+the whole of the rest of the mapper. Left in, Live back-pressure collapses: `tests/protocol.rs`'
+`a_live_session_records_an_engine_clip` came back with **zero** engine samples, drop-oldest having
+thrown away everything the pipeline could not keep up with. And it would be buying almost nothing
+— `mocap-rig`'s canonical solver already pins its own contacts causally, so the residual skate
+reaching this pass is ~1e-5 m (figures below). So the Live path **reports** the skate and does not
+correct it, which is stated rather than quietly dropped; a bake keeps the step, since
+`PostOptions::reapply_ik` defaults to on. Second, the two **penetration checks**, which are
+measurement and not correction: `post` records ground and self-penetration in its report and
+corrects neither, and the self-penetration measure walks every collidable sphere pair of the body
+on every frame (`PHY-1`'s 1263 pairs for the canonical rig) for a number no session reads.
+`PostOptions::checks` and `PostOptions::reapply_ik` make both optional,
+`stages::session_post_options` switches both off, and the checks being off is asserted — in both
+crates — to leave the output bitwise identical.
+
+**So what a session actually runs** is the temporal cleanup — jitter smoothing, the pop
+slew-rate limit, the limit clamp — and the deformation channels, with the contacts passed through
+as the solver produced them. That is less than `post` is specified to do, and it is the part that
+fits a causal per-frame budget at all.
+
+### What this does not establish
+**There is no physics alignment for this pass to follow.** `post` is specified to run on a
+physically aligned pose ([mocap-retarget](../mocap-retarget/SPEC.md), *Animation
+post-processing*), and the daemon's pipeline has no alignment stage at all — no trained policy, no
+dynamics solver, nothing between the canonical solve and this pass. So what runs here is
+post-processing on the **solve's** output, and the "after physics alignment" half of the ordering
+is unbuilt in both this crate and the product.
+
+**The residual it removes is small, and measured.** On a twitching clip the worst joint step
+between consecutive frames falls from **0.09476 rad to 0.08296 rad**, which is the shipped
+smoothing gain (0.1) doing what it says, and the pop limiter and the limit clamp fire on neither
+fixture — so of the cleanup, only the smoothing is doing anything on the evidence here. The
+contact skate the `DMN-11` row named as "the measurable one" is **not** the residual this pass
+removes in this pipeline, and that is the item's main negative finding: `mocap-rig`'s canonical
+solver locks its own contacts causally, so the worst slide reaching the pass on a planted clip is
+**1.3e-5 m**. The step that would take it out is excluded above for 415 ms a frame; with it
+switched on it does reduce it, which is asserted so the exclusion rests on cost rather than on
+the step not working.
+
+**No engine has consumed any of it**, no real device has been probed, and the Live verdict stays
+*undecided* — the pass adds per-frame CPU work to a budget that still has no device figure to
+measure against.
+
+## Driving an output character
+`stages::stages_retargeting_onto(target)` is a `StageFactory`: `default_stages` with
+`RetargetStage` where the identity retarget was, and `DaemonConfig::retarget_onto(target)` is the
+one place a daemon is told which character its sessions drive (`DMN-8`). The retarget profile
+comes from the *session's* mode, so the same daemon gives a Live session the causal analytic IK
+and a Transfer session the converging solve, which is what [modes](../../docs/modes.md) asks of
+"both modes through the same retargeting engine".
+
+**What was missing was never the stage.** `RetargetStage` has existed and been tested since
+`DMN-7`; what no session had was any way to be *told* which character it drives. The default
+stays `Identity`, because the Canonical Rig retargeted onto itself is a no-op and a daemon nobody
+gave a character to should not pay for an IK pass that changes nothing — and that default is
+asserted, not assumed.
+
+### A session names its own character (`CORE-10`, `DMN-12`)
+
+The target used to be a property of the **daemon**: `SessionOptions` carried no character and the
+stage factory is an in-process Rust hook rather than protocol, so every session a
+target-configured daemon created drove the same one. It is now a property of the **session**.
+`SessionOptions::target` carries a `TargetCharacter` — mocap-core's diff against the Canonical
+Rig (`CORE-10`), the same description `mocap bake --target` reads from a file — and
+`stages::stages_for` resolves it:
+
+1. **the session's own** character, built with `mocap_retarget::target::build` (the builder
+   `CORE-10` moved out of `mocap-cli`, since mocap-core may name no workspace crate);
+2. else **the daemon's** factory, which is `DaemonConfig::stages` — the character
+   `retarget_onto` installed, if any;
+3. else **`Identity`**, which is what that factory is by default: the Canonical Rig retargeted
+   onto itself is a no-op, and a daemon nobody gave a character to should not pay for an IK pass
+   that changes nothing.
+
+The order is the point: a daemon can now drive one character *per session* rather than one in
+total, and a daemon-wide character remains the way to point a deployment at a character no client
+has to describe.
+
+**A character that cannot be driven is refused, and the refusal is the conformance report.**
+`RetargetError::NotConformant`'s message *is* `mocap-retarget`'s report (the pattern `CLI-3`
+established; this daemon does not paraphrase it), the resolution happens **before** the session is
+built or inserted, so a refusal leaves nothing half-configured, and `SessionInfo::target` names the
+character a session really has — which is also how a client tells a daemon that understood its
+description from one that, predating the field, ignored it.
+
+`CORE-8`'s `Command::DescribeRig` is not this message: it is the daemon *describing* its rig to a
+client, the opposite direction — see *The session's rig, described* below.
+
+**Why the stage is `IkRetarget` and not `mocap_retarget::Pipeline`** — the question `CLI-3` raised
+when it chose not to use `RetargetStage` because it is "`IkRetarget` without `post`". It is a
+choice, and the reason is not the one the phrasing suggests: `post` is a **Canonical-Rig** pass
+that belongs *before* retarget-out and after physics alignment, so it is mapper-side work rather
+than part of retargeting onto a character. The pass is now wired in on that side —
+`stages::PostMapper`, fed the session's per-frame `s` (*The post-processing pass* below) — so the
+`post`-shaped gap was real and it was never this stage's. What survives here is that the retarget
+stage adds **no style of its own**, which is still asserted, with the post-processed unstyled path
+as the baseline. `CLI-3` was therefore right not to use `RetargetStage` — a bake wants the whole
+`Pipeline` — and wrong only in reading the omission as a defect in the stage.
+
+### What this does not establish
+**No real character has ever been driven.** The targets in the tests are the Canonical Rig's own
+bone list at different proportions under a different name — foreign enough that the effector
+re-solve does real work and the identity case is excluded, which is asserted, but not an imported
+armature. **Nothing in the workspace imports an armature** (`IO-6`), so there is no rigged
+character from a DCC tool anywhere in this evidence, and no engine or DCC has consumed a
+retargeted session (*The streamed feed*'s own disclaimer applies unchanged). The retarget
+profiles are Live versus Transfer *option sets*: that they differ is asserted, that the Live one
+is good enough for a game character is not. And a *session-named* character is the same kind of
+character: a description a client could send today describes a renamed, reproportioned Canonical
+Rig, because `TargetCharacter` is a diff against that rig and nothing imports an armature. So
+"a session can name the character it drives" is now true, and "an imported character has been
+driven" is still false.
+
+A session driving a character — however it was named — now gets the post-processing pass as well,
+on the Canonical Rig before the retarget. What it does **not** get is a physically aligned pose
+for that pass to run on, which *The post-processing pass* states rather than works around.
+
+## The style stage's camera
+`mocap-style`'s `stage` operator is camera-referenced: it needs a position, a target and a lens
+(`STY-1`, [mocap-style](../mocap-style/SPEC.md)). `protocol::Style` selects a camera by **name**
+and carries no geometry, so the daemon resolves that name itself.
+
+**Where the geometry comes from.** `calibration::Calibration` — the session's named cameras,
+pushed by the client as `ClientMessage::PushCalibration` or read from a Take header, already held
+by `Session` and already keyed by `camera_id`. `camera::CameraTable` is that table converted to
+staging geometry, rebuilt whole whenever a calibration arrives (`Mapper::set_calibration`, called
+in input order with the frames, so a frame is staged against the cameras known when it arrived).
+This was chosen over widening the protocol because it needs no change to
+[mocap-core](../mocap-core/SPEC.md) at all, and because the session had a client-populated camera
+table already; what it does **not** reach is a camera that exists only in the client's scene, which
+is the remainder recorded as `DMN-6` below.
+
+The conversion keeps the position, the view direction (the calibration's +Z, its camera-forward)
+and the horizontal field of view, re-expressed as a 36 mm-sensor focal length because `Lens` is
+read only through `horizontal_fov`. It drops the camera's roll and its Y-down axis convention:
+`Camera` carries no up vector and `mocap-style`'s `View` rebuilds an upright basis from world up,
+so a rolled camera is staged for as if it were upright.
+
+### The geometry on the message wins (`DMN-14`)
+
+`Style` carries a camera two ways since `CORE-6`: the **name**, resolved as above, and the
+**geometry** in `Style::view` — position, look-at target, focal length and sensor width, in this
+crate's conventions. `StyledMapper` is the converting caller, because `STY-6` established that the
+operators read `OperatorContext::camera` **and nothing else**, and it **prefers the geometry**:
+it is the more specific answer, and it is the only one a client's own scene camera has, since no
+capture calibration holds one. `camera` then remains the name to show a user.
+
+That is what makes camera-referenced staging reachable for the client it was meant for. `DMN-6`
+resolved names against the capture rig and nothing read `Style::view`, so a Blender scene camera
+was abstained on however well informed the abstention was; a session that pushed **no calibration
+at all** now stages on geometry alone.
+
+`camera::stage_view` is the conversion, and it abstains for the same reason the calibration path
+does: a view whose position and target coincide has no direction (`Camera::forward` would answer
+`+Z`), a non-positive focal length or sensor width is no field of view
+(`CameraView::horizontal_fov` says so once, for every consumer), and a non-finite number is not
+geometry. The roll and up-vector note above applies unchanged — `CameraView` carries neither.
+
+**Abstention, never a default.** `OperatorContext::camera` is `None` — and the operator then does
+nothing — when the style names no camera and describes none, when it names one the session's
+calibration does not hold, when the calibration holds that camera with extrinsics but **no
+projection** (the metric reads the pose through a field of view, and the daemon will not pick
+one), or when the geometry it carries is not a view. A fabricated default camera would silently
+stage the shot against a view nobody asked for.
+
+### What this does not establish
+**The Blender addon still cannot ask for this today, and the reason has moved.** The daemon now
+accepts geometry (`DMN-14`), but the addon's style panel holds a pointer to a scene camera and
+sends that object's *name* (`ui/operators.py`), converting nothing — so the daemon abstains,
+correctly and inertly, and the remaining work is the addon's (`ADD-2`). It has no UI for
+`PushCalibration` either (`ADD-5`), so it cannot populate the camera table. The clients that can
+stage today are one whose camera is a capture camera pushed as a calibration, and one that fills
+`Style::view` itself; neither is the shipped addon.
+
+**No camera-staged output has been looked at by anyone.** What is asserted is that the operator
+fires, abstains when it should, and leaves `s = 0` alone. `mocap-style`'s silhouette metric is a
+**proxy** for "reads clearly", measured on synthetic poses; an improvement in it is not a judgement
+that the staged motion reads better, and no artist has reviewed a staged take.
+
+## The session's rig, described
+
+`Command::DescribeRig { skeleton_id, session }` is answered with `Reply::Rig(RigDescription)`
+from the session's rig, or from `DaemonConfig::rig` when it names no session (`DMN-13`, `CORE-8`,
+`CORE-11`): the rig's joints in **topology order**, so index `i` is
+`pose.rotations[i]` and `Curve::Bone(i)`, each with its group mapped onto `protocol::JointGroup`,
+plus the rig's face set. This is the copy a client no longer has to keep: the Blender addon
+carries the Canonical Rig's grouping in `clip.py` to partition a bake into layers, and two copies
+of a partition are two things that disagree after a rig change.
+
+**mocap-core cannot name `mocap_rig::rig::Group`** — it depends on no workspace crate — so the
+protocol declares `JointGroup` with the same snake-case spelling the rig description files use and
+says the answering side converts. `server::joint_group` is that conversion, exhaustive on purpose:
+a group added to the rig fails to compile here rather than silently describing a joint as
+`JointGroup::Other`, which is the one group a client cannot place in a layer. The inverse
+conversion lives in `mocap-retarget` (the builder of `CORE-10` needs it), and the two are asserted
+to be each other's inverse here, because this is the crate that depends on both.
+
+**Advertised and implemented in the same change.** `capability::DESCRIBE_RIG` is in
+`CAPABILITIES` now. The pairing is a contract in both directions — a capability may not be
+advertised while the command behind it is unimplemented, and an implemented command may not go
+unadvertised, since a correctly written client would never send it — and
+`the_additive_commands_are_advertised_exactly_when_they_are_implemented` holds both. `bake_reduce`
+stays unadvertised, which is why a `Bake` carrying `reduce` is still baked dense (`CORE-7`).
+
+**The command names a session (`CORE-11`).** `Command::DescribeRig` carries
+`session: Option<SessionId>`; with `Some`, the skeleton described is that session's own character
+(`crate::stages::session_rig`), and with `None` — which is what a client predating the field
+sends — it is the daemon's rig, as before. A client that supplied a character through
+`SessionOptions::target` could otherwise not read its layout back at all: its character is a
+`skeleton_id` this daemon does not hold, and the refusal was honest and useless. An unknown
+session is refused with `no session {id}`, the same way every other session command refuses one.
+
+The session's rig is **rebuilt from the description** rather than held beside the stages:
+`mocap_retarget::target::build` is a deterministic function of `SessionOptions::target`, which
+the session keeps, so a describe needs no new per-session state and nothing that can fall out of
+step with the stage actually driving the character. A describe is a rare command; a second copy
+of a derivable rig would be permanent. What this does **not** reach is the daemon-wide character
+(`DaemonConfig::retarget_onto`): that one is installed as a stage factory and the `TargetRig`
+behind it is not recoverable from the config, so a daemon pointed at a character still describes
+its canonical rig. Naming the session is what a client can act on, and it is what landed.
+
+**No capability for the field.** `describe_rig` already gates the command, and an additive
+*field* is ignorable: an older daemon skips the session and answers about `skeleton_id`, which is
+why the id still travels and is still echoed — a client asking an older daemon about its
+character names a skeleton that daemon does not hold and is refused rather than handed the
+canonical rig under its character's name. `capability::ADDITIVE` is unchanged, so the pairing
+test is unchanged.
+
+**Two spellings name the rig and both answer.** `PoseFrame.skeleton_id` carries the *topology* id
+(`topology::CANONICAL_BODY`), which is what a client reads off a pose; the rig's own `name` is what
+a rig description file calls it. The reply echoes the id that was asked for, so a client can key
+what it gets by what it sent. **The length is not a constant**: `RIG-5`'s toe-less profile drops
+`toe_l`/`toe_r`, so the same `skeleton_id` describes as 55 joints or 53, and nothing in the answer
+names a count.
+
+### What this does not establish
+**No client has read a rig description.** The addon still carries its mirror of the Canonical
+Rig's grouping and has not been changed to ask (`ADD-2`); what is asserted here is the answer,
+not that anything consumes it — and that is as true of the session-named character as of the
+daemon's rig. The character a session can be given is still a renamed, reproportioned Canonical
+Rig, because **nothing in the workspace imports an armature** (`IO-6`), so "a client reads back
+the layout of the character it configured" does not mean an imported character has been
+described, let alone driven. `a_client_that_supplied_a_character_reads_back_its_joints_and_groups`
+is the assertion, over a real socket, including the 53-joint toe-less case; a daemon-wide
+character (`DaemonConfig::retarget_onto`) still describes as the canonical rig.
+
+### What the 2026-12-07 changes leave untrue
+
+`CORE-10`, `CORE-11`, `DMN-11`, `DMN-12`, `DMN-13` and `DMN-14` are protocol surface and daemon
+behaviour, each tested. None of them moves the things this spec has been saying all along, and
+they are worth restating plainly rather than letting six landed items read as progress towards
+them:
+
+- **No *imported* character has ever been driven** (`IO-6`). Nothing in the workspace imports an
+  armature, so every character in this evidence — daemon-configured or session-named — is the
+  Canonical Rig's own bone list renamed and reproportioned.
+- **The post-processing pass is partial, and runs on a pose nothing has physically aligned**
+  (`DMN-11`, which has since landed): the Live path now has the temporal cleanup and the
+  deformation channels; it does **not** have the IK re-application or the contact locking, which
+  are excluded for a measured 415 ms a frame, and there is no physics alignment for any of it to
+  follow — *The post-processing pass* above.
+- **No client has read a rig description**, session-named or not: the Blender addon still carries
+  its own mirror of the joint grouping (`ADD-2`).
+- **No engine has consumed the feed.** No engine has been chosen, there is no engine-side plugin,
+  and nothing outside this repository has read the stream or a recorded clip.
+- **No real device has ever been probed**: the GPU probe is the null one, so every GPU figure is
+  *unmeasured* rather than zero.
+- **The Live verdict stays *undecided*.** There is no device figure to measure the budget
+  against, and nothing here changes that — `DMN-11` added per-frame work to a budget that has
+  nothing to be checked against, and the one per-frame figure it does carry (415 ms for the step
+  it excluded) is a debug-build measurement on this machine, not a budget verdict.
 
 ## Verification
-- **Causality gate** (`causality` module, `tests/causality.rs`): the check [modes](../../docs/modes.md) requires of every Live model — perturb frame *t + k* and the output at *t* must not change for *k >* the declared lookahead. It is a reusable harness over `pipeline::Stages`, not a test of one model: a future Live model is covered by pointing `DaemonConfig::stages` at its factory. Outputs are matched by the frame they claim to describe, so added latency is not mistaken for lookahead, and the default tolerance is exactly zero because causality implies identical output, not merely close output. Today's Live path (`CanonicalMapper` over `LiveSolver`) holds at tolerance zero, with one and with several tracks per frame, at `s = 0` and at `s = 1` with squash/stretch.
-- **Determinism**: a Take through a Transfer job twice gives bit-identical poses, and at `s = 0` the mapper's style step is exactly the unstyled path (plain solve plus the rig's channel clamp) — `s = 0` is physical realism, so it must be a no-op rather than a small perturbation.
+- **Causality gate** (`causality` module, `tests/causality.rs`): the check [modes](../../docs/modes.md) requires of every Live model — perturb frame *t + k* and the output at *t* must not change for *k >* the declared lookahead. It is a reusable harness over `pipeline::Stages`, not a test of one model: a future Live model is covered by pointing `DaemonConfig::stages` at its factory. Outputs are matched by the frame they claim to describe, so added latency is not mistaken for lookahead, and the default tolerance is exactly zero because causality implies identical output, not merely close output. Today's Live path — the default stages, which are `PostMapper` over `StyledMapper` over `CanonicalMapper` over `LiveSolver` — holds at tolerance zero, with one and with several tracks per frame, at `s = 0` and at `s = 1` with squash/stretch, and with a camera named. The post-processing pass (`DMN-11`) is inside every one of those configurations — it is part of `default_stages`, and `camera_staged`, the one hand-built factory in the matrix, carries it too so the matrix gates the shipped path rather than a post-free copy of it — and `src/stages.rs` adds a run over a clip that **plants contacts**, so the contact locks and the IK re-solve are gated rather than left inert (`tests/causality.rs`'s random poses never touch the ground and produce no contacts at all). Every configuration compares a non-zero number of outputs (126 comparisons at lookahead 0 and 110 at lookahead 2, over 30 outputs each, for each of the **four** factories — default, camera-staged, retargeting onto a daemon-configured character, and retargeting onto the character the *session itself* named (`DMN-12`) — at each of the three styles: **twelve** configurations per lookahead, a count the test now asserts so that a factory or a style dropped from the matrix fails rather than quietly narrowing the gate), which the gate asserts rather than trusts. The engine feed is **inside** the harness rather than beside it: the resampler is a stage, so the same run checks its samples.
+- **Determinism**: a Take through a Transfer job twice gives bit-identical poses, the same poses resample to bit-identical engine samples twice over, and at `s = 0` the mapper's style step is exactly the unstyled path — which since `DMN-11` is the plain solve plus the rig's channel clamp **post-processed at `s = 0`**, with no deformation channel written at all (asserted exactly, not nearly). `s = 0` is physical realism, so the style step must be a no-op rather than a small perturbation; the post pass is not a style step, which is why it is in the baseline on both sides.
 - **Back-pressure**: both policies are asserted at the queue level, including the boundary where the queue is exactly full (Live drops exactly one and stays at capacity; Transfer blocks, preserves order and never drops), and again at the session level through the mode.
-- **Budget governor**: the quality ladder's floor and ceiling, recovery requiring sustained headroom, the evaluation interval as a rate limit, VRAM-only pressure, tier reservation at the exact cap, and that a ladder step reaches the extraction stage and the frame metadata.
+- **Budget governor**: the quality ladder's floor and ceiling, recovery requiring sustained
+  headroom, the evaluation interval as a rate limit, VRAM-only pressure, tier reservation at the
+  exact cap, and that a ladder step reaches the extraction stage and the frame metadata.
+  A new governor is asserted to start on the named hysteresis constants, including the window
+  depth, so a value changed in one place and not the other fails. The null
+  probe reports unmeasured and *not* zero, and an unmeasured figure is asserted never to read as a
+  satisfied cap — no GPU numbers in the status, no `over_budget`, no tier refused against an
+  unknown total — which is the daemon-side half of the *undecided* Live verdict.
+- **Budget governor under load** (`governor::ScriptedGpu`): a scripted profile — idle, a sustained
+  climb into pressure, then sustained headroom — driven at the daemon's own one-second interval,
+  with the whole trace of ladder changes compared tick by tick so a reaction at the wrong time
+  fails rather than merely ending in the right place. Over it: the ladder steps down one rung per
+  interval under pressure; `over_budget` is asserted on **every** evaluation against a cap check
+  computed from `LiveBudget` rather than from the governor, so a cap is never exceeded silently
+  and never claimed when it is not; recovery takes five seconds of continuous headroom and then
+  another five per further rung, because a step up clears the clock. Separately: pressure arriving
+  a hundred times faster than the interval buys one rung per interval and not one per evaluation,
+  while pressure that *lasts* still reaches the floor; and VRAM pressure with the GPU idle steps
+  the ladder on its own signal.
+- **The hysteresis, each part pinned by a test** (`DMN-10`, over the measurements `DMN-5` made):
+  the ratchet — twenty seconds of a load oscillating across the cap end at the floor with zero
+  rungs given back, and with `reset_recovery_on_pressure` off the *same* load climbs back
+  through the oscillation, so the chosen policy is pinned against the one it rejects; the down
+  direction — one over-cap sample is a rung at the default hold of zero, while a three-second
+  hold makes the same pressure wait three seconds and makes the oscillating load step not at all;
+  `recover_after` — with the hold at zero the oscillating load changes rung on all twenty
+  evaluations, nineteen direction changes, which is what five seconds buys said as a number;
+  `RECOVERY_FRACTION` as a dead band — a load above the margin but under the cap holds its rung
+  for thirty evaluations and climbs only once it is under the margin; and the frame-time window —
+  after 200 frames at 100 ms on a 33 ms deadline, `FRAME_TIME_RECOVERY_SAMPLES` frames at 5 ms are
+  needed before there is headroom, asserted against the *derivation* (window depth minus the six
+  samples a p99 tolerates) rather than against the observed number, with
+  `frame_time_window_duration(30.0)` = 19.8 s ≈ 4 × `DEFAULT_RECOVER_AFTER` as the duration that
+  implies.
+- **VRAM in both directions** (`DMN-9`): a session at exactly its VRAM cap, and one at nine
+  tenths of it, hold their rung however long the other signals stay quiet; under the margin the
+  rung comes back on the ordinary hold. Unmeasured VRAM, and a used figure with no total, do not
+  block recovery — the probe seam's abstention, asserted on the recovery side too.
+- **Driving a character** (`DMN-8`): a session given a target produces poses carrying that
+  character's skeleton id, end to end through `Session` and a subscriber, and different poses from
+  the default stages — which are asserted to stay canonical, so the comparison cannot pass
+  vacuously. `DaemonConfig::retarget_onto` is tested through the factory it installs. At `s = 0`
+  the retargeting session is **bitwise** the unstyled path retargeted — the canonical solve
+  post-processed at `s = 0` since `DMN-11` — which is what pins that the stage adds no style of
+  its own; the same frames onto the same character twice are bit-identical,
+  warm start and all; and the causality gate covers the factory at tolerance zero, both in
+  `src/stages.rs` and as the third factory in `tests/causality.rs`, with a companion test pinning
+  that the factory really retargets — otherwise the gate would pass for a factory that stayed
+  canonical.
+- **The post-processing pass** (`DMN-11`): the per-frame style first — one `PostMapper` whose `s`
+  alternates frame by frame writes channels on the hot frames and *exactly* zero on the cold
+  ones, which a construction-time temperature could not do; `mocap-retarget` asserts the same at
+  the pass's own boundary, re-asserts that the contact lock takes the same residual out at
+  `s = 0` as at `s = 1`, and pins that a `Pipeline`'s temperature still defaults to 1.0 so no
+  bake moved. Then the pass itself: at `s = 0` the shipped Live path is **bitwise** the canonical
+  solve post-processed at `s = 0` with no style stack — at mapper level and through a real
+  session — with every channel asserted exactly zero, and a companion test showing that path is
+  *not* the bare solve, so neither can pass for a pass that does nothing. Above zero the channels
+  are written. The residual is measured rather than claimed (*The post-processing pass* above has
+  the figures). The two exclusions are asserted rather than asserted-away: the shipped profile is
+  pinned to have the IK re-apply and the checks off, to run **no** solve and to pass the solver's
+  contacts through untouched while still reporting the skate, and the same profile with the
+  re-apply switched **on** is asserted to reduce that skate — so the exclusion rests on cost and
+  not on the step failing. The checks are asserted to cost the output nothing when switched off, per-track state is asserted not to couple two performers in one frame, and
+  the gate runs at tolerance zero over a clip that plants contacts as well as over the whole
+  factory matrix — with a companion test pinning that every factory in that matrix really carries
+  the pass, otherwise the gate would pass for the post-free path `DMN-11` found.
+- **The character a session names** (`CORE-10`, `DMN-12`): over a real socket, a client creates a
+  session carrying a *description* — nothing in the test builds a `TargetRig` — the session
+  listing names that character and the poses carry its skeleton id. The resolution order is
+  asserted in one test on all three rungs (the session's own character over a daemon that was
+  given a different one, the daemon's when the session names none, canonical when neither does),
+  and a session-supplied character is **bitwise** the daemon-supplied one for the same
+  description, which is what "one description, one character" means. A non-conformant description
+  is refused with the conformance report as the message — both through the dispatch and over the
+  socket — with the session table asserted empty afterwards, and a schema this build does not read
+  is refused before any of it. The gate covers the session-supplied factory at tolerance zero,
+  both in `src/stages.rs` and as the fourth factory in `tests/causality.rs`, with a companion test
+  pinning that the description really reaches the retarget (and that the same factory stays
+  canonical when the session names nothing, so it cannot pass for a factory that retargets
+  whatever it is handed).
+- **Engine output**: the feed comes out at a fixed rate on the session clock whatever the arrival rate is; the late case emits its backlog at exact grid times and the early case is decimated; a stale pose is dropped; **no system bone reaches the feed** — asserted against `Rig::system_bone` and against contacts, with the poses stream's own effector names checked first so the assertion is not vacuous; the feed is Y-up metres and explicitly not Blender's Z-up. A recorded session produces a `.glb` `mocap_io::gltf::read_glb` accepts with a keyframe per recorded sample, and a stop mid-capture leaves that clip complete while the session keeps running. The causality harness runs over the feed too, comparing both the samples' poses and their grid timestamps, and catches an engine output that interpolates towards a pose it has not seen (`harness_catches_an_engine_feed_that_looks_ahead`).
+- **The style stage's camera**: a resolved camera makes the `stage` operator **live** — the styled
+  mapper's own output at `s = 1` differs from its output with no camera, both sides styled, so the
+  assertion cannot be met by exaggeration alone — and end to end, a calibration pushed into a
+  session changes that session's poses. An absent name, an unknown name and a camera without a
+  projection each reproduce the no-camera output exactly, which is the abstention asserted rather
+  than described. With a camera resolved, `s = 0` is still bitwise the unstyled path (the search
+  runs and writes nothing), the same frames stage identically twice, and a later calibration
+  replaces the cameras rather than adding to them. The causality gate runs the styled stages with
+  a resolved camera as a second `tests/causality.rs` factory, at tolerance zero and at both
+  declared lookaheads, with a companion test pinning that this factory really stages — otherwise
+  the gate would pass for an operator that never fires, which is the state `DMN-6` found.
+- **The geometry on the message** (`DMN-14`): a session with **no calibration at all** stages
+  because the style carried a camera, which is the case `DMN-6` left inert; with both a name and
+  geometry the geometry is what is staged for, asserted against a calibration that really resolves
+  that name to a *different* camera (and against the name-only output, so the baseline is not
+  vacuous); geometry that is not a view — zero focal length, zero sensor width, a target
+  coinciding with the position, a non-finite coordinate — reproduces the no-camera output exactly;
+  `s = 0` is still bitwise the unstyled path with a described camera; and the stage is causal at
+  tolerance zero with one.
+- **The default stages style**: a *default-configured session* — built from `pipeline::default_stages`, which is what `DaemonConfig::stages` is — produces different poses at `s = 1` from a session built on a plain `CanonicalMapper`, and bitwise identical poses at `s = 0`
+  (`a_default_configured_session_styles_at_s_above_zero`). The comparison is against a hand-built
+  unstyled pipeline rather than against the default factory, so a default that reverted to an
+  unstyled mapper fails it instead of passing vacuously; the same restructuring is why the
+  mapper-level `s = 0` assertion compares `default_stages` with `CanonicalMapper` and not with
+  itself. `DMN-6`'s end-to-end calibration test now runs over the default stages too, so the
+  staging operator is exercised on the path a client gets.
+- **The rig described** (`DMN-13`): the answer is the rig's own joints in topology order with
+  every joint carrying a group other than `Other` (so a client can place all of them in a layer),
+  the face set, and both spellings of the id; the toe-less profile describes as 53 joints and the
+  canonical one as 55 under the *same* id, so nothing assumes a count; an unknown `skeleton_id` is
+  an `Err` naming it rather than the canonical rig under another name; the capability is asserted
+  present in a real handshake and the command answered over the socket; and the two group
+  conversions are each other's inverse for every group the rig has.
 - **Protocol**: `tests/protocol.rs` over real sockets; the handshake, version negotiation in both directions and the request/event interleaving also have unit coverage against a scripted peer.
+- **Refusals**: both refusal paths — an incompatible protocol major and a first message that is
+  not `Hello` — are exercised over a real socket and asserted on the `RefusalKind`, never on the
+  wording. Coverage is enforced two ways: `ServerMessage::Refused` makes `kind` a mandatory field,
+  so a refusal without one does not compile, and `every_refusal_site_in_the_server_names_a_cause`
+  reads `src/server.rs`, requires each construction to name a cause other than `Other`, and pins
+  the resulting list — so a new refusal site fails the suite until it has a cause of its own and
+  the clients have been taught about it. `Client` surfaces the kind on `ClientError::Refused`, so a
+  Rust client branches on the same thing the addon does.
+
+## Missing work
+
+Ordering, dependencies and gates: [integration plan](../../docs/integration-plan.md).
+
+| Id | What is missing | Acceptance criterion | Depends on | Phase |
+| --- | --- | --- | --- | --- |
+| `DMN-6` | **No client-supplied render camera reaches a session from the shipped client.** The daemon half landed (`DMN-14`: it prefers `Style::view`'s geometry over the calibration lookup), so what remains is the *client* sending geometry — the addon still sends a scene camera's name only, which no capture calibration holds. The camera the staging operator is *meant* for is the client's scene camera (Blender's active camera), which is in no calibration, so a session told only its *name* still abstains — correctly, and inertly. | The addon converts its camera pointer's position, look-at and lens into `Style::view` and sends it (`ADD-2`). The protocol addition this row proposed, `CORE-6`, is in, and so is the daemon side: geometry **alongside** the name in `Style` — `Option<CameraView { position: Vec3, target: Vec3, focal_length_mm: f32, sensor_width_mm: f32 }>`, `#[serde(default)]`, in mocap-core conventions (Y-up, metres), the client converting from its own axes. One optional field rather than a camera-registry command: no new daemon state, no lifetime or invalidation question, and the style pass stays a pure function of the `Style` message. The daemon side was one change at `camera::CameraTable::resolve`'s call site — prefer the message's geometry, fall back to the calibration — and is done; until the addon sends what its camera pointer already knows, nothing in the product stages. | `ADD-2` | P3 |
+| `DMN-15` | **The IK re-apply is excluded from Live on a debug-build cost figure.** `DMN-11` measured step 1 of post-processing (re-lock plus a strict `WholeBody` solve) at **415 ms/frame** against 1.2 ms for the whole rest of the mapper, and leaving it in collapsed Live back-pressure to **zero** engine samples. So it is excluded — but 415 ms is a *debug* figure on a machine with no GPU and no reference hardware, and the step is what [modes](../../docs/modes.md) asks for. Its absence is also nearly free today only because `mocap-rig`'s canonical solver already pins contacts causally (1.3e-5 m of skate reaches the pass); that stops being true once a trained policy's output goes through it. | The figure is re-measured in a **release** build on the reference machine (`DEC-11`), and Live either affords the step or this SPEC records the measured reason it cannot — with the note that the decision must be revisited when physics alignment lands, since the skate the step exists to remove is currently removed upstream. | `DMN-11`, `DEC-11` | P4 |
+| `DMN-16` | **An undecodable command closes the connection instead of refusing it.** `ADD-7` found this by running a real client: a `StreamKind` in the wrong case (`"poses"` for `"Poses"`) drops the connection mid-request. The daemon survives and other connections are unaffected, but the client gets no `Refused`, no `RefusalKind` and no reason — which is exactly the diagnosis problem `CORE-1` existed to end, reappearing one layer down. A hand-written client (the addon's codec is hand-written) will hit this on any spelling mistake. | A message that fails to decode is answered with `Refused` carrying a kind and the decode error, and the connection survives; a test drives it from a real client with a deliberately misspelled variant. Note the length-prefixed framing already makes recovery possible — the bytes of the bad message are skippable (`CORE-7` asserts exactly that for an unknown *event*). | `ADD-7`, `CORE-1` | P3 |
+| `DMN-3` | **The process model and runtime decided.** One process versus separate extraction and mapper processes, and threads versus an async runtime, are both still open while the implementation has already chosen. | Recorded as decided (recommendation: one process, threads plus bounded channels, matching what landed), with the condition that would reopen it — the shared GPU submission queue. | DEC-9 | P3 |
+| — | **Remote daemon support** and its security implications. | Out of scope until asked for; non-loopback addresses stay refused. | decision | P4 |
 
 ## Open questions
-- `ServerMessage::Refused` carries free text only, so a client can classify a refusal only by matching on its wording — the Blender addon currently looks for the substring "incompatible", which breaks silently the moment the message is reworded. A `RefusalKind` discriminant alongside `reason` belongs in [mocap-core](../mocap-core/SPEC.md)'s protocol; the daemon would populate it in the handshake.
+- ~~`protocol::Style` names a camera and describes none~~ — answered: the geometry is on the
+  message (`CORE-6`) and this daemon prefers it (`DMN-14`, *The geometry on the message wins*). A
+  client whose camera is not a capture camera can ask for staging; the shipped addon still does
+  not (`ADD-2`, `DMN-6`).
 - Single process vs separate extraction and mapper processes.
 - Async runtime (tokio) vs threads and channels.
 - Remote daemon support and its security implications.

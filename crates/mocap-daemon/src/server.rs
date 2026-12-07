@@ -11,8 +11,8 @@ use crate::queue::{Policy, Queue};
 use crate::session::{Outbox, Session, SessionEnv};
 use mocap_core::mode::LiveBudget;
 use mocap_core::protocol::{
-    ClientMessage, Command, DaemonStatus, PROTOCOL_VERSION, RefusalKind, Reply, ServerMessage,
-    SessionId,
+    ClientMessage, Command, DaemonStatus, JointGroup, PROTOCOL_VERSION, RefusalKind, Reply,
+    RigDescription, RigJoint, ServerMessage, SessionId,
 };
 use mocap_core::stream::compatible;
 use mocap_core::wire;
@@ -37,7 +37,14 @@ pub const SERVER_NAME: &str = concat!("mocap-daemon ", env!("CARGO_PKG_VERSION")
 pub const DEFAULT_TCP_PORT: u16 = 9510;
 
 /// What the daemon advertises in the handshake.
-pub const CAPABILITIES: [&str; 9] = [
+///
+/// A name here is a promise this daemon keeps: `mocap_core::protocol::capability`'s additive
+/// commands are gated on these names precisely because an older daemon cannot decode them, so a
+/// capability may not be advertised while the command behind it is unimplemented, and an
+/// implemented command may not be left unadvertised — a correctly written client would never
+/// send it. `the_additive_commands_are_advertised_exactly_when_they_are_implemented` holds both
+/// directions.
+pub const CAPABILITIES: [&str; 10] = [
     "frames",
     "poses",
     "engine",
@@ -47,6 +54,8 @@ pub const CAPABILITIES: [&str; 9] = [
     "gltf",
     "bake",
     "accepts_3d_only",
+    // `DMN-13`: answered from `DaemonConfig::rig` below.
+    mocap_core::protocol::capability::DESCRIBE_RIG,
 ];
 
 pub struct DaemonConfig {
@@ -78,6 +87,18 @@ impl DaemonConfig {
             stages: Arc::new(default_stages),
             gpu: Arc::new(|| Box::new(NoGpu)),
         }
+    }
+
+    /// Drive an **output character**: every session this daemon creates retargets onto
+    /// `target` (`DMN-8`), through [`crate::stages::stages_retargeting_onto`].
+    ///
+    /// This is the **daemon-wide** character: the one every session that names none of its own
+    /// drives. A session may name its own (`SessionOptions::target`, `CORE-10`), and
+    /// [`crate::stages::stages_for`] prefers that; this stays as the default, and as the way to
+    /// point a daemon at a character no client has to describe.
+    pub fn retarget_onto(mut self, target: mocap_retarget::TargetRig) -> DaemonConfig {
+        self.stages = crate::stages::stages_retargeting_onto(target);
+        self
     }
 
     /// Default socket path: `$XDG_RUNTIME_DIR/mocap.sock`, else the temp dir.
@@ -438,7 +459,19 @@ fn handle(
                     .unwrap_or_else(|| cfg.tiers[0].name.clone()),
             };
             let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
-            let stages = (cfg.stages)(&opts, &cfg.rig);
+            // One engine rate for the stage factory and the session: the client's if it asked
+            // for one, otherwise the daemon's simulation tick (docs/modes.md: *the simulation
+            // ticks at 60 Hz on timestamps*). Resolved here so the two cannot disagree.
+            let mut opts = opts;
+            if opts.engine_rate_hz.is_none() {
+                opts.engine_rate_hz = Some(cfg.sim_hz);
+            }
+            // The character this session drives: its own if it named one, else the daemon's
+            // (`DMN-12`, `crate::stages::stages_for`). Resolved *before* anything is inserted,
+            // so a description that does not conform leaves no session behind — and the refusal
+            // is `mocap-retarget`'s conformance report, which this daemon does not paraphrase.
+            let stages = crate::stages::stages_for(&opts, &cfg.rig, cfg.stages.as_ref())
+                .map_err(|e| e.to_string())?;
             let env = SessionEnv {
                 rig: cfg.rig.clone(),
                 budget: cfg.budget,
@@ -516,6 +549,11 @@ fn handle(
             start,
             end,
             step,
+            // `Command::Bake::reduce` and the `bake_reduce` capability are a mocap-core addition
+            // landing beside this change; the daemon does not advertise that capability, so a
+            // request carrying it is baked unreduced rather than half-honoured. Wiring it is the
+            // item that added the field, not this one.
+            reduce: _,
         } => Ok(start_job(
             inner,
             outbox,
@@ -526,6 +564,23 @@ fn handle(
                 step,
             },
         )),
+        Command::DescribeRig {
+            skeleton_id,
+            session: id,
+        } => {
+            // Which skeleton this is about: a named session's character, or the daemon's own rig
+            // (`CORE-11`). Resolved here rather than inside `describe_rig`, because the lookup
+            // of an unknown session is the same refusal every other session command gives.
+            let own = match id {
+                Some(id) => Some(
+                    crate::stages::session_rig(&session(inner, id)?.options, &cfg.rig)
+                        .map_err(|e| e.to_string())?,
+                ),
+                None => None,
+            };
+            let rig = own.as_ref().unwrap_or(&cfg.rig);
+            Ok(Reply::Rig(describe_rig(rig, &skeleton_id)?))
+        }
         Command::CancelJob { job } => {
             let j = inner
                 .jobs
@@ -538,6 +593,69 @@ fn handle(
             Ok(Reply::Ok)
         }
         Command::Shutdown => Ok(Reply::Ok),
+    }
+}
+
+/// The rig `skeleton_id` names, as the protocol describes a rig (`DMN-13`, `CORE-8`).
+///
+/// **Which rig is resolved before this**: the command's `session`, if it named one, selects that
+/// session's own character (`CORE-11`, `crate::stages::session_rig`); with no session it is the
+/// daemon's. This function then only matches the id against the rig it was handed, so the two
+/// questions — *whose* skeleton and *which* spelling of it — stay separable.
+///
+/// **Two spellings name this rig and both are accepted**, because they are both in a client's
+/// hands: `PoseFrame.skeleton_id` carries the *topology* id (`topology::CANONICAL_BODY`), which
+/// is what a client reads off a pose and asks about, while the rig's own `name` is what a rig
+/// description file calls it. The answer echoes the id that was asked for, so a client can key
+/// what it gets by what it sent. Anything else is an `Err`, as any other unknown argument is:
+/// answering with the canonical rig would tell a client its own character has canonical joints.
+///
+/// **The length is not a constant.** `RIG-5`'s toe-less profile drops `toe_l`/`toe_r`, so this
+/// answers 55 joints or 53 for the same `skeleton_id`; `rig.joints` is the answer and nothing
+/// here names a count.
+fn describe_rig(rig: &Rig, skeleton_id: &str) -> Result<RigDescription, String> {
+    if skeleton_id != mocap_core::topology::CANONICAL_BODY && skeleton_id != rig.name {
+        return Err(format!(
+            "this daemon has no skeleton '{skeleton_id}' (it holds '{}', whose poses are '{}')",
+            rig.name,
+            mocap_core::topology::CANONICAL_BODY
+        ));
+    }
+    Ok(RigDescription {
+        skeleton_id: skeleton_id.to_string(),
+        // Topology order, which is `rig.joints` order: index `i` is `pose.rotations[i]`.
+        joints: rig
+            .joints
+            .iter()
+            .map(|j| RigJoint {
+                name: j.name.clone(),
+                group: joint_group(j.group),
+            })
+            .collect(),
+        // A rig with no face is `None` rather than an empty name — a description, not an error.
+        face_set: Some(rig.face_set.clone()).filter(|s| !s.is_empty()),
+    })
+}
+
+/// `mocap-rig`'s bone group as the protocol's, which is the conversion `CORE-8` says the
+/// answering side owns: `mocap-core` depends on no workspace crate and cannot name
+/// `mocap_rig::rig::Group`.
+///
+/// Exhaustive on purpose — a group added to the rig fails to compile here rather than silently
+/// describing a joint as `JointGroup::Other`, which is the one group a client cannot place in a
+/// layer. The spellings are checked against `mocap-retarget`'s conversion the other way round
+/// (`the_two_group_conversions_are_each_others_inverse`), so the two cannot drift.
+fn joint_group(g: mocap_rig::rig::Group) -> JointGroup {
+    use mocap_rig::rig::Group;
+    match g {
+        Group::Torso => JointGroup::Torso,
+        Group::Head => JointGroup::Head,
+        Group::Face => JointGroup::Face,
+        Group::Arm => JointGroup::Arm,
+        Group::Hand => JointGroup::Hand,
+        Group::Finger => JointGroup::Finger,
+        Group::Leg => JointGroup::Leg,
+        Group::Foot => JointGroup::Foot,
     }
 }
 
@@ -667,6 +785,7 @@ mod tests {
             tier: None,
             source: SourceSpec::Push,
             engine_rate_hz: None,
+            target: None,
         };
         let Ok(Reply::SessionCreated { session }) =
             handle(&inner, 1, &outbox, Command::CreateSession(opts))
@@ -750,6 +869,7 @@ mod tests {
                 tier: None,
                 source: SourceSpec::Push,
                 engine_rate_hz: None,
+                target: None,
             }),
         ) else {
             panic!("create")
@@ -835,6 +955,7 @@ mod tests {
                 tier: None,
                 source: SourceSpec::Push,
                 engine_rate_hz: None,
+                target: None,
             })
         };
         let e = handle(&inner, 1, &outbox, opts(Mode::Live)).expect_err("must not fit");
@@ -885,6 +1006,7 @@ mod tests {
                 tier: None,
                 source: SourceSpec::Push,
                 engine_rate_hz: None,
+                target: None,
             }),
         )
         .expect("create");
@@ -906,6 +1028,57 @@ mod tests {
         shutdown(&inner);
     }
 
+    /// `DMN-8`'s seam: the one place a daemon is told which character its sessions drive. A
+    /// configuration method with no test is a comment, so this builds the stages the way the
+    /// server does and reads the skeleton the retarget stage writes.
+    #[test]
+    fn retarget_onto_points_every_new_sessions_stages_at_the_character() {
+        let canonical = Rig::canonical();
+        let mut rig = canonical.with_proportions(&mocap_rig::rig::Proportions {
+            scale: 1.4,
+            ..Default::default()
+        });
+        rig.name = "tall".into();
+        let target = mocap_retarget::TargetRig::automapped(&canonical, rig)
+            .expect("a scaled canonical conforms");
+        let cfg = DaemonConfig::new(Rig::canonical()).retarget_onto(target);
+        let opts = SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: None,
+            target: None,
+        };
+        let mut stages = (cfg.stages)(&opts, &cfg.rig);
+        let pose = mocap_core::pose::PoseFrame {
+            track_id: 1,
+            frame_index: 0,
+            timestamp: 0.0,
+            skeleton_id: mocap_core::topology::CANONICAL_BODY.into(),
+            face_set: None,
+            pose: mocap_rig::kinematics::rest_pose(&cfg.rig),
+            confidence: vec![],
+            contacts: vec![],
+        };
+        assert_eq!(stages.retarget.retarget(pose).skeleton_id, "tall");
+        // The default is unchanged: a daemon nobody gave a character to stays canonical.
+        let mut default = (DaemonConfig::new(Rig::canonical()).stages)(&opts, &cfg.rig);
+        let pose = mocap_core::pose::PoseFrame {
+            track_id: 1,
+            frame_index: 0,
+            timestamp: 0.0,
+            skeleton_id: mocap_core::topology::CANONICAL_BODY.into(),
+            face_set: None,
+            pose: mocap_rig::kinematics::rest_pose(&cfg.rig),
+            confidence: vec![],
+            contacts: vec![],
+        };
+        assert_eq!(
+            default.retarget.retarget(pose).skeleton_id,
+            mocap_core::topology::CANONICAL_BODY
+        );
+    }
+
     #[test]
     fn capabilities_are_distinct_and_advertise_the_documented_streams() {
         let mut seen: Vec<&str> = CAPABILITIES.to_vec();
@@ -914,6 +1087,263 @@ mod tests {
         assert_eq!(seen.len(), CAPABILITIES.len(), "duplicate capability");
         for required in ["frames", "poses", "engine", "governor"] {
             assert!(CAPABILITIES.contains(&required), "missing {required}");
+        }
+    }
+
+    /// mocap-core's additive commands are gated on a capability, and **the pairing is what
+    /// matters in both directions**: a capability may not appear in the handshake while the
+    /// command behind it is unimplemented, and an implemented command may not go unadvertised —
+    /// a correctly written client would never send it. So this test asks, for every additive
+    /// name, whether it is advertised, and then holds the daemon to that answer.
+    #[test]
+    fn the_additive_commands_are_advertised_exactly_when_they_are_implemented() {
+        use mocap_core::protocol::capability;
+        let inner = inner(config());
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(16));
+
+        // `describe_rig`: advertised, and answered from the daemon's rig (`DMN-13`).
+        assert!(CAPABILITIES.contains(&capability::DESCRIBE_RIG));
+        let answered = handle(
+            &inner,
+            1,
+            &outbox,
+            Command::DescribeRig {
+                skeleton_id: mocap_core::topology::CANONICAL_BODY.into(),
+                session: None,
+            },
+        );
+        assert!(
+            matches!(answered, Ok(Reply::Rig(_))),
+            "an advertised capability must be implemented: {answered:?}"
+        );
+
+        // `bake_reduce`: not advertised, so a bake that carries a reduction is baked unreduced
+        // rather than half-honoured. That is ignorable in the direction that matters — the
+        // poses are dense either way, so an unreduced bake is still a correct take.
+        assert!(!CAPABILITIES.contains(&capability::BAKE_REDUCE));
+        assert!(matches!(
+            handle(
+                &inner,
+                1,
+                &outbox,
+                Command::Bake {
+                    take: "/nonexistent.take".into(),
+                    start: None,
+                    end: None,
+                    step: 1,
+                    reduce: Some(Default::default()),
+                },
+            ),
+            Ok(Reply::JobStarted { .. })
+        ));
+
+        // And nothing else is advertised unimplemented: every additive name is one of those two.
+        for additive in capability::ADDITIVE {
+            assert!(
+                [capability::DESCRIBE_RIG, capability::BAKE_REDUCE].contains(additive),
+                "{additive} is additive and this test says nothing about it"
+            );
+        }
+        shutdown(&inner);
+    }
+
+    /// `DMN-13`: the joint layout a client would otherwise have to mirror. The answer is the
+    /// rig's own joints, in topology order, each with the group `CORE-8`'s `JointGroup` spells —
+    /// so the addon's copy of the Canonical Rig's grouping (`clip.py`) has something to be
+    /// replaced by.
+    #[test]
+    fn describe_rig_answers_the_daemons_rig_in_topology_order() {
+        let rig = Rig::canonical();
+        let d = describe_rig(&rig, mocap_core::topology::CANONICAL_BODY).expect("the rig it holds");
+        assert_eq!(d.skeleton_id, mocap_core::topology::CANONICAL_BODY);
+        assert_eq!(d.joints.len(), rig.len());
+        for (i, j) in rig.joints.iter().enumerate() {
+            // Order, not merely membership: index `i` is `pose.rotations[i]` and `Curve::Bone(i)`.
+            assert_eq!(d.joints[i].name, j.name, "joint {i}");
+            // Every canonical joint has a group a client can place in a layer; `Other` is the
+            // one that says "I cannot place this", and nothing here is that.
+            assert_ne!(
+                d.joints[i].group,
+                JointGroup::Other,
+                "{} has no layer group",
+                j.name
+            );
+        }
+        assert_eq!(d.joints[0].name, "pelvis");
+        assert_eq!(d.joints[0].group, JointGroup::Torso);
+        assert_eq!(
+            d.joints[rig.idx("jaw")].group,
+            JointGroup::Face,
+            "the face layer"
+        );
+        assert_eq!(
+            d.joints[rig.idx("thumb_1_l")].group,
+            JointGroup::Finger,
+            "the hands layer"
+        );
+        assert_eq!(d.face_set.as_deref(), Some("arkit52"));
+        // The rig's own name is the other spelling a client may hold, and it answers too.
+        assert_eq!(
+            describe_rig(&rig, &rig.name).expect("its own name").joints,
+            d.joints
+        );
+    }
+
+    /// `RIG-5`: the same `skeleton_id` describes as 55 joints or 53 depending on the profile the
+    /// daemon holds, so the reply must not assume a count — and a client that hard-codes one is
+    /// wrong for the other.
+    #[test]
+    fn describe_rig_does_not_assume_a_bone_count() {
+        let full = describe_rig(&Rig::canonical(), mocap_core::topology::CANONICAL_BODY)
+            .expect("canonical");
+        let toeless =
+            describe_rig(&Rig::toeless(), mocap_core::topology::CANONICAL_BODY).expect("toeless");
+        assert_eq!(full.joints.len(), 55);
+        assert_eq!(toeless.joints.len(), 53);
+        assert_eq!(full.skeleton_id, toeless.skeleton_id, "one id, two lengths");
+        assert!(full.joints.iter().any(|j| j.name == "toe_l"));
+        assert!(
+            !toeless.joints.iter().any(|j| j.name.starts_with("toe_")),
+            "the toe-less profile carries no toes"
+        );
+        // A daemon on the toe-less profile still answers its own name.
+        assert!(describe_rig(&Rig::toeless(), "canonical").is_ok());
+    }
+
+    /// An unknown `skeleton_id` is an `Err`, as any other unknown argument is. Answering it with
+    /// the canonical rig would tell a client that its own character has canonical joints — and a
+    /// character a *session* was given is exactly such an id, because the command names no
+    /// session (see this crate's SPEC).
+    #[test]
+    fn an_unknown_skeleton_id_is_refused_rather_than_answered_with_the_canonical_rig() {
+        let rig = Rig::canonical();
+        for unknown in ["tall", "canonical57", "", "mixamorig"] {
+            let err = describe_rig(&rig, unknown).expect_err(unknown);
+            assert!(err.contains(unknown), "{err}");
+        }
+        let inner = inner(config());
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(16));
+        assert!(
+            handle(
+                &inner,
+                1,
+                &outbox,
+                Command::DescribeRig {
+                    skeleton_id: "tall".into(),
+                    session: None,
+                }
+            )
+            .is_err()
+        );
+        shutdown(&inner);
+    }
+
+    /// The two group conversions — this crate's rig-to-protocol and `mocap-retarget`'s
+    /// protocol-to-rig — are each other's inverse, so neither can drift into renaming a group.
+    #[test]
+    fn the_two_group_conversions_are_each_others_inverse() {
+        for g in mocap_rig::rig::Group::ALL {
+            let protocol = joint_group(g);
+            assert_ne!(protocol, JointGroup::Other, "{g:?} has no protocol group");
+            assert_eq!(
+                mocap_retarget::target::rig_group(protocol),
+                Some(g),
+                "{g:?} does not survive the round trip"
+            );
+        }
+        assert_eq!(mocap_retarget::target::rig_group(JointGroup::Other), None);
+    }
+
+    /// `DMN-12`/`CORE-10`: a session names its own output character, and the daemon drives it.
+    /// Before this, `DaemonConfig::retarget_onto` was the only way to name one, so one daemon
+    /// drove one character however many sessions it had.
+    #[test]
+    fn a_session_can_name_its_own_output_character() {
+        let inner = inner(config());
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(16));
+        let opts = SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: None,
+            target: Some(character("sessions", 1.3)),
+        };
+        let Ok(Reply::SessionCreated { session }) =
+            handle(&inner, 1, &outbox, Command::CreateSession(opts))
+        else {
+            panic!("create")
+        };
+        let Ok(Reply::Sessions(list)) = handle(&inner, 1, &outbox, Command::ListSessions) else {
+            panic!("list")
+        };
+        assert_eq!(list[0].session, session);
+        assert_eq!(
+            list[0].target.as_deref(),
+            Some("sessions"),
+            "SessionInfo must name the character, so a client can tell it was understood"
+        );
+        // A session that named none reports none, which is what makes the field readable.
+        let Ok(Reply::SessionCreated { .. }) = handle(
+            &inner,
+            1,
+            &outbox,
+            Command::CreateSession(SessionOptions {
+                mode: Mode::Live,
+                tier: None,
+                source: SourceSpec::Push,
+                engine_rate_hz: None,
+                target: None,
+            }),
+        ) else {
+            panic!("create")
+        };
+        let Ok(Reply::Sessions(list)) = handle(&inner, 1, &outbox, Command::ListSessions) else {
+            panic!("list")
+        };
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].target, None);
+        shutdown(&inner);
+    }
+
+    /// The refusal `DMN-12` asks for: the conformance report as the message, and **no session
+    /// left behind** — the character is resolved before anything is inserted.
+    #[test]
+    fn a_character_that_cannot_be_driven_is_refused_and_leaves_no_session() {
+        let inner = inner(config());
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(16));
+        let mut desc = character("broken", 1.0);
+        desc.drop.push("forearm_l".into());
+        let err = handle(
+            &inner,
+            1,
+            &outbox,
+            Command::CreateSession(SessionOptions {
+                mode: Mode::Live,
+                tier: None,
+                source: SourceSpec::Push,
+                engine_rate_hz: None,
+                target: Some(desc),
+            }),
+        )
+        .expect_err("a missing forearm cannot be driven");
+        assert!(err.contains("not conformant"), "{err}");
+        assert!(err.contains("forearm_l"), "{err}");
+        assert!(
+            inner.sessions.lock().expect("lock").is_empty(),
+            "nothing partially configured may be left behind"
+        );
+        shutdown(&inner);
+    }
+
+    /// The character as a client describes it: the canonical bone list at `scale` under its own
+    /// name. A description and not an armature — nothing in the workspace imports one (`IO-6`).
+    fn character(name: &str, scale: f32) -> mocap_core::protocol::TargetCharacter {
+        mocap_core::protocol::TargetCharacter {
+            proportions: mocap_core::protocol::TargetProportions {
+                scale,
+                group: Default::default(),
+            },
+            ..mocap_core::protocol::TargetCharacter::new(name)
         }
     }
 }
