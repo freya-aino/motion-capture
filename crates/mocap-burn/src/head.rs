@@ -419,22 +419,13 @@ pub fn mask_bce(logits: Tensor<4>, targets: Tensor<4>) -> Tensor<1> {
     (soft - logits * targets).mean()
 }
 
-/// Bins per unit of input length in the coordinate classification. RTMPose's `simcc_split_ratio`
-/// is 2.0, and nothing in `mocap-vision` declares a bin count, so this is the head's own
-/// default rather than a figure read out of a config — see [`SimccConfig::bins`].
-pub const SIMCC_SPLIT: f32 = 2.0;
-
-/// Bins for a coordinate axis spanning `side` pixels at `split` bins per pixel.
-pub fn simcc_bins(side: usize, split: f32) -> usize {
-    (side as f32 * split).round().max(1.0) as usize
-}
-
 /// Shape of a [`SimccHead`], derived from the `mocap-vision` config that declares the keypoint
 /// head.
 ///
-/// Only [`Self::bins`] and the two transformer widths are this crate's choices: the keypoint
-/// *count* and *order* come from the declared [`OutputContract`]s, which take theirs from
-/// [`mocap_core::topology`].
+/// Only the two transformer widths are this crate's choices. The keypoint *count* and *order*
+/// come from the declared [`OutputContract`]s, which take theirs from
+/// [`mocap_core::topology`]; the bin count comes from the config's own `keypoint_bins`
+/// (`VIS-10`), which this crate reads and does not compute.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimccConfig {
     /// The keypoint sets, in the order the config declares them. The head's slots are their
@@ -447,9 +438,11 @@ pub struct SimccConfig {
     /// Width of the per-keypoint token the attention block works over.
     pub embed_dims: usize,
     pub num_heads: usize,
-    /// Bins per axis. **Not declared by `mocap-vision`**: a coordinate-classification head needs
-    /// a bin count and no stage or cascade config has a field for one, so the constructors below
-    /// derive it from the pixel extent the head sees and [`SIMCC_SPLIT`].
+    /// Bins per axis, **as the `mocap-vision` config declares it** (`CascadeConfig::keypoint_bins`,
+    /// `RefineConfig::keypoint_bins`). Before `VIS-10` the constructors below derived this from
+    /// the pixel extent the head sees times a split ratio this crate held; a bin count is an
+    /// output shape, so it is declared and eagerly validated beside the keypoint sets instead
+    /// (`mocap_vision::outputs::simcc_bins_bounds`).
     pub bins: usize,
 }
 
@@ -457,8 +450,9 @@ impl SimccConfig {
     /// From the cascade's step 4, which is this head.
     ///
     /// The keypoint head runs on the RoI-aligned features of step 3, so the frame its
-    /// coordinates are classified in is the RoI: `roi.output_size * roi.stride` pixels of the
-    /// input, `roi.output_size^2` tokens.
+    /// coordinates are classified in is the RoI: `CascadeConfig::roi_extent` pixels of the
+    /// input, `roi.output_size^2` tokens. The bins over that frame are the config's
+    /// `keypoint_bins`, validated against that extent by `cfg.validate()` above.
     pub fn from_cascade(
         cfg: &CascadeConfig,
         in_channels: usize,
@@ -477,14 +471,15 @@ impl SimccConfig {
             tokens: side * side,
             embed_dims,
             num_heads,
-            bins: simcc_bins(side * cfg.roi.stride, SIMCC_SPLIT),
+            bins: cfg.keypoint_bins,
         };
         out.validate()?;
         Ok(out)
     }
 
     /// From the per-subject refine stage, whose frame is the whole crop and whose feature map
-    /// is the deepest one of that crop.
+    /// is the deepest one of that crop, and whose bins over that crop are its own declared
+    /// `keypoint_bins` (`VIS-10`).
     pub fn from_refine(
         cfg: &RefineConfig,
         in_channels: usize,
@@ -499,7 +494,7 @@ impl SimccConfig {
             tokens: side * side,
             embed_dims,
             num_heads,
-            bins: simcc_bins(cfg.crop_size, SIMCC_SPLIT),
+            bins: cfg.keypoint_bins,
         };
         out.validate()?;
         Ok(out)

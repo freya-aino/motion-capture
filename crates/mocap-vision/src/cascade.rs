@@ -11,7 +11,7 @@
 //! backbone and heads must satisfy.
 
 use crate::config::{ConfigError, bad_field};
-use crate::outputs::{DIMS_2D, DIMS_3D, OutputContract, OutputSet};
+use crate::outputs::{DIMS_2D, DIMS_3D, OutputContract, OutputSet, simcc_bins, simcc_bins_bounds};
 use serde::{Deserialize, Serialize};
 
 /// The six cascade steps, in order.
@@ -326,6 +326,12 @@ pub struct CascadeConfig {
     pub keypoints: Vec<OutputSet>,
     /// Step 4: values per keypoint.
     pub keypoint_dims: usize,
+    /// Step 4: bins per axis in the coordinate classification (`VIS-10`).
+    ///
+    /// The frame the head classifies in is the RoI patch of step 3, which covers
+    /// [`Self::roi_extent`] pixels of the input, and the default is [`simcc_bins`] of that.
+    /// Declared rather than left to the backend: see [`simcc_bins_bounds`].
+    pub keypoint_bins: usize,
     /// Step 5: part-crop resolution; `None` disables steps 5 and 6.
     pub part_crop_size: Option<usize>,
     /// Step 6; requires step 5.
@@ -334,11 +340,14 @@ pub struct CascadeConfig {
 
 impl Default for CascadeConfig {
     fn default() -> CascadeConfig {
+        let roi = RoiConfig::default();
         CascadeConfig {
             backbone: "convnextv2_atto.fcmae_ft_in1k".into(),
             input_size: 640,
             segmentation: SegmentationConfig::default(),
-            roi: RoiConfig::default(),
+            // The RoI's extent, and so the keypoint head's, is a function of these two.
+            keypoint_bins: simcc_bins(roi.output_size * roi.stride),
+            roi,
             body: SmplxHeadConfig::default(),
             keypoints: vec![
                 OutputSet::BodyCanonical,
@@ -390,6 +399,7 @@ impl CascadeConfig {
             }
             OutputContract::new(*set, self.keypoint_dims).validate()?;
         }
+        simcc_bins_bounds("keypoint_bins", self.keypoint_bins, self.roi_extent())?;
         // The RoI patch is cut from a feature map, so it cannot be larger than that map.
         let roi_max = self.input_size / self.roi.stride;
         if self.roi.output_size > roi_max {
@@ -419,6 +429,12 @@ impl CascadeConfig {
             (None, _) => {}
         }
         Ok(())
+    }
+
+    /// Pixels of the input the step-3 RoI patch covers, which is the frame step 4 classifies a
+    /// keypoint coordinate in: `output_size` bins of a stride-`stride` feature map.
+    pub fn roi_extent(&self) -> usize {
+        self.roi.output_size * self.roi.stride
     }
 
     /// The steps that actually run, in cascade order.
@@ -667,6 +683,67 @@ mod tests {
             ..RoiConfig::default()
         };
         assert_eq!(r.validate().unwrap_err().field(), Some("sampling_ratio"));
+    }
+
+    /// The bin count of the coordinate-classification head is declared here and validated at
+    /// the same boundary its neighbours are (`VIS-10`).
+    ///
+    /// Measured on the default: the RoI patch is 14 bins of a stride-16 map, so the head
+    /// classifies **224 px**, and at `SIMCC_SPLIT = 2.0` the declared default is **448** bins.
+    /// The boundary is the extent itself: 224 bins (one per pixel) is the smallest accepted and
+    /// 223 is rejected by field name.
+    #[test]
+    fn the_keypoint_bin_count_is_declared_and_cannot_be_coarser_than_its_pixels() {
+        let c = CascadeConfig::default();
+        assert_eq!(c.roi_extent(), 14 * 16);
+        assert_eq!(c.roi_extent(), 224);
+        assert_eq!(c.keypoint_bins, 448);
+        assert_eq!(c.keypoint_bins, simcc_bins(c.roi_extent()));
+        assert_eq!(c.validate(), Ok(()));
+
+        // One bin per classified pixel is the floor, and it is a valid declaration: the field
+        // is not pinned to `simcc_bins`, or there would be nothing to declare.
+        let at_floor = CascadeConfig {
+            keypoint_bins: 224,
+            ..CascadeConfig::default()
+        };
+        assert_eq!(at_floor.validate(), Ok(()));
+        let finer = CascadeConfig {
+            keypoint_bins: 896,
+            ..CascadeConfig::default()
+        };
+        assert_eq!(finer.validate(), Ok(()));
+
+        let coarse = CascadeConfig {
+            keypoint_bins: 223,
+            ..CascadeConfig::default()
+        };
+        let e = coarse.validate().expect_err("coarser than the input");
+        assert_eq!(e.field(), Some("keypoint_bins"));
+        assert_eq!(e.value(), Some("223"));
+        // One bin classifies nothing, and says so rather than reporting the extent.
+        let one = CascadeConfig {
+            keypoint_bins: 1,
+            ..CascadeConfig::default()
+        };
+        let e = one.validate().expect_err("one bin");
+        assert_eq!(e.field(), Some("keypoint_bins"));
+        assert!(e.to_string().contains("at least 2"), "{e}");
+
+        // The extent follows the RoI geometry, so the floor moves with it.
+        let smaller = CascadeConfig {
+            roi: RoiConfig {
+                output_size: 5,
+                stride: 32,
+                ..RoiConfig::default()
+            },
+            input_size: 160,
+            part_crop_size: Some(160),
+            keypoint_bins: 160,
+            ..CascadeConfig::default()
+        };
+        assert_eq!(smaller.roi_extent(), 160);
+        assert_eq!(smaller.validate(), Ok(()));
     }
 
     #[test]

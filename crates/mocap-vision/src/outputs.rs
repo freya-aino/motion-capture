@@ -212,6 +212,67 @@ impl OutputContract {
     }
 }
 
+/// Bins per classified pixel in a coordinate-classification head. RTMPose's
+/// `simcc_split_ratio` default is 2.0, i.e. half-pixel resolution.
+pub const SIMCC_SPLIT: f32 = 2.0;
+
+/// The declared bin count for a coordinate-classification head over `extent` pixels, at
+/// [`SIMCC_SPLIT`] bins per pixel.
+///
+/// This is the figure a config's default carries, not a figure read back out of one: a
+/// declared `keypoint_bins` is checked against [`simcc_bins_bounds`] and may legitimately
+/// differ from this.
+pub fn simcc_bins(extent: usize) -> usize {
+    (extent as f32 * SIMCC_SPLIT).round().max(2.0) as usize
+}
+
+/// Eager validation of a declared coordinate-classification bin count against the pixel
+/// `extent` the head classifies (`VIS-10`).
+///
+/// A coordinate-classification (SimCC) head does not regress a coordinate: it classifies one of
+/// `bins` positions per axis, so the bin count is an **output shape** in exactly the way
+/// [`OutputContract::output_length`] is, and it is declared here rather than derived inside a
+/// backend crate for the same reason that one is — a figure a backend computes for itself is a
+/// figure no config can be wrong about, and a mistake in it surfaces as a tensor shape instead
+/// of a named field.
+///
+/// Two bounds, both with a reason:
+///
+/// - **at least 2.** One bin classifies nothing: every coordinate decodes to the same position.
+/// - **at least `extent`.** Fewer bins than pixels is a classification coarser than the input it
+///   reads, which throws away resolution the pixels already carry; RTMPose's split ratio is
+///   `>= 1` for this reason, and 2.0 for sub-pixel accuracy.
+///
+/// **What is deliberately not checked.** That `bins == simcc_bins(extent)`, which would make the
+/// field a restatement of the derivation and leave nothing declared — the point of declaring it
+/// is that a config may say half-pixel or quarter-pixel and be held to it. And no upper bound:
+/// the only honest one would be an invented split ratio, and this crate does not invent figures.
+pub fn simcc_bins_bounds(
+    field: &'static str,
+    bins: usize,
+    extent: usize,
+) -> Result<(), ConfigError> {
+    if bins < 2 {
+        return bad_field(
+            field,
+            bins,
+            "one bin classifies nothing; coordinate classification needs at least 2",
+        );
+    }
+    if bins < extent {
+        return bad_field(
+            field,
+            bins,
+            format!(
+                "the head classifies {extent} px, so fewer than {extent} bins is coarser than \
+                 the input ({SIMCC_SPLIT} bins per pixel is {})",
+                simcc_bins(extent)
+            ),
+        );
+    }
+    Ok(())
+}
+
 /// Where a joint's depth came from, which is the question a consumer of a single-camera
 /// stream has to be able to answer. Derived from [`Space`] alone — the field is already on
 /// the wire, so distinguishing a lift from a triangulation costs `mocap-core` nothing new.

@@ -407,6 +407,43 @@ The two kinds make the seam **checkable** instead of conventional: a profile now
 
 `mocap-rl` parses this file's text independently with `toml` and must not depend on this crate (`tools/check_deps.py` forbids it), so everything a consumer needs — marker, version, topology, kind, unit, statistics — is in the text. Its side of the seam (refusing a position profile, reading the rotation variant) is `RL-1`, and it is not done here.
 
+## The coordinate-classification bin count (`VIS-10`)
+
+A coordinate-classification (SimCC/RTMPose) keypoint head does not regress a coordinate: it
+**classifies one of `bins` positions per axis**, so the bin count is an output shape in exactly
+the way a head's keypoint count is, and it is declared here. It is the one shape in this crate
+that was not: when [mocap-burn](../mocap-burn/SPEC.md)'s `SimccHead` landed (`BURN-5`) it
+derived its own from the pixel extent it saw times a split ratio that crate held, which is a
+figure no config could be wrong about and a mistake that would have surfaced as a tensor shape
+instead of a named field.
+
+**What is declared.** `CascadeConfig::keypoint_bins` for step 4, whose frame is the step-3 RoI
+patch (`CascadeConfig::roi_extent`, `roi.output_size * roi.stride`), and
+`RefineConfig::keypoint_bins`, whose frame is the whole crop (`crop_size`). The named constant
+is `SIMCC_SPLIT = 2.0`, RTMPose's `simcc_split_ratio`, and `simcc_bins(extent)` is what each
+default carries: **448** over the cascade's 224 px and **512** over the refine stage's 256 px.
+Both defaults are computed from the geometry beside them rather than written as literals, so a
+change to `roi.output_size`, `roi.stride` or `crop_size` moves the default with it.
+
+**What is validated, eagerly, in the config that declares it** (`simcc_bins_bounds`), with the
+two bounds that have reasons:
+
+| Bound | Why | Boundary, asserted |
+| --- | --- | --- |
+| `bins >= 2` | one bin classifies nothing: every coordinate decodes to the same position | 1 is refused naming `keypoint_bins` |
+| `bins >= extent` | fewer bins than classified pixels is coarser than the input, throwing away resolution the pixels already carry; RTMPose's split ratio is `>= 1` for this reason | 224 accepted and 223 refused over a 224 px RoI; 256 accepted and 255 refused over a 256 px crop, and the floor moves with the extent |
+
+**What is deliberately not validated.** That `bins == simcc_bins(extent)` — that would make the
+field a restatement of the derivation and leave nothing declared; the point of a declaration is
+that a config may say half-pixel or quarter-pixel and be held to it, and a 256-bin cascade gets
+a 256-bin head rather than being corrected to 448. And **no upper bound**: the only honest one
+would be an invented maximum split ratio, and this crate does not invent figures.
+
+**What `mocap-burn` does with it.** `SimccConfig::from_cascade` and `from_refine` read
+`keypoint_bins`; `SIMCC_SPLIT` and `simcc_bins` no longer exist there. No measured figure in
+that crate moved — `keypoint_head_overfits_a_synthetic_hand` builds a 32-bin config by hand over
+a synthetic feature map, so its plateau is still 1.8244674 against a floor of 1.8244036.
+
 ## Live quality ladder
 Ordered degradations used by the governor when budget or deadline is at risk: lower input resolution → longer detect interval → disable face/hand detail → drop cameras → smaller model tier. Each step is reported in `quality` and `sources`.
 
@@ -427,9 +464,9 @@ The crate is **framework-free by mandate** ([mocap-burn](../mocap-burn/SPEC.md))
 ### Landed
 | Area | Module | What it pins down |
 | --- | --- | --- |
-| Hierarchy stages | `stages` | `DetectConfig`/`RefineConfig`/`DetailConfig`/`TrackConfig` and `HierarchyConfig`. Stride/resolution relationships (multiples of 32), the 5x5 floor on the deepest feature map, the 224–640 px detect range, the head's feature map matching its input resolution, box widths, confidence gates, and the cross-stage rule that each stage is at least as fine as the one above it. Every rejection names the offending field and value; each is tested individually, with the smallest valid and largest invalid case at every boundary. |
-| Cascade | `cascade` | The six steps as an ordered enum, plus `SegmentationConfig`, `RoiConfig`, `SmplxHeadConfig`, `ClassificationConfig`. Mask-first ordering, the RoI patch fitting the feature map it is cut from, step 6 requiring step 5, SMPL-X coefficient counts bounded by the released model. |
-| Output contracts | `outputs` | `OutputSet`/`OutputContract`: head widths are *derived* from [mocap-core](../mocap-core/SPEC.md) topologies (52 `arkit52`, 55 `canonical55`, 21 `hand21`, 68 `face68`, 17/133 COCO), so a config cannot declare a head whose width disagrees with the topology it claims to emit. Head pose (quaternion + translation, 7) and gaze (a unit direction per eye, 6) are declared here because the SPEC does not fix their parameterisation. Plus `MonocularLift`/`DepthSource`, [the monocular-lift contract](#the-monocular-lift-contract) — declared, tested, and **implemented by nothing**. |
+| Hierarchy stages | `stages` | `DetectConfig`/`RefineConfig`/`DetailConfig`/`TrackConfig` and `HierarchyConfig`, including the refine stage's `keypoint_bins`. Stride/resolution relationships (multiples of 32), the 5x5 floor on the deepest feature map, the 224–640 px detect range, the head's feature map matching its input resolution, box widths, confidence gates, and the cross-stage rule that each stage is at least as fine as the one above it. Every rejection names the offending field and value; each is tested individually, with the smallest valid and largest invalid case at every boundary. |
+| Cascade | `cascade` | The six steps as an ordered enum, plus `SegmentationConfig`, `RoiConfig`, `SmplxHeadConfig`, `ClassificationConfig`. Mask-first ordering, the RoI patch fitting the feature map it is cut from, step 6 requiring step 5, SMPL-X coefficient counts bounded by the released model. Step 4's `keypoint_bins` and `roi_extent` ([the coordinate-classification bin count](#the-coordinate-classification-bin-count-vis-10)). |
+| Output contracts | `outputs` | `SIMCC_SPLIT`, `simcc_bins` and `simcc_bins_bounds`, the coordinate-classification bin resolution and its two bounds ([the coordinate-classification bin count](#the-coordinate-classification-bin-count-vis-10)). `OutputSet`/`OutputContract`: head widths are *derived* from [mocap-core](../mocap-core/SPEC.md) topologies (52 `arkit52`, 55 `canonical55`, 21 `hand21`, 68 `face68`, 17/133 COCO), so a config cannot declare a head whose width disagrees with the topology it claims to emit. Head pose (quaternion + translation, 7) and gaze (a unit direction per eye, 6) are declared here because the SPEC does not fix their parameterisation. Plus `MonocularLift`/`DepthSource`, [the monocular-lift contract](#the-monocular-lift-contract) — declared, tested, and **implemented by nothing**. |
 | Keypoint flip maps | `flip` | `mocap_core::flip` re-exported (`CORE-9` moved the maps there, beside the name lists), plus `flip_map_for(OutputSet)`: the part `mocap-core` cannot express, since it keys a map by what a head emits (see [Keypoint flip maps](#keypoint-flip-maps)). The cross-check of those lists against `mocap-data`'s readers is now `mocap-data`'s own (`DATA-3`), not duplicated here. |
 | SMPL-X map | `smplx` | The 55-to-55 name table and its proof (see above). |
 | Quality ladder | `ladder` | The six rungs (see above). |

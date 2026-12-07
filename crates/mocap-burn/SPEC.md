@@ -100,15 +100,28 @@ keypoint count, the order and the axis count from the declared `OutputContract`s
 slots of the default cascade are canonical55 then hand21 then face68, in that order, and
 `slot_ranges()` is what a consumer maps a slot back through.
 
-Two deviations, both stated rather than hidden. **The token mixer is `AttentionBlock`, not a
-gated attention unit**: RTMPose's GAU does not exist in this workspace and writing one would be
-a new primitive for a difference in the mixer, not in the head's contract. And **`mocap-vision`
-declares no bin count** — a coordinate-classification head needs one and no stage or cascade
-config has a field for it, so `SimccConfig::bins` is the head's own, derived from the pixel
-extent the head sees and `SIMCC_SPLIT = 2.0` (RTMPose's `simcc_split_ratio`):
-`from_cascade` reads the RoI's extent (`roi.output_size * roi.stride`, 224 px, so 448 bins) and
-`from_refine` the crop's (`crop_size`, 256 px, so 512). That is a gap in the declarative layer
-rather than a decision this crate wanted to own; see the open questions.
+One deviation, stated rather than hidden: **the token mixer is `AttentionBlock`, not a gated
+attention unit**. RTMPose's GAU does not exist in this workspace and writing one would be a new
+primitive for a difference in the mixer, not in the head's contract.
+
+**The bin count is read, not derived** (`VIS-10`). When `BURN-5` landed, nothing in
+`mocap-vision` declared one, so `SimccConfig::bins` was this crate's own: the pixel extent the
+head sees times a `SIMCC_SPLIT = 2.0` held here. `mocap-vision` now declares it
+(`CascadeConfig::keypoint_bins`, `RefineConfig::keypoint_bins`, validated eagerly by
+`outputs::simcc_bins_bounds`), `SIMCC_SPLIT` and `simcc_bins` moved there with it, and
+`from_cascade`/`from_refine` read the field. The figures are unchanged, because the declared
+defaults are the derivation that was being done here: **448** over the RoI's 224 px
+(`CascadeConfig::roi_extent`) and **512** over the refine stage's 256 px crop, asserted against
+the config's field rather than recomputed. A config that declares something else is followed:
+`simcc_slots_are_the_declared_topologies_in_order` builds a 256-bin cascade and gets a 256-bin
+head, and one declaring 223 bins over 224 px is refused by `mocap-vision` before this crate sees
+it.
+
+**No figure in the overfit table below moved.** `keypoint_head_overfits_a_synthetic_hand` builds
+its `SimccConfig` by hand at **32** bins over a synthetic feature map, not through
+`from_cascade`, so the plateau is still **1.8244674** against the same continuous-entropy floor
+of **1.8244036**; the test asserts within 1% of the floor it computes, and neither the floor nor
+the measurement depends on where the cascade's 448 comes from.
 
 **`SmplxHead` — Multi-HMR-style SMPL-X (cascade step 3).** Multi-HMR's human perception head is
 one **query token per person** cross-attending the backbone's tokens and then an MLP to the body
@@ -529,10 +542,5 @@ criterion is asserted by a test, not when the code exists.
 | — | **The M1 gates**: throughput against the PyTorch baseline, cross-backend numeric agreement, the VRAM report. | No CPU stand-in exists; they are the GPU track's first measurements after `NN-2`. | GPU | P4 |
 
 ## Open questions
-- **Where does the coordinate-classification bin count belong?** `mocap-vision` declares the
-  keypoint head's sets, order and dimensionality but has no field for its bins, so `SimccHead`
-  derives them from the RoI or crop extent and `SIMCC_SPLIT`. That is a shape a config ought to
-  validate eagerly, like every other shape in that crate, and it is a `mocap-vision` question
-  rather than this crate's: an added field would make `SimccConfig::from_cascade` read it instead.
 - Is converting through safetensors enough for all chosen backbones, or will some need ONNX import?
 - Does Burn's wgpu backend support all ops needed (deformable attention is on the reading list)? Spike in M1, blocked on a machine with a Vulkan driver.

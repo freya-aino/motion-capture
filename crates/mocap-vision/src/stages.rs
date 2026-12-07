@@ -7,7 +7,7 @@
 //! Nothing in this module runs a model; it only describes one.
 
 use crate::config::{ConfigError, HeadConfig, bad_field};
-use crate::outputs::{DIMS_2D, DIMS_3D, OutputContract, OutputSet};
+use crate::outputs::{DIMS_2D, DIMS_3D, OutputContract, OutputSet, simcc_bins, simcc_bins_bounds};
 use serde::{Deserialize, Serialize};
 
 /// The backbone strides whose feature maps the heads consume, shallow to deep (SPEC.md
@@ -184,6 +184,12 @@ pub struct RefineConfig {
     pub refinements: usize,
     /// Values per keypoint: 2 for image-plane keypoints, 3 with a depth/lift channel.
     pub keypoint_dims: usize,
+    /// Bins per axis in the coordinate classification (`VIS-10`).
+    ///
+    /// The frame this stage classifies in is the whole crop, so the extent is
+    /// [`Self::crop_size`] and the default is [`simcc_bins`] of it. Declared rather than left
+    /// to the backend: see [`simcc_bins_bounds`].
+    pub keypoint_bins: usize,
     /// The keypoint sets this stage emits, in a fixed order.
     pub outputs: Vec<OutputSet>,
     /// Margin added around the stage-0 box before cropping, as a fraction of the box size.
@@ -192,10 +198,12 @@ pub struct RefineConfig {
 
 impl Default for RefineConfig {
     fn default() -> RefineConfig {
+        let crop_size = 256;
         RefineConfig {
-            crop_size: 256,
+            crop_size,
             refinements: HeadConfig::NUM_PREDICTIONS - 1,
             keypoint_dims: DIMS_2D,
+            keypoint_bins: simcc_bins(crop_size),
             outputs: vec![
                 OutputSet::BodyCanonical,
                 OutputSet::FaceLandmarks,
@@ -241,6 +249,7 @@ impl RefineConfig {
             }
             OutputContract::new(*set, self.keypoint_dims).validate()?;
         }
+        simcc_bins_bounds("keypoint_bins", self.keypoint_bins, self.crop_size)?;
         if !(0.0..=1.0).contains(&self.crop_margin) || !self.crop_margin.is_finite() {
             return bad_field(
                 "crop_margin",
@@ -670,6 +679,47 @@ mod tests {
             };
             assert_eq!(r.validate().unwrap_err().field(), Some("crop_margin"));
         }
+    }
+
+    /// The refine stage's coordinate-classification bins, declared here rather than derived in
+    /// a backend crate (`VIS-10`).
+    ///
+    /// Measured on the default: the stage classifies a keypoint in the whole **256 px** crop,
+    /// so at `SIMCC_SPLIT = 2.0` the declared default is **512** bins. The floor is the crop
+    /// itself — 256 bins is accepted, 255 is refused by field name — because fewer bins than
+    /// pixels throws away resolution the crop already carries.
+    #[test]
+    fn the_refine_keypoint_bin_count_is_declared_and_follows_the_crop() {
+        let r = RefineConfig::default();
+        assert_eq!(r.crop_size, 256);
+        assert_eq!(r.keypoint_bins, 512);
+        assert_eq!(r.keypoint_bins, simcc_bins(r.crop_size));
+        assert_eq!(r.validate(), Ok(()));
+
+        for good in [256, 512, 1024] {
+            let r = RefineConfig {
+                keypoint_bins: good,
+                ..RefineConfig::default()
+            };
+            assert_eq!(r.validate(), Ok(()), "{good}");
+        }
+        for (bad, expect) in [(255usize, "coarser"), (1, "at least 2"), (0, "at least 2")] {
+            let r = RefineConfig {
+                keypoint_bins: bad,
+                ..RefineConfig::default()
+            };
+            let e = r.validate().expect_err("{bad}");
+            assert_eq!(e.field(), Some("keypoint_bins"), "{bad}");
+            assert!(e.to_string().contains(expect), "{bad}: {e}");
+        }
+
+        // A larger crop moves the floor with it: the bound is the extent, not a constant.
+        let big = RefineConfig {
+            crop_size: 512,
+            keypoint_bins: 256,
+            ..RefineConfig::default()
+        };
+        assert_eq!(big.validate().unwrap_err().field(), Some("keypoint_bins"));
     }
 
     #[test]

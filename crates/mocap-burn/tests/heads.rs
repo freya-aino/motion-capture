@@ -15,16 +15,15 @@
 
 use burn::prelude::*;
 use mocap_burn::head::{
-    InstanceMasks, SIMCC_SPLIT, SegmentationHead, SimccConfig, SimccHead, SmplxHead, decode_simcc,
-    instance_slot_values, mask_bce, mask_kernel_values, simcc_bins, simcc_gaussian_targets,
-    simcc_loss,
+    InstanceMasks, SegmentationHead, SimccConfig, SimccHead, SmplxHead, decode_simcc,
+    instance_slot_values, mask_bce, mask_kernel_values, simcc_gaussian_targets, simcc_loss,
 };
 use mocap_core::topology;
 use mocap_data::rng::Rng;
 use mocap_nn::backend::{DeviceKind, train_device};
 use mocap_nn::optim::{OptimSpec, step};
 use mocap_vision::cascade::{CascadeConfig, RoiConfig, SegmentationConfig, SmplxHeadConfig};
-use mocap_vision::outputs::{DIMS_2D, OutputContract, OutputSet};
+use mocap_vision::outputs::{DIMS_2D, OutputContract, OutputSet, simcc_bins};
 use mocap_vision::smplx::{SMPLX_JOINTS, canonical_bone};
 use mocap_vision::stages::RefineConfig;
 
@@ -275,12 +274,19 @@ fn simcc_slots_are_the_declared_topologies_in_order() {
         cfg.tokens,
         cascade.roi.output_size * cascade.roi.output_size
     );
-    // The RoI covers output_size * stride pixels of the input, at SIMCC_SPLIT bins per pixel.
-    assert_eq!(
-        cfg.bins,
-        simcc_bins(cascade.roi.output_size * cascade.roi.stride, SIMCC_SPLIT)
-    );
+    // The bin count is *read* from the config, not computed here (`VIS-10`): the RoI covers
+    // `roi_extent` pixels of the input and `mocap-vision` declares the bins over that frame.
+    assert_eq!(cfg.bins, cascade.keypoint_bins);
     assert_eq!(cfg.bins, 448);
+    assert_eq!(cascade.roi_extent(), 224);
+    assert_eq!(cascade.keypoint_bins, simcc_bins(cascade.roi_extent()));
+    // And a config that declares a different bin count is followed rather than overruled.
+    let coarse = CascadeConfig {
+        keypoint_bins: 256,
+        ..CascadeConfig::default()
+    };
+    let cfg_coarse = SimccConfig::from_cascade(&coarse, 64, 128, 4).expect("256 >= 224 px");
+    assert_eq!(cfg_coarse.bins, 256);
 
     let ranges = cfg.slot_ranges();
     assert_eq!(ranges.len(), cascade.keypoints.len());
@@ -322,8 +328,9 @@ fn simcc_follows_the_refine_stage_when_that_is_what_declares_it() {
     let side = refine.crop_size / mocap_vision::stages::DEEPEST_STRIDE;
     assert_eq!(cfg.tokens, side * side);
     assert_eq!(cfg.tokens, 64);
-    assert_eq!(cfg.bins, simcc_bins(refine.crop_size, SIMCC_SPLIT));
+    assert_eq!(cfg.bins, refine.keypoint_bins);
     assert_eq!(cfg.bins, 512);
+    assert_eq!(refine.keypoint_bins, simcc_bins(refine.crop_size));
 }
 
 #[test]
@@ -354,6 +361,22 @@ fn simcc_refuses_a_set_it_cannot_classify_and_a_mixed_dimensionality() {
     assert!(SimccHead::new(&mixed, &cpu()).is_err());
     let one_bin = SimccConfig { bins: 1, ..base };
     assert!(SimccHead::new(&one_bin, &cpu()).is_err());
+
+    // The declared count is validated by the config that declares it, before this crate sees
+    // it: fewer bins than the pixels the head classifies is refused by field name (`VIS-10`).
+    let coarser_than_its_pixels = CascadeConfig {
+        keypoint_bins: 223,
+        ..CascadeConfig::default()
+    };
+    assert_eq!(coarser_than_its_pixels.roi_extent(), 224);
+    let e = coarser_than_its_pixels
+        .validate()
+        .expect_err("223 bins over 224 px");
+    assert_eq!(e.field(), Some("keypoint_bins"));
+    assert!(
+        SimccConfig::from_cascade(&coarser_than_its_pixels, 16, 64, 4).is_err(),
+        "the head refuses what the config refuses"
+    );
 }
 
 #[test]
