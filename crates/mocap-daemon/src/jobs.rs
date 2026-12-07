@@ -40,15 +40,9 @@ impl Job {
         let handle = std::thread::Builder::new()
             .name(format!("job-{id}"))
             .spawn(move || {
-                let send = |e: Event| {
+                report(id, kind, &rig, &c, &|e: Event| {
                     outbox.push(ServerMessage::Event(e), Policy::Block);
-                };
-                let outcome = match run(id, kind, &rig, &c, &send) {
-                    Ok(Some((frames, output))) => JobOutcome::Completed { frames, output },
-                    Ok(None) => JobOutcome::Cancelled,
-                    Err(error) => JobOutcome::Failed { error },
-                };
-                send(Event::JobFinished { job: id, outcome });
+                });
                 f.store(true, Ordering::SeqCst);
             })
             .expect("spawn job");
@@ -73,6 +67,22 @@ impl Job {
             let _ = h.join();
         }
     }
+}
+
+/// Run one job to completion, reporting its progress and then its outcome through `send`.
+///
+/// This is the whole job: [`Job::start`] is this function on a thread of its own with an
+/// [`Outbox`] for `send`, and nothing else. Keeping it callable without a thread is what lets
+/// the tests drive a job on their own thread, so that what they assert — the clip written, the
+/// range streamed, two runs being identical — does not depend on a worker being scheduled
+/// (`DMN-18`).
+fn report(id: JobId, kind: JobKind, rig: &Rig, cancel: &AtomicBool, send: &dyn Fn(Event)) {
+    let outcome = match run(id, kind, rig, cancel, send) {
+        Ok(Some((frames, output))) => JobOutcome::Completed { frames, output },
+        Ok(None) => JobOutcome::Cancelled,
+        Err(error) => JobOutcome::Failed { error },
+    };
+    send(Event::JobFinished { job: id, outcome });
 }
 
 type Done = Option<(u64, Option<String>)>;
@@ -156,11 +166,12 @@ mod tests {
     use crate::queue::Queue;
     use mocap_core::math::Quat;
     use mocap_core::mode::Mode;
+    use mocap_core::pose::PoseFrame;
     use mocap_core::stream::{Frame, Subject};
     use mocap_io::take::{TakeHeader, TakeWriter};
     use mocap_rig::testutil::{Lcg, random_pose};
+    use std::cell::RefCell;
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
 
     fn tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mocap-jobs-test-{}", std::process::id()));
@@ -186,19 +197,61 @@ mod tests {
         Arc::new(rig)
     }
 
-    /// Drains the outbox until the job reports its outcome. Each pop also releases one blocked
-    /// `send`, which is how the cancellation test holds the job still.
-    fn outcome(outbox: &Outbox, id: JobId) -> (JobOutcome, usize) {
-        let mut progress = 0;
-        loop {
-            match outbox.pop_timeout(Duration::from_secs(30)) {
-                Some(ServerMessage::Event(Event::Progress { .. })) => progress += 1,
-                Some(ServerMessage::Event(Event::JobFinished { job, outcome })) if job == id => {
-                    return (outcome, progress);
+    /// Runs a job on the test's own thread, returning its outcome and the events it sent, in
+    /// order.
+    ///
+    /// `DMN-18`: these tests used to read a job's events out of an `Outbox` with a 30 s
+    /// `pop_timeout`, which reported a worker thread that had not been scheduled yet as a job
+    /// that had gone silent — the same words a real deadlock produces, which is what made the
+    /// failures worth discounting. Nothing they assert needs a thread: [`report`] is the whole
+    /// job body with `send` injected, so the fixture calls it directly. A test that waits on no
+    /// other thread cannot flake on the scheduler, and a job that really hangs now hangs inside
+    /// the solve, in this test's own backtrace, instead of being reported as silence 30 seconds
+    /// later. The thread itself is covered by
+    /// `a_started_job_runs_on_its_own_thread_and_is_joinable`, which waits by joining it.
+    fn run_job(id: JobId, kind: JobKind, rig: &Rig) -> (JobOutcome, Vec<Event>) {
+        let events = RefCell::new(Vec::new());
+        report(id, kind, rig, &AtomicBool::new(false), &|e| {
+            events.borrow_mut().push(e)
+        });
+        let mut events = events.into_inner();
+        let Some(Event::JobFinished { job, outcome }) = events.pop() else {
+            panic!(
+                "a job's last event must be its outcome, not {:?}",
+                events.last()
+            );
+        };
+        assert_eq!(job, id, "the outcome names the job it belongs to");
+        (outcome, events)
+    }
+
+    fn progress(events: &[Event]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Progress { .. }))
+            .count()
+    }
+
+    /// The poses a bake streamed, each asserted to be tagged with the job and not a session.
+    fn poses(events: Vec<Event>, job: JobId) -> Vec<PoseFrame> {
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Pose { source, frame } => {
+                    assert_eq!(source, job, "poses are tagged with the job, not a session");
+                    Some(frame)
                 }
-                Some(_) => {}
-                None => panic!("job {id} went silent without reporting an outcome"),
-            }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn bake(take: &Path, start: Option<u64>, end: Option<u64>, step: u64) -> JobKind {
+        JobKind::Bake {
+            take: take.display().to_string(),
+            start,
+            end,
+            step,
         }
     }
 
@@ -206,77 +259,51 @@ mod tests {
     fn a_bake_job_streams_the_requested_range_and_completes() {
         let path = tmp("bake.take");
         let rig = take(&path, 12);
-        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
-        let job = Job::start(
-            7,
-            JobKind::Bake {
-                take: path.display().to_string(),
-                start: Some(2),
-                end: Some(10),
-                step: 3,
-            },
-            rig,
-            outbox.clone(),
-        );
-        assert_eq!(job.id, 7);
-        let mut indices = vec![];
-        let got = loop {
-            match outbox.pop_timeout(Duration::from_secs(30)) {
-                Some(ServerMessage::Event(Event::Pose { source, frame })) => {
-                    assert_eq!(source, 7, "poses are tagged with the job, not a session");
-                    indices.push(frame.frame_index);
-                }
-                Some(ServerMessage::Event(Event::JobFinished { outcome, .. })) => break outcome,
-                Some(_) => {}
-                None => panic!("silent"),
-            }
-        };
+        let (outcome, events) = run_job(7, bake(&path, Some(2), Some(10), 3), &rig);
+        let indices: Vec<u64> = poses(events, 7).iter().map(|p| p.frame_index).collect();
         assert_eq!(indices, [2, 5, 8]);
         assert_eq!(
-            got,
+            outcome,
             JobOutcome::Completed {
                 frames: 3,
                 output: None
             }
         );
-        job.join();
-        assert!(job.is_finished());
     }
 
-    /// Cancellation mid-job, deterministically: the outbox holds one message, so the job parks
-    /// in its second `send` from the progress closure until the test drains it. Cancelling while
-    /// it is parked means the next progress callback is the one that refuses to continue - no
-    /// sleeping and no race with a fast machine finishing the solve first.
+    /// Cancellation mid-job, deterministically: the cancel flag is set from inside the first
+    /// progress callback, so the next callback is the one that refuses to continue. The old
+    /// version arranged the same thing with a one-slot outbox that parked the worker until the
+    /// test drained it — a thread-timing trick for a decision that is not about timing.
     #[test]
     fn a_cancelled_job_reports_cancelled_instead_of_hanging() {
         let path = tmp("cancel.take");
         let rig = take(&path, 48);
-        let outbox: Arc<Outbox> = Arc::new(Queue::new(1));
-        let job = Job::start(
-            3,
-            JobKind::Bake {
-                take: path.display().to_string(),
-                start: None,
-                end: None,
-                step: 1,
-            },
-            rig,
-            outbox.clone(),
+        let cancel = AtomicBool::new(false);
+        let seen = RefCell::new(0usize);
+        let events = RefCell::new(Vec::new());
+        report(3, bake(&path, None, None, 1), &rig, &cancel, &|e| {
+            if matches!(e, Event::Progress { .. }) {
+                *seen.borrow_mut() += 1;
+                cancel.store(true, Ordering::SeqCst);
+            }
+            events.borrow_mut().push(e);
+        });
+        let events = events.into_inner();
+        assert_eq!(
+            events.last(),
+            Some(&Event::JobFinished {
+                job: 3,
+                outcome: JobOutcome::Cancelled
+            })
         );
-        // Nothing is drained yet, so the job cannot have run more than one solver window.
-        job.cancel();
-        let (got, progress) = outcome(&outbox, 3);
-        assert_eq!(got, JobOutcome::Cancelled);
         assert!(
-            progress > 0,
+            *seen.borrow() > 0,
             "the solve must have started before cancelling"
         );
-        // The thread is joinable: a cancelled job unwinds rather than leaking.
-        job.join();
-        assert!(job.is_finished());
-        job.join();
-        // Cancelling a finished job is harmless.
-        job.cancel();
+        // Cancelling stops the stream rather than finishing it quietly: a 48-frame bake would
+        // have sent 48 poses.
+        assert!(poses(events, 3).len() < 48);
     }
 
     #[test]
@@ -284,65 +311,58 @@ mod tests {
         let path = tmp("retarget.take");
         let out = tmp("retarget.glb");
         let rig = take(&path, 12);
-        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
-        let job = Job::start(
+        let (outcome, _) = run_job(
             9,
             JobKind::Retarget {
                 take: path.display().to_string(),
                 output: out.display().to_string(),
                 track_id: Some(1),
             },
-            rig,
-            outbox.clone(),
+            &rig,
         );
         assert_eq!(
-            outcome(&outbox, 9).0,
+            outcome,
             JobOutcome::Completed {
                 frames: 12,
                 output: Some(out.display().to_string())
             }
         );
-        job.join();
         assert!(mocap_io::gltf::read_glb(&std::fs::read(&out).expect("glb")).is_some());
     }
 
     #[test]
     fn a_job_reports_why_it_failed() {
-        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
-        let job = Job::start(
+        let rig = Rig::canonical();
+        let (outcome, _) = run_job(
             1,
             JobKind::Retarget {
                 take: "/nonexistent.take".into(),
                 output: tmp("never.glb").display().to_string(),
                 track_id: None,
             },
-            Arc::new(Rig::canonical()),
-            outbox.clone(),
+            &rig,
         );
-        match outcome(&outbox, 1).0 {
+        match outcome {
             JobOutcome::Failed { error } => assert!(error.contains("nonexistent.take"), "{error}"),
             other => panic!("{other:?}"),
         }
-        job.join();
 
         // An unknown track is a failure, not an empty success.
         let path = tmp("wrong-track.take");
         let rig = take(&path, 8);
-        let job = Job::start(
+        let (outcome, _) = run_job(
             2,
             JobKind::Retarget {
                 take: path.display().to_string(),
                 output: tmp("never2.glb").display().to_string(),
                 track_id: Some(404),
             },
-            rig,
-            outbox.clone(),
+            &rig,
         );
-        match outcome(&outbox, 2).0 {
+        match outcome {
             JobOutcome::Failed { error } => assert!(error.contains("404"), "{error}"),
             other => panic!("{other:?}"),
         }
-        job.join();
     }
 
     /// `step = 0` would be an infinite loop; the job clamps it to 1.
@@ -350,26 +370,15 @@ mod tests {
     fn a_zero_step_is_clamped() {
         let path = tmp("step0.take");
         let rig = take(&path, 8);
-        let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
-        let job = Job::start(
-            5,
-            JobKind::Bake {
-                take: path.display().to_string(),
-                start: None,
-                end: None,
-                step: 0,
-            },
-            rig,
-            outbox.clone(),
-        );
+        let (outcome, events) = run_job(5, bake(&path, None, None, 0), &rig);
         assert_eq!(
-            outcome(&outbox, 5).0,
+            outcome,
             JobOutcome::Completed {
                 frames: 8,
                 output: None
             }
         );
-        job.join();
+        assert_eq!(poses(events, 5).len(), 8);
     }
 
     /// The same Take through the same job twice gives bit-identical poses: docs/modes.md,
@@ -379,29 +388,9 @@ mod tests {
         let path = tmp("determinism.take");
         let rig = take(&path, 12);
         let run = || {
-            let outbox: Arc<Outbox> = Arc::new(Queue::new(512));
-            let job = Job::start(
-                1,
-                JobKind::Bake {
-                    take: path.display().to_string(),
-                    start: None,
-                    end: None,
-                    step: 1,
-                },
-                rig.clone(),
-                outbox.clone(),
-            );
-            let mut poses = vec![];
-            loop {
-                match outbox.pop_timeout(Duration::from_secs(30)) {
-                    Some(ServerMessage::Event(Event::Pose { frame, .. })) => poses.push(frame),
-                    Some(ServerMessage::Event(Event::JobFinished { .. })) => break,
-                    Some(_) => {}
-                    None => panic!("silent"),
-                }
-            }
-            job.join();
-            poses
+            let (outcome, events) = run_job(1, bake(&path, None, None, 1), &rig);
+            assert!(matches!(outcome, JobOutcome::Completed { frames: 12, .. }));
+            poses(events, 1)
         };
         let (a, b) = (run(), run());
         assert_eq!(a.len(), 12);
@@ -412,5 +401,48 @@ mod tests {
             a.iter().any(|p| p.pose.rotations[1] != Quat::IDENTITY),
             "the comparison must be against real motion"
         );
+    }
+
+    /// The one test about the thread rather than the job: `Job::start` runs the body elsewhere,
+    /// `join` waits for it and `is_finished` reports it.
+    ///
+    /// It waits by joining the thread, which has no deadline at all — so a worker the scheduler
+    /// has not got to yet is simply waited for, and a worker that is stuck is a hung test whose
+    /// backtrace names where, neither of which can be mistaken for a job that reported nothing
+    /// (`DMN-18`). The outbox is drained only after the join, and only through a closed queue,
+    /// so no pop can wait either.
+    #[test]
+    fn a_started_job_runs_on_its_own_thread_and_is_joinable() {
+        let path = tmp("threaded.take");
+        let rig = take(&path, 12);
+        // Room for every event, so the worker never parks in `push` and the join cannot be the
+        // test's own back-pressure deadlocking it.
+        let outbox: Arc<Outbox> = Arc::new(Queue::new(512));
+        let job = Job::start(11, bake(&path, None, None, 1), rig, outbox.clone());
+        assert_eq!(job.id, 11);
+        job.join();
+        assert!(job.is_finished());
+        // Joining twice, and cancelling after the fact, are both harmless.
+        job.join();
+        job.cancel();
+        outbox.close();
+        let events: Vec<Event> = std::iter::from_fn(|| outbox.pop())
+            .map(|m| match m {
+                ServerMessage::Event(e) => e,
+                other => panic!("a job sends events, not {other:?}"),
+            })
+            .collect();
+        assert!(progress(&events) > 0, "the solve must report progress");
+        assert_eq!(
+            events.last(),
+            Some(&Event::JobFinished {
+                job: 11,
+                outcome: JobOutcome::Completed {
+                    frames: 12,
+                    output: None
+                }
+            })
+        );
+        assert_eq!(poses(events, 11).len(), 12);
     }
 }

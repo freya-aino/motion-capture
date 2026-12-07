@@ -4,7 +4,7 @@ Status: implemented (CPU reference pipeline) · Owner: freya · Last revised: 20
 
 One Rust process owning GPU contexts, models and simulation, serving a local socket (Unix domain socket / named pipe, TCP loopback option).
 
-- Protocol: Perception Stream messages ([mocap-core](../mocap-core/SPEC.md)) plus a control API: sessions, config, start/stop capture, recording, take loading, style (`s`, text, camera), retarget and bake requests, shutdown. Handshake exchanges schema versions and capabilities; incompatible majors are refused.
+- Protocol: Perception Stream messages ([mocap-core](../mocap-core/README.md)) plus a control API: sessions, config, start/stop capture, recording, take loading, style (`s`, text, camera), retarget and bake requests, shutdown. Handshake exchanges schema versions and capabilities; incompatible majors are refused.
 - Pipelines run as tasks connected by bounded channels: `capture → extraction → (record) → mapper → retarget → client`. Back-pressure: drop oldest in Live mode, block in Transfer mode.
 - Extraction and the policy may share one wgpu device through a single submission queue owned by the daemon.
 - Client: [Blender addon](../../addons/blender/SPEC.md). Process model details: [architecture](../../docs/architecture.md).
@@ -13,6 +13,49 @@ One Rust process owning GPU contexts, models and simulation, serving a local soc
 A session is reached over a Unix domain socket (default path `$XDG_RUNTIME_DIR/mocap.sock`, else the temp dir; `DaemonConfig::default_socket`) or over TCP restricted to loopback. Non-loopback addresses are refused, since remote daemons are an open question below.
 
 The TCP port is published as `mocap_daemon::DEFAULT_TCP_PORT` (**9510**), with `DaemonConfig::default_tcp()` as the loopback address. It is part of the protocol contract, not a daemon detail: a client with nowhere to learn a port from — the addon's connection panel, an engine plugin — defaults to it, so the two sides do not have to guess at each other. `DaemonConfig::tcp` stays `Option<SocketAddr>`: the daemon listens on TCP only when asked to.
+
+## An undecodable message is refused, not dropped (`DMN-16`)
+A message that fails to decode is answered with `Refused`, carrying `RefusalKind::Undecodable`
+and the decoder's own error, and **the connection stays open**. Before this, the decode error
+came back through the connection loop's `?` and closed the socket: the daemon survived and other
+connections were unaffected, but the client got no kind, no reason and no reply at all — the
+diagnosis problem `CORE-1` exists to end, one layer down, and reachable from a hand-written
+client (the addon's codec is hand-written) by a single spelling mistake, `"poses"` for `"Poses"`.
+
+The loop now reads the frame with `wire::read_raw` and decodes it as a separate step, so a
+decode error is a refusal and a `continue` rather than a return. The length prefix is what makes
+that honest: the bad message's bytes are consumed in full before the decode is attempted, so the
+next message starts where the framing says it does — the same property `CORE-7` asserts for an
+unknown event. The handshake reads its first message the same way, and refuses an undecodable
+`Hello` with the same kind before closing; nothing has been negotiated there, so the connection
+does end, but the client is told why.
+
+**The refusal carries no request id, and that is the answer rather than a gap.** The id is a
+field *inside* the message that failed to decode, so the daemon does not have one; and
+`ServerMessage::Refused` has no id field at all, so a client correlating replies by id sees a
+message that is not a `Response` and does not claim to be one. The alternative —
+`Response { id: 0, result: Err(..) }` — would be worse than useless: 0 is a legal request id, so
+a client would match the refusal to an unrelated request and report the wrong command as having
+failed. What a client needs instead is in `reason`: the decoder's error, which names the
+offending variant, and the message's byte count, which is how a hand-written codec works out
+which of its sends was refused.
+
+Both halves are driven from a real client over a real socket.
+`a_misspelled_variant_is_refused_and_the_connection_survives` encodes a genuine
+`Subscribe { streams: [Poses] }`, changes the one byte a case error changes (CBOR writes a unit
+variant as its bare name, so `"Poses"` and `"poses"` are the same length and the frame stays
+well-formed), asserts the kind, asserts that `reason` contains *this build's own* decode error
+rather than any particular wording, and then — the half that makes the item worth doing — sends
+`Status` on the same connection and reads its `Response`, so the framing is proved still aligned
+and the refusal cost one message instead of the session.
+`an_undecodable_first_message_is_refused_rather_than_dropped` covers the pre-handshake path.
+
+`RefusalKind::Undecodable` is a new variant in `mocap-core` rather than a reuse of `Other`:
+`every_refusal_site_in_the_server_names_a_cause` requires each refusal site to name a cause of
+its own, and `Other` is the catch-all no daemon emits deliberately. Adding a cause is not a
+breaking change (an older client decodes it as `Other` with the reason intact), and the mirror in
+the Blender addon, `protocol.REFUSAL_KINDS`, is held to `RefusalKind::NAMES` by the addon's own
+test — so until that mirror learns the name, the addon suite fails by design rather than drifting.
 
 ## Modes and budget governor
 Sessions are created with `mode = transfer|live`. Live sessions run a **budget governor**: it samples GPU/CPU/VRAM use and frame time, reserves VRAM up front for the chosen model tier (refusing a tier that does not fit), and steps the quality ladder when the 20 % cap or the frame deadline is at risk. It exposes current use and tier to clients. Transfer sessions are jobs with progress events and cancellation. See [modes](../../docs/modes.md).
@@ -89,7 +132,7 @@ an unknown total.
 **A real probe is one implementation of this**, swapped in at `DaemonConfig::gpu` with nothing
 else changing. Utilisation and per-process VRAM need a vendor or platform API (NVML, sysfs,
 Metal), none of which is in this workspace. The *total* cannot be taken from `mocap-nn`'s
-`smoke::DeviceFacts` either ([mocap-nn](../mocap-nn/SPEC.md), `NN-2`): its limits are the
+`smoke::DeviceFacts` either ([mocap-nn](../mocap-nn/README.md), `NN-2`): its limits are the
 adapter's advertised maxima — `max_buffer_size` is not a device's memory — and it says so itself.
 So the total also waits for a device API; a probe must report `None` rather than the closest
 number to hand.
@@ -471,7 +514,7 @@ by `Session` and already keyed by `camera_id`. `camera::CameraTable` is that tab
 staging geometry, rebuilt whole whenever a calibration arrives (`Mapper::set_calibration`, called
 in input order with the frames, so a frame is staged against the cameras known when it arrived).
 This was chosen over widening the protocol because it needs no change to
-[mocap-core](../mocap-core/SPEC.md) at all, and because the session had a client-populated camera
+[mocap-core](../mocap-core/README.md) at all, and because the session had a client-populated camera
 table already; what it does **not** reach is a camera that exists only in the client's scene, which
 is the remainder recorded as `DMN-6` below.
 
@@ -618,6 +661,67 @@ them:
   415 ms, but a CPU figure on this machine is still not a budget verdict while the GPU side is
   unmeasured.
 
+## Tests that cannot flake on the scheduler (`DMN-18`)
+The worker-thread tests used to report a thread that had not been scheduled in the same words as
+a job that had really stopped. Reproduced deliberately, by pinning 20 CPU spinners and the test
+binary to one core (`--test-threads=1`, **load average 22–42 on 12 cores**): at HEAD **4 of the
+6** `src/jobs.rs` tests failed in **123.45 s** —
+`a_bake_job_streams_the_requested_range_and_completes`,
+`a_retarget_job_writes_a_clip`, `a_zero_step_is_clamped` and `transfer_jobs_are_reproducible`,
+every one as `job N went silent without reporting an outcome` or bare `silent`. Starving them
+harder (the same spinners plus `nice -n 19`, load 53–61) took it to **5 of 6 in 400.30 s**, and
+the threads told the rest of the story: `job-3`, `job-5`, `job-7` and `job-9` were all still
+running when the tests that started them had panicked and moved on. The jobs were not silent,
+they were starved, and the suite said the one thing that would also be said of a deadlock.
+
+**The fixtures are synchronous now.** That is the strongest of the three routes the item offered,
+and it was reachable: `Job::start` owns a thread, but the job *body* never did — `jobs::run`
+already took `send` and `cancel` as parameters, so the only thing in the way was the four lines
+of outcome mapping inside the spawned closure. Those are now `jobs::report`, which `Job::start`
+calls on its thread and the tests call on their own. A test that waits on no other thread has no
+deadline to expire and nothing to misreport; a job that really hangs hangs inside the solve, in
+the test's own backtrace. Cancellation went the same way: the cancel flag is set from inside the
+first progress callback, so the next callback is the one that refuses to continue — the old
+version arranged that with a one-slot outbox that parked the worker until the test drained it,
+a thread-timing trick for a decision that is not about timing. One test keeps the thread,
+`a_started_job_runs_on_its_own_thread_and_is_joinable`, and waits for it with `Job::join`, which
+has no deadline at all: it drains the outbox only after the join and only through a closed queue,
+so no pop can wait either. Under the same one-core harness that failed 4 of 6 at HEAD, all
+**7 pass in 714.97 s** — the suite now finishes the work the timeouts used to abandon, and under
+the `nice -n 19` variant it was still progressing through its first test 47 minutes in: slow,
+never misreported.
+
+Over the socket there is no such seam — the daemon's threads are the product — so there the rule
+is that **a budget bounds silence, never the work**, and a wait that could be legitimately silent
+is given something to watch. `take_replay_is_recorded_identically` had nothing to watch: it
+subscribes to no stream, so between `StartCapture` and the `Finished` it waits for there is no
+event at all, and a 10 s budget on silence was a 10 s budget on the whole replay. Its liveness
+signal is the session's own counters instead — `wait_until_accounted` polls `ListSessions` and
+fails only when `frames_in` and `frames_out + dropped` stop moving, naming the count and state
+it stopped at. That also makes the
+test's own assertion exact rather than lucky: all 40 frames are through the pipeline and in the
+writer before the recording is stopped, instead of relying on `Session::stop_recording`'s own 5 s
+drain to catch up (which remains a wall-clock bound in the *daemon*, and a separate defect).
+
+The counters alone were not enough, and the measurement says why: under the harsher one-core
+harness (20 spinners plus `nice -n 19`) the rewritten test still failed, with **10 frames in and
+0 of 40 out** after 10 s — a session thread on a sliver of one core had not finished a single
+canonical solve, and no deadline can tell that from a stall. So the work came out of the fixture rather than the deadline going up: what this test
+asserts is the *recording* path, which sits upstream of the mapper, so it now runs with a mapper
+that produces no poses (`Slow(Duration::ZERO)`), a frame costs microseconds, and the 10 s stall
+budget bounds stalling by orders of magnitude rather than by a guess. The default stages are
+exercised where poses are actually asserted — `pushed_frames_become_poses_and_engine_output`,
+`a_live_session_records_an_engine_clip` and `tests/causality.rs`. The test takes **0.25 s**
+unstarved and **passes in 243.63 s** under that same harsher harness.
+
+`wait_for` says which silence it found — nothing at all, or *n* events and then a stop — and the
+three remaining clock-bounded waits are bounded by observed progress rather than by elapsed time:
+the back-pressure helper fails only when the session's counters stop moving and names the count
+it stopped at, the Live pose wait asks the session whether the missing poses were *dropped*
+before blaming the pipeline, and the governor wait is bounded by **2000 pushed frames** rather
+than by 10 s. The `Shutdown` test no longer polls a flag for 5 s: it joins the listener threads
+with `Daemon::wait`, which is both deadline-free and the stronger assertion.
+
 ## Verification
 - **Causality gate** (`causality` module, `tests/causality.rs`): the check [modes](../../docs/modes.md) requires of every Live model — perturb frame *t + k* and the output at *t* must not change for *k >* the declared lookahead. It is a reusable harness over `pipeline::Stages`, not a test of one model: a future Live model is covered by pointing `DaemonConfig::stages` at its factory. Outputs are matched by the frame they claim to describe, so added latency is not mistaken for lookahead, and the default tolerance is exactly zero because causality implies identical output, not merely close output. Today's Live path — the default stages, which are `PostMapper` over `StyledMapper` over `CanonicalMapper` over `LiveSolver` — holds at tolerance zero, with one and with several tracks per frame, at `s = 0` and at `s = 1` with squash/stretch, and with a camera named. The post-processing pass (`DMN-11`) is inside every one of those configurations — it is part of `default_stages`, and `camera_staged`, the one hand-built factory in the matrix, carries it too so the matrix gates the shipped path rather than a post-free copy of it — and `src/stages.rs` adds a run over a clip that **plants contacts**, so the contact locks and the IK re-solve are gated rather than left inert (`tests/causality.rs`'s random poses never touch the ground and produce no contacts at all). Every configuration compares a non-zero number of outputs (126 comparisons at lookahead 0 and 110 at lookahead 2, over 30 outputs each, for each of the **four** factories — default, camera-staged, retargeting onto a daemon-configured character, and retargeting onto the character the *session itself* named (`DMN-12`) — at each of the three styles: **twelve** configurations per lookahead, a count the test now asserts so that a factory or a style dropped from the matrix fails rather than quietly narrowing the gate), which the gate asserts rather than trusts. The engine feed is **inside** the harness rather than beside it: the resampler is a stage, so the same run checks its samples.
 - **Determinism**: a Take through a Transfer job twice gives bit-identical poses, the same poses resample to bit-identical engine samples twice over, and at `s = 0` the mapper's style step is exactly the unstyled path — which since `DMN-11` is the plain solve plus the rig's channel clamp **post-processed at `s = 0`**, with no deformation channel written at all (asserted exactly, not nearly). `s = 0` is physical realism, so the style step must be a no-op rather than a small perturbation; the post pass is not a style step, which is why it is in the baseline on both sides.
@@ -738,14 +842,19 @@ them:
   present in a real handshake and the command answered over the socket; and the two group
   conversions are each other's inverse for every group the rig has.
 - **Protocol**: `tests/protocol.rs` over real sockets; the handshake, version negotiation in both directions and the request/event interleaving also have unit coverage against a scripted peer.
-- **Refusals**: both refusal paths — an incompatible protocol major and a first message that is
-  not `Hello` — are exercised over a real socket and asserted on the `RefusalKind`, never on the
-  wording. Coverage is enforced two ways: `ServerMessage::Refused` makes `kind` a mandatory field,
+- **Refusals**: all three refusal paths — an incompatible protocol major, a first message that is
+  not `Hello`, and a message that does not decode — are exercised over a real socket and asserted
+  on the `RefusalKind`, never on the wording. Coverage is enforced two ways: `ServerMessage::Refused` makes `kind` a mandatory field,
   so a refusal without one does not compile, and `every_refusal_site_in_the_server_names_a_cause`
   reads `src/server.rs`, requires each construction to name a cause other than `Other`, and pins
   the resulting list — so a new refusal site fails the suite until it has a cause of its own and
   the clients have been taught about it. `Client` surfaces the kind on `ClientError::Refused`, so a
   Rust client branches on the same thing the addon does.
+- **The worker-thread fixtures do not depend on the scheduler** (`DMN-18`): the job tests in
+  `src/jobs.rs` run the job on the test's own thread through `jobs::report`, so there is no
+  deadline in them to expire; `tests/protocol.rs`'s waits are bounded by *silence* and are given
+  something to watch, and its three remaining clock-bounded waits are bounded by observed
+  progress instead — see *Tests that cannot flake on the scheduler* above.
 
 ## Missing work
 
@@ -753,10 +862,8 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `DMN-18` | **The worker-thread tests fail as silence under load.** `jobs.rs`'s three `outbox.pop_timeout(Duration::from_secs(30))` sites and `tests/protocol.rs`'s 10 s `wait_for` report a thread that was not scheduled in time as `panic!("silent")` — indistinguishable from a job that really went silent. Five tests (`a_retarget_job_writes_a_clip`, `a_bake_job_streams_the_requested_range_and_completes`, `transfer_jobs_are_reproducible`, `a_zero_step_is_clamped`, `take_replay_is_recorded_identically`) failed this way on 2026-12-07 at load average 20–60 on 12 cores, and all pass standalone and at HEAD. A timeout-shaped flake is worth its own item in a suite whose honesty rests on determinism: it trains a reader to discount exactly the failures that would also report a real deadlock. Found by `RL-9` and `DMN-17`. | A job that reports nothing is distinguished from a job that was not scheduled — by a deadline scaled to observed progress, by a thread-liveness signal, or by making the fixtures synchronous — and the message says which happened. No test asserts a wall-clock duration as a proxy for an outcome. | — | P3 |
 | `DMN-6` | **No client-supplied render camera reaches a session from the shipped client.** The daemon half landed (`DMN-14`: it prefers `Style::view`'s geometry over the calibration lookup), so what remains is the *client* sending geometry — the addon still sends a scene camera's name only, which no capture calibration holds. The camera the staging operator is *meant* for is the client's scene camera (Blender's active camera), which is in no calibration, so a session told only its *name* still abstains — correctly, and inertly. | The addon converts its camera pointer's position, look-at and lens into `Style::view` and sends it (`ADD-2`). The protocol addition this row proposed, `CORE-6`, is in, and so is the daemon side: geometry **alongside** the name in `Style` — `Option<CameraView { position: Vec3, target: Vec3, focal_length_mm: f32, sensor_width_mm: f32 }>`, `#[serde(default)]`, in mocap-core conventions (Y-up, metres), the client converting from its own axes. One optional field rather than a camera-registry command: no new daemon state, no lifetime or invalidation question, and the style pass stays a pure function of the `Style` message. The daemon side was one change at `camera::CameraTable::resolve`'s call site — prefer the message's geometry, fall back to the calibration — and is done; until the addon sends what its camera pointer already knows, nothing in the product stages. | `ADD-2` | P3 |
 | `DMN-15` | **Whether Live takes the IK re-apply, now that neither figure that excluded it survives.** Both halves are re-measured in release (*The post-processing pass* above): the step costs **4.52 ms/frame p50** (not 415 ms) and removes **35.7 mm → 4.0 mm** of skate on a moving subject (not ~1e-5 m), and back-pressure at the source's own rate is **unchanged** — 30 frames in, 30 out, 0 dropped, the same 59 engine samples (not zero). The reason not to ship it was `DMN-17`, a solve with no divergence guard; that has landed (*A solve that cannot reach its tasks is refused* above), so what is left is the rate: 4.52 ms of a 33.3 ms budget at 30 Hz against an **18.0 ms p95** that does not fit 60 Hz. | `session_post_options` carries the step for a source at or below 30 Hz, the existing bitwise and causality assertions still hold, and this SPEC records the 60 Hz p95 overrun as the stated limit — or records the measured reason Live still cannot. | — | P3 |
-| `DMN-16` | **An undecodable command closes the connection instead of refusing it.** `ADD-7` found this by running a real client: a `StreamKind` in the wrong case (`"poses"` for `"Poses"`) drops the connection mid-request. The daemon survives and other connections are unaffected, but the client gets no `Refused`, no `RefusalKind` and no reason — which is exactly the diagnosis problem `CORE-1` existed to end, reappearing one layer down. A hand-written client (the addon's codec is hand-written) will hit this on any spelling mistake. | A message that fails to decode is answered with `Refused` carrying a kind and the decode error, and the connection survives; a test drives it from a real client with a deliberately misspelled variant. Note the length-prefixed framing already makes recovery possible — the bytes of the bad message are skippable (`CORE-7` asserts exactly that for an unknown *event*). | `ADD-7`, `CORE-1` | P3 |
 | `DMN-3` | **The process model and runtime decided.** One process versus separate extraction and mapper processes, and threads versus an async runtime, are both still open while the implementation has already chosen. | Recorded as decided (recommendation: one process, threads plus bounded channels, matching what landed), with the condition that would reopen it — the shared GPU submission queue. | DEC-9 | P3 |
 | — | **Remote daemon support** and its security implications. | Out of scope until asked for; non-loopback addresses stay refused. | decision | P4 |
 
