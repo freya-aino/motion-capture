@@ -33,6 +33,57 @@ pub struct Clip {
     pub periodic: bool,
 }
 
+/// What a clip says about one frame's contacts: a stated set, or **no statement at all**.
+///
+/// The distinction `RL-13` exists for. [`Clip::contacts_at`] used to answer
+/// `[false; CONTACTS]` for a clip that carried no contact data, and all-clear is a statement
+/// in its own right — [`crate::obs::Support::Flight`], a body in the air — so a clip that had
+/// never said anything was read as airborne by the observation, by the skate metric and, since
+/// `RL-9`, by the fall guard. Every clip [`crate::clips`] generates fills its vector, so this
+/// case arrives with the first clip from outside: a Take-derived one, which is what
+/// `mocap rollout` and the bake produce.
+///
+/// Each consumer decides for itself what to do with [`Unstated`](ClipContacts::Unstated), and
+/// the point is that it has to decide: there is no flag set to read out of it, so nothing can
+/// get a zero by accident. This is a change to [`Clip`] only — [`crate::obs::CONTACT_BONES`],
+/// the contact block's width and the observation layout are untouched, so no checkpoint is
+/// invalidated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipContacts {
+    /// The clip states this frame's contact set. All clear is a *statement*: nothing is
+    /// planted, the body is airborne.
+    Stated([bool; crate::obs::CONTACTS]),
+    /// The clip states nothing about this frame — it carries no contact data, or none that
+    /// reaches this frame. Distinct from `Stated([false; CONTACTS])`, which claims flight.
+    Unstated,
+}
+
+impl ClipContacts {
+    /// The stated flags, or `None` when the clip does not state them. The only way to a flag
+    /// set, deliberately: a caller that wants one has to say what it does without one.
+    pub fn stated(self) -> Option<[bool; crate::obs::CONTACTS]> {
+        match self {
+            ClipContacts::Stated(f) => Some(f),
+            ClipContacts::Unstated => None,
+        }
+    }
+
+    pub fn is_stated(self) -> bool {
+        matches!(self, ClipContacts::Stated(_))
+    }
+
+    /// What the clip says is holding the body up, or `None` when it does not say.
+    ///
+    /// The observation layer's answer to `RL-13`: [`crate::obs::support`] classifies a *stated*
+    /// set into one of [`crate::obs::Support`]'s three cases and is never handed a silence, so
+    /// a clip that says nothing cannot come back as [`crate::obs::Support::Flight`]. A caller
+    /// that needs a [`Support`](crate::obs::Support) and gets `None` has to decide, which is
+    /// the whole of the fix at this layer.
+    pub fn support(self) -> Option<crate::obs::Support> {
+        self.stated().as_ref().map(crate::obs::support)
+    }
+}
+
 impl Clip {
     pub fn len(&self) -> usize {
         self.frames.len()
@@ -64,12 +115,28 @@ impl Clip {
         if self.periodic { i % n } else { i.min(n - 1) }
     }
 
-    /// Contact flags at frame `i`, all clear when the clip carries none.
-    pub fn contacts_at(&self, i: usize) -> [bool; crate::obs::CONTACTS] {
-        self.contacts
-            .get(self.index(i))
-            .copied()
-            .unwrap_or([false; crate::obs::CONTACTS])
+    /// What this clip **says** about frame `i`'s contacts: a stated set, or no statement at
+    /// all ([`ClipContacts`], `RL-13`).
+    ///
+    /// Not `[false; CONTACTS]` for a clip that carries no contact data, which is what this
+    /// used to answer: all-clear is a statement — a flight phase — and a clip that never made
+    /// one is a third case. Every generator in this module fills [`Clip::contacts`] on every
+    /// frame, so every clip from here is [`ClipContacts::Stated`]; a clip from a Take, from
+    /// `mocap rollout` or from the bake need not be.
+    pub fn contacts_at(&self, i: usize) -> ClipContacts {
+        match self.contacts.get(self.index(i)) {
+            Some(f) => ClipContacts::Stated(*f),
+            None => ClipContacts::Unstated,
+        }
+    }
+
+    /// Whether the clip states a contact set for every frame it has.
+    ///
+    /// A clip is one or the other: the generators here fill the vector frame for frame, and a
+    /// clip that carries a *partial* set says nothing about the frames past its end, which
+    /// [`Clip::contacts_at`] reports per frame.
+    pub fn states_contacts(&self) -> bool {
+        self.contacts.len() >= self.frames.len() && !self.frames.is_empty()
     }
 
     /// Central-difference angular velocity per rig joint at frame `i`, rad/s.
@@ -1070,24 +1137,46 @@ pub fn sit(body: &Body, frames: usize, flexion: f32) -> Clip {
     }
 }
 
+/// Every generator in this module, on one body, each at a parameter inside its own
+/// faithfulness bound.
+///
+/// This is the module's own statement of what the clip set *is*, and it is public because a
+/// consumer has to be able to check that it has kept up: `mocap-cli`'s `--clip` exposes these
+/// by name, and `CLI-8` asks for an assertion that fails when this list grows. That assertion
+/// used to read this file's source text, because this function was private to the tests below;
+/// calling it is the same check without depending on how the source is formatted.
+///
+/// The parameters are the ones the tests need and not defaults for anybody else: `mocap-cli`
+/// carries its own, and `crouch` and `sit` have bounds that *clamp*, so a caller choosing its
+/// own value needs [`MAX_CROUCH_DROP`] and [`MIN_SIT_FLEXION`] rather than these.
+pub fn all(body: &Body) -> Vec<Clip> {
+    vec![
+        stand(body, CYCLE_FRAMES),
+        sway(body, 1),
+        step_in_place(body, 1),
+        walk(body, 1, 0.4),
+        run(body, 1, 0.6),
+        turn(body, 1, 2.0 * 0.45),
+        crouch(body, 1, 0.12),
+        jump(body, 1.5, 0.12),
+        sit(body, CYCLE_FRAMES, MIN_SIT_FLEXION),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every generator, on the canonical body, which is also the body the physics tests use.
-    /// Each is generated at a parameter inside its own faithfulness bound.
-    fn all(body: &Body) -> Vec<Clip> {
-        vec![
-            stand(body, CYCLE_FRAMES),
-            sway(body, 1),
-            step_in_place(body, 1),
-            walk(body, 1, 0.4),
-            run(body, 1, 0.6),
-            turn(body, 1, 2.0 * 0.45),
-            crouch(body, 1, 0.12),
-            jump(body, 1.5, 0.12),
-            sit(body, CYCLE_FRAMES, MIN_SIT_FLEXION),
-        ]
+    /// The stated flags of a frame of a clip this module generated.
+    ///
+    /// Every generator here states a set for every frame --
+    /// `a_clip_that_does_not_state_its_contacts_is_not_a_flight_phase` ends by asserting that -- so a test over one of them may say so and unwrap. `ClipContacts`
+    /// carries no `Index`, deliberately: outside this module a clip may state nothing, and
+    /// `RL-13` exists because answering `false` for that was indistinguishable from airborne.
+    fn flags(c: &Clip, i: usize) -> [bool; crate::obs::CONTACTS] {
+        c.contacts_at(i)
+            .stated()
+            .unwrap_or_else(|| panic!("{} states frame {i}", c.name))
     }
 
     /// The clips with a flight phase, by name: the two that are allowed off the floor.
@@ -1143,7 +1232,12 @@ mod tests {
             let off = mocap_physics::grounding::ground_offset(body, c.pose(i), 0.0);
             deepest = deepest.max(off);
             highest = highest.max(-off);
-            if c.contacts_at(i).iter().any(|p| *p) {
+            if c.contacts_at(i)
+                .stated()
+                .expect("a generated clip states its contacts")
+                .iter()
+                .any(|p| *p)
+            {
                 on_contact = on_contact.max(off.abs());
             }
         }
@@ -1252,6 +1346,80 @@ mod tests {
     /// carry because there is nothing random to seed — the noise a training run wants is
     /// applied to the *target* by [`crate::noise`], from a seeded `Rng`, and never baked into
     /// a clip.
+    /// `RL-13`: *this clip does not state its contacts* is a third answer, and it is not
+    /// "nothing is planted".
+    ///
+    /// The clip here is a `walk` with its contact vector cleared, which is the shape a
+    /// Take-derived clip has — `mocap rollout` and the bake both produce one — and the shape
+    /// that used to come back as `[false; CONTACTS]`, i.e. as a flight phase, from the
+    /// observation, the skate metric and the fall guard alike.
+    #[test]
+    fn a_clip_that_does_not_state_its_contacts_is_not_a_flight_phase() {
+        let body = mocap_physics::Body::canonical();
+        let mut c = walk(&body, 1, 0.4);
+        assert!(c.states_contacts());
+        c.contacts.clear();
+        assert!(!c.states_contacts());
+
+        for i in [0, 3, c.len() * 2] {
+            assert_eq!(c.contacts_at(i), ClipContacts::Unstated);
+            assert_eq!(c.contacts_at(i).stated(), None, "no flag set to read out");
+            assert!(!c.contacts_at(i).is_stated());
+            // The observation layer refuses to classify a silence (`ClipContacts::support`),
+            // where it classifies a stated all-clear as a flight phase without hesitating.
+            assert_eq!(c.contacts_at(i).support(), None);
+        }
+        assert_eq!(
+            ClipContacts::Stated([false; crate::obs::CONTACTS]).support(),
+            Some(crate::obs::Support::Flight),
+            "all clear is a statement, and it says airborne"
+        );
+        assert_eq!(
+            ClipContacts::Stated(crate::obs::FEET_PLANTED).support(),
+            Some(crate::obs::Support::Feet)
+        );
+
+        // A partial vector states the frames it covers and nothing past them, rather than
+        // reporting the frames past its end as airborne.
+        let mut partial = walk(&body, 1, 0.4);
+        let first = partial.contacts[0];
+        partial.contacts.truncate(2);
+        assert!(!partial.states_contacts());
+        assert_eq!(partial.contacts_at(0), ClipContacts::Stated(first));
+        assert_eq!(partial.contacts_at(2), ClipContacts::Unstated);
+
+        // And every generator in this module states every frame, which is why nothing here
+        // changed behaviour.
+        for c in all(&body) {
+            assert!(c.states_contacts(), "{}", c.name);
+            assert!(
+                (0..c.len()).all(|i| c.contacts_at(i).is_stated()),
+                "{}",
+                c.name
+            );
+        }
+    }
+
+    /// The other half of the same decision: a silence has no flags at all, so there is nothing
+    /// to read `false` out of. `stated()` returns `None` and the caller decides what that
+    /// means; it cannot be mistaken for nine cleared flags.
+    ///
+    /// This test used to be `#[should_panic]`, asserting that indexing such a clip panicked.
+    /// The `Index` impl it tested is gone: its only consumer was `mocap-cli`'s skate gate,
+    /// which now unwraps `stated()` with its reason at the call site, and a type whose purpose
+    /// is to delete a silent wrong answer should not hand a panic to a consumer that never
+    /// asked for one. What is left is the `Option`, which needs no panic to assert.
+    #[test]
+    fn a_clip_that_states_no_contacts_offers_no_flags_rather_than_false_ones() {
+        let body = mocap_physics::Body::canonical();
+        let mut c = stand(&body, 4);
+        c.contacts.clear();
+        assert!(
+            c.contacts_at(0).stated().is_none(),
+            "a cleared vector states nothing"
+        );
+    }
+
     #[test]
     fn every_clip_is_deterministic() {
         let body = mocap_physics::Body::canonical();
@@ -1264,7 +1432,7 @@ mod tests {
         for c in [step_in_place(&body, 2), walk(&body, 2, 0.4)] {
             // Exactly one foot is planted at any time, and never neither.
             for i in 0..c.len() {
-                let f = c.contacts_at(i);
+                let f = flags(&c, i);
                 assert_ne!(f[0], f[2], "{} frame {i}: {f:?}", c.name);
                 assert_eq!(f[0], f[1], "a foot and its toe are planted together");
                 assert_eq!(f[2], f[3]);
@@ -1279,7 +1447,7 @@ mod tests {
                 );
             }
             // Each foot is planted for half of each cycle.
-            let planted = (0..CYCLE_FRAMES).filter(|i| c.contacts_at(*i)[0]).count();
+            let planted = (0..CYCLE_FRAMES).filter(|i| flags(&c, *i)[0]).count();
             assert_eq!(planted, CYCLE_FRAMES / 2, "{}", c.name);
         }
     }
@@ -1328,7 +1496,7 @@ mod tests {
                 let now = mocap_physics::BodyState::from_pose(&body, clip.pose(i));
                 for (k, link) in links.iter().enumerate() {
                     // Only a foot planted on *both* frames is one that should not have moved.
-                    if !(clip.contacts_at(i - 1)[k] && clip.contacts_at(i)[k]) {
+                    if !(flags(&clip, i - 1)[k] && flags(&clip, i)[k]) {
                         continue;
                     }
                     let link = link.expect("every contact bone is a link");
@@ -1355,10 +1523,14 @@ mod tests {
         assert_eq!(c.pose(0), c.pose(10), "a periodic clip wraps");
         // The feet and the toes, and not the pelvis, the hands or the shins: `[true; CONTACTS]`
         // would claim a standing body rests on all nine (`crate::obs::FEET_PLANTED`).
-        assert_eq!(c.contacts_at(3), crate::obs::FEET_PLANTED);
         assert_eq!(
-            crate::obs::support(&c.contacts_at(3)),
-            crate::obs::Support::Feet
+            c.contacts_at(3),
+            ClipContacts::Stated(crate::obs::FEET_PLANTED)
+        );
+        assert_eq!(
+            c.contacts_at(3).support(),
+            Some(crate::obs::Support::Feet),
+            "a stated set is a claim, and this one claims the feet"
         );
         assert_eq!(c.root_velocity(4), [0.0; 3]);
         assert!(c.joint_velocity(4).iter().all(|v| *v == [0.0; 3]));
@@ -1383,20 +1555,24 @@ mod tests {
 
         // Two flight windows a cycle, and neither foot is down in them.
         let airborne: Vec<usize> = (0..RUN_CYCLE_FRAMES)
-            .filter(|i| !c.contacts_at(*i).iter().any(|p| *p))
+            .filter(|i| {
+                !c.contacts_at(*i)
+                    .stated()
+                    .expect("a generated clip states its contacts")
+                    .iter()
+                    .any(|p| *p)
+            })
             .collect();
         assert_eq!(airborne.len(), 6, "{airborne:?}");
         let windows = 1 + airborne.windows(2).filter(|w| w[1] != w[0] + 1).count();
         assert_eq!(windows, 2, "{airborne:?}");
         // A foot and its toe are still planted together, and each foot is down for its duty.
         for i in 0..c.len() {
-            let f = c.contacts_at(i);
+            let f = flags(&c, i);
             assert_eq!(f[0], f[1]);
             assert_eq!(f[2], f[3]);
         }
-        let planted = (0..RUN_CYCLE_FRAMES)
-            .filter(|i| c.contacts_at(*i)[0])
-            .count();
+        let planted = (0..RUN_CYCLE_FRAMES).filter(|i| flags(&c, *i)[0]).count();
         assert_eq!(
             planted,
             (RUN_DUTY * RUN_CYCLE_FRAMES as f32).ceil() as usize
@@ -1562,7 +1738,13 @@ mod tests {
         assert!(!c.periodic);
 
         let airborne: Vec<usize> = (0..c.len())
-            .filter(|i| !c.contacts_at(*i).iter().any(|p| *p))
+            .filter(|i| {
+                !c.contacts_at(*i)
+                    .stated()
+                    .expect("a generated clip states its contacts")
+                    .iter()
+                    .any(|p| *p)
+            })
             .collect();
         assert_eq!(
             airborne.len(),
@@ -1752,7 +1934,10 @@ mod tests {
                 .position(|b| *b == name)
                 .expect("a contact slot")
         };
-        let flags = clip.contacts_at(0);
+        let flags = clip
+            .contacts_at(0)
+            .stated()
+            .expect("a generated clip states its contacts");
         for name in ["pelvis", "shin_l", "shin_r"] {
             assert!(flags[slot(name)], "{name} should be planted");
         }

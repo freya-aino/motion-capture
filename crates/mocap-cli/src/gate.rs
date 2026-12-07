@@ -727,10 +727,22 @@ mod tests {
             let previous = BodyState::from_pose(&body, clip.pose(i - 1));
             let current = BodyState::from_pose(&body, clip.pose(i));
             let mut contacts = vec![];
+            // `walk` states a contact set for every frame, which this unwrap asserts rather
+            // than assumes: a clip that stated nothing would have its skate measured against
+            // the floor instead (`RL-13`), and that is not the quantity being cross-checked
+            // here.
+            let (now, before) = (
+                clip.contacts_at(i)
+                    .stated()
+                    .expect("`walk` states its contacts"),
+                clip.contacts_at(i - 1)
+                    .stated()
+                    .expect("`walk` states its contacts"),
+            );
             for (k, link) in links.iter().enumerate() {
                 if let Some(l) = *link
-                    && clip.contacts_at(i)[k]
-                    && clip.contacts_at(i - 1)[k]
+                    && now[k]
+                    && before[k]
                 {
                     contacts.extend(mocap_physics::metrics::ground_contacts(
                         &body,

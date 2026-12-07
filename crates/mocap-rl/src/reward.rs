@@ -630,7 +630,10 @@ mod tests {
         let style = StyleParams::default();
         let sit = crate::clips::sit(&body, 1, crate::clips::MIN_SIT_FLEXION);
         let crawl = crate::clips::fixtures::crawling(&body);
-        let sit_flags = sit.contacts_at(0);
+        let sit_flags = sit
+            .contacts_at(0)
+            .stated()
+            .expect("a generated clip states its contacts");
         let mut crawl_flags = [false; crate::obs::CONTACTS];
         for name in ["hand_l", "hand_r", "shin_l", "shin_r"] {
             let i = crate::obs::CONTACT_BONES

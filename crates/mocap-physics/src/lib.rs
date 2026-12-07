@@ -1,9 +1,12 @@
 //! Physical Body definition and the `PhysicsBackend` trait; Rapier backend next, GPU backend later (see SPEC.md).
 //!
-//! The Rapier backend is **not written yet**: `rapier3d` cannot be fetched in this
-//! environment, so the non-default `rapier` feature is reserved and carries no code. Until it
-//! lands, [`kinematic::KinematicBackend`] is the only backend, and it is a behavioural
-//! stand-in rather than a solver — read its documentation before trusting a number from it.
+//! The Rapier backend is **not written yet**: the non-default `rapier` feature is reserved and
+//! carries no code because the backend does not exist, **not** because the dependency is
+//! unreachable — `cargo add --dry-run` resolves `rapier3d v0.36.1`, and what 403s an unknown
+//! user agent is only crates.io's web API (SPEC.md, "Simulation backends"; `PHY-4` waits on a
+//! go-ahead for a new dependency). Until it lands, [`kinematic::KinematicBackend`] is the only
+//! backend, and it is a behavioural stand-in rather than a solver — read its documentation
+//! before trusting a number from it.
 //!
 //! The Physical Body *is* the Canonical Rig ([`mocap_rig`]) plus physical properties, so its
 //! links and joints map one-to-one onto Canonical Motion. The pieces:
@@ -11,7 +14,9 @@
 //! - [`desc`]: the body description as data (`data/body.toml`), a de Leva segment table.
 //! - [`body`]: the built [`Body`] — per-link mass, centre of mass, inertia and collision shape.
 //! - [`state`]: [`BodyState`], [`Action`], [`ContactPoint`].
-//! - [`backend`]: the [`PhysicsBackend`] trait every simulator implements.
+//! - [`backend`]: the [`PhysicsBackend`] trait every simulator implements, including what it
+//!   declares about itself — the body, the environment count and whether a fall is reachable
+//!   in it at all ([`FallReachability`], `PHY-9`).
 //! - [`kinematic`]: [`KinematicBackend`], the dependency-free CI backend. **Not** a multibody
 //!   solver; see its own documentation.
 //! - [`actuator`]: the PD actuator model.
@@ -28,11 +33,11 @@ pub mod metrics;
 pub mod state;
 
 pub use actuator::pd_torque;
-pub use backend::PhysicsBackend;
+pub use backend::{FallReachability, PhysicsBackend, UNDECLARED_FALL_REACHABILITY};
 pub use body::{ActuatedJoint, Body, Link, MassProperties, Shape};
 pub use desc::{ActuatorDesc, BodyDesc, SegmentDesc, ShapeDesc, Subject};
 pub use grounding::{ground, ground_offset};
-pub use kinematic::{KinematicBackend, KinematicConfig};
+pub use kinematic::{KINEMATIC_CANNOT_FALL, KinematicBackend, KinematicConfig};
 pub use metrics::{
     FallOptions, collidable_pairs, fallen, foot_skate, penetration_depth, self_penetration,
     support_polygon_margin,

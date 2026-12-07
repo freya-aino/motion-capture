@@ -1,7 +1,7 @@
 //! The dependency-free backend: ballistic root, first-order PD joints, a ground plane.
 
 use crate::actuator::pd_torque;
-use crate::backend::PhysicsBackend;
+use crate::backend::{FallReachability, PhysicsBackend};
 use crate::state::{Action, BodyState, ContactPoint};
 use crate::{Body, PhysicsError};
 use mocap_core::math::{Quat, Vec3, add, length, scale};
@@ -238,8 +238,26 @@ impl KinematicBackend {
     }
 }
 
+/// Why [`KinematicBackend`] answers that a fall is unreachable in it (`PHY-9`, D9).
+///
+/// Carried verbatim into every report that would otherwise have printed a fall rate of zero.
+/// It is a statement about this backend's contact resolution and its free base, not about any
+/// policy: see [`KinematicBackend`]'s own documentation for both halves.
+pub const KINEMATIC_CANNOT_FALL: &str = "KinematicBackend resolves ground contact by lifting \
+     the whole body out of the plane and nothing in it rotates the free base, so neither of \
+     FallOptions' criteria is reachable (D9, PHY-4)";
+
 impl PhysicsBackend for KinematicBackend {
     type Error = PhysicsError;
+
+    /// Never: this backend lifts the whole body out of the ground plane, so the root cannot
+    /// sink however the legs fold, and nothing in it rotates the free base, so the root cannot
+    /// tilt. Both of [`crate::FallOptions`]' criteria are therefore out of reach and a count
+    /// of falls here would be a structural zero (D9). The Rapier backend will answer
+    /// [`FallReachability::Reachable`] when it exists (`PHY-4`).
+    fn fall_reachability(&self) -> FallReachability {
+        FallReachability::Unreachable(KINEMATIC_CANNOT_FALL)
+    }
 
     fn body(&self) -> &Body {
         &self.body
@@ -544,5 +562,24 @@ mod tests {
             assert!(p.depth >= 0.0 && p.depth < 1e-3);
             assert!(p.link < body.links.len());
         }
+    }
+
+    /// `PHY-9`: the declaration is the backend's own, and it is a *no*. The two sentences it
+    /// gives as the reason are the two properties the tests above establish — the body is
+    /// lifted out of the plane rather than sinking into it, and the free base is never
+    /// rotated — so this starts failing the day either stops being true.
+    #[test]
+    fn this_backend_declares_that_a_fall_is_unreachable_in_it() {
+        let b = KinematicBackend::new(Body::canonical(), 1);
+        assert_eq!(
+            b.fall_reachability(),
+            FallReachability::Unreachable(KINEMATIC_CANNOT_FALL)
+        );
+        assert!(!b.fall_reachability().is_reachable());
+        // Not the trait's default: this backend answers for itself, with its own reason.
+        assert_ne!(
+            b.fall_reachability(),
+            FallReachability::Unreachable(crate::backend::UNDECLARED_FALL_REACHABILITY)
+        );
     }
 }

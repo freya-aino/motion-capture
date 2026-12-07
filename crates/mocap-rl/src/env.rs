@@ -463,8 +463,11 @@ impl<B: PhysicsBackend> VecEnv for TrackingEnv<B> {
             } else {
                 // The reference's own contact set travels with its pose: a frame that plants a
                 // sit's pelvis or a crawl's hands and knees is not a frame on which a low or
-                // a tilted root means the body went down (`RL-9`, `episode::terminated`).
-                let support = crate::obs::support(&self.clip.contacts_at(self.frame[env]));
+                // a tilted root means the body went down (`RL-9`, `episode::terminated`). A
+                // clip that states no contacts states no support either (`RL-13`), and the
+                // guard applies the fall criterion to it rather than reading the silence as a
+                // flight phase.
+                let support = self.clip.contacts_at(self.frame[env]).support();
                 terminated(
                     self.backend.body(),
                     self.backend.state(env),
@@ -723,6 +726,62 @@ mod tests {
         );
     }
 
+    /// `RL-13`, the observation's half: a clip that states no contacts does **not** make the
+    /// observation describe an airborne body, and does not change the layout.
+    ///
+    /// The contact block has never been the clip's: `ObsLayout::encode` fills it from the
+    /// backend's own contacts, so a standing body reads its feet planted whatever the
+    /// reference says, and the clip's silence cannot reach the policy's input at all. What the
+    /// clip's contacts feed is the *support claim* beside the pose, and `ClipContacts::support`
+    /// answers `None` for a silence instead of `Flight`. The layout, the schema hash and the
+    /// width are identical on the two clips, which is `RL-13`'s acceptance criterion: no
+    /// checkpoint is invalidated.
+    #[test]
+    fn a_clip_that_states_no_contacts_still_observes_the_bodys_own_contacts() {
+        let body = Body::canonical();
+        let stated = stand(&body, 30);
+        let mut quiet = stated.clone();
+        quiet.contacts.clear();
+        assert_eq!(
+            quiet.contacts_at(0),
+            crate::clips::ClipContacts::Unstated,
+            "the clip this test is about"
+        );
+
+        let cfg = TrackingEnvConfig {
+            reference_state_init: false,
+            ..TrackingEnvConfig::default()
+        };
+        let mut env = env_with(quiet, 1, cfg.clone());
+        let mut reference = env_with(stated, 1, cfg);
+        assert_eq!(env.obs_layout(), reference.obs_layout());
+        assert_eq!(
+            env.obs_layout().schema_hash(),
+            reference.obs_layout().schema_hash(),
+            "a change to Clip is not a change to the observation layout"
+        );
+
+        let o = env.obs_layout().offsets();
+        env.reset();
+        let action = vec![0.0f32; env.action_dim()];
+        let block = |obs: &[f32]| obs[o.contacts..o.contacts + crate::obs::CONTACTS].to_vec();
+        let out = env.step(&action);
+        let measured = block(out.obs);
+        assert!(
+            measured.iter().any(|v| *v > 0.0),
+            "a quiet clip reads as a flight phase: {measured:?}"
+        );
+        assert_eq!(
+            measured[..crate::obs::FOOT_CONTACTS],
+            [1.0; crate::obs::FOOT_CONTACTS],
+            "the feet and the toes are what a standing body plants"
+        );
+        // And the same step against the clip that states its contacts writes the same block,
+        // because the block is the backend's reading either way.
+        reference.reset();
+        assert_eq!(measured, block(reference.step(&action).obs));
+    }
+
     /// `RL-9` end to end: the `sit` clip runs in an environment, and would not have.
     ///
     /// Its reference root is at 0.0771 of the rest root height, so before the guard every
@@ -735,7 +794,10 @@ mod tests {
     fn a_sit_clip_runs_instead_of_ending_as_a_fall_on_every_step() {
         let body = Body::canonical();
         let clip = crate::clips::sit(&body, 30, crate::clips::MIN_SIT_FLEXION);
-        let flags = clip.contacts_at(0);
+        let flags = clip
+            .contacts_at(0)
+            .stated()
+            .expect("a generated clip states its contacts");
         let cfg = TrackingEnvConfig {
             reference_state_init: false,
             termination: Termination {

@@ -10,10 +10,17 @@
 //! rotates the free base, so neither of `FallOptions`' criteria can be reached and no policy
 //! can fall: the fraction of frames the body was down is *structurally* zero there, and a zero
 //! in a report is indistinguishable from a good result. So a backend declares whether a fall
-//! is reachable at all ([`FallCapable`]) and [`Evaluation::fall_rate`] is a [`FallRate`],
-//! which is either `Measured` or `NotMeasurable` with the reason. The declaration belongs on
-//! `mocap_physics::PhysicsBackend` itself and this crate may not add it there, so it is a
-//! local trait implemented for the one backend that exists; `RL-11` is the other half.
+//! is reachable at all and [`Evaluation::fall_rate`] is a [`FallRate`], which is either
+//! `Measured` or `NotMeasurable` with the reason.
+//!
+//! The declaration is `mocap_physics::PhysicsBackend::fall_reachability` — on the trait, next
+//! to the rest of what a backend says about itself (`RL-11`/`PHY-9`). It used to be a *local*
+//! `FallCapable` trait here with one implementation, which meant a backend written anywhere
+//! else could reach a consumer that had never been told whether falls happen in it; that trait
+//! is **deleted**, not kept in parallel, and [`FallReachability`] is re-exported from
+//! `mocap-physics` so a caller reading an [`Evaluation`] does not have to reach for the other
+//! crate. Any `PhysicsBackend` can now be evaluated, and one that declares nothing answers
+//! `Unreachable` rather than defaulting to a measurable zero.
 //!
 //! [`plausibility_vs_s`] sweeps the style temperature and returns the curve, which is the
 //! plot `mocap-style`'s SPEC wants: how much physical plausibility a given amount of style
@@ -33,48 +40,12 @@ use mocap_physics::{
     Body, BodyState, ContactPoint, FallOptions, PhysicsBackend, fallen, foot_skate,
     penetration_depth,
 };
+
+/// A backend's own declaration of whether a fall is reachable in it, from
+/// `mocap_physics::PhysicsBackend::fall_reachability` (`RL-11`/`PHY-9`). Re-exported because
+/// it is what [`FallRate`] is built from, so a report reading an [`Evaluation`] needs the name.
+pub use mocap_physics::{FallReachability, KINEMATIC_CANNOT_FALL};
 use mocap_style::StyleParams;
-
-/// Whether a fall is reachable on a backend at all, and why not when it is not.
-///
-/// This is a statement about the simulator, not about a policy or a run. A backend with no
-/// constraint solver and no free-base rotation cannot produce the state `mocap_physics::fallen`
-/// is looking for, however badly a policy behaves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FallReachability {
-    /// A fall is producible, so counting them measures something.
-    Reachable,
-    /// It is not, and this is why. A fall rate from such a backend is a structural zero.
-    Unreachable(&'static str),
-}
-
-impl FallReachability {
-    pub fn is_reachable(&self) -> bool {
-        matches!(self, FallReachability::Reachable)
-    }
-}
-
-/// A backend that says whether a fall can happen in it.
-///
-/// It belongs on `mocap_physics::PhysicsBackend`, next to the rest of what a backend declares
-/// about itself, and this crate may not edit that trait (`RL-11` is the item that moves it
-/// there). Until then it is a local trait: a backend from anywhere has to be given an
-/// implementation here before [`evaluate`] will run on it, which is the point — the question
-/// has to be answered rather than defaulted.
-pub trait FallCapable {
-    fn fall_reachability(&self) -> FallReachability;
-}
-
-/// Why `KinematicBackend` reads `NotMeasurable`, verbatim in every report it produces.
-pub const KINEMATIC_CANNOT_FALL: &str = "KinematicBackend resolves ground contact by lifting \
-     the whole body out of the plane and nothing in it rotates the free base, so neither of \
-     FallOptions' criteria is reachable (D9, PHY-4)";
-
-impl FallCapable for mocap_physics::KinematicBackend {
-    fn fall_reachability(&self) -> FallReachability {
-        FallReachability::Unreachable(KINEMATIC_CANNOT_FALL)
-    }
-}
 
 /// The fraction of frames a body counted as down, or the reason that fraction would be a
 /// structural zero.
@@ -196,7 +167,8 @@ pub struct Evaluator {
 
 impl Evaluator {
     /// `reachability` is the backend's own answer to whether a fall can happen
-    /// ([`FallCapable`]); it decides whether [`Evaluation::fall_rate`] is a number.
+    /// (`mocap_physics::PhysicsBackend::fall_reachability`); it decides whether
+    /// [`Evaluation::fall_rate`] is a number.
     pub fn new(ground_y: f32, fall: FallOptions, reachability: FallReachability) -> Evaluator {
         Evaluator {
             ground_y,
@@ -228,7 +200,9 @@ impl Evaluator {
     /// and a fall rate over such a clip would be a measurement of the clip's name rather than
     /// of the motion. On a [`Support::Grounded`](crate::obs::Support::Grounded) reference the
     /// frame is not counted as a fall; on anything else, including a flight phase, nothing
-    /// changed.
+    /// changed, and neither did a reference that states no support at all (`RL-13`): the fall
+    /// count is gated on a positive `Grounded` claim, exactly as the termination is, so the
+    /// two paths cannot come to different conclusions about a quiet clip either.
     ///
     /// Returns what it measured about this one frame, which is the per-frame debug view
     /// (`RL-7`): every number in a [`FrameMetrics`] is one this function already computed to
@@ -285,7 +259,9 @@ impl Evaluator {
             &self.weights,
         );
         self.energy += terms.energy;
-        if reference.support != crate::obs::Support::Grounded && fallen(body, state, &self.fall) {
+        if reference.support != Some(crate::obs::Support::Grounded)
+            && fallen(body, state, &self.fall)
+        {
             self.falls += 1;
         }
         FrameMetrics {
@@ -377,7 +353,7 @@ impl Controller for Policy<'_> {
 /// for. The reference each frame is judged against is the clean clip, never a corrupted one.
 ///
 /// Nothing is exported: see [`evaluate_exported`] for the run that can be looked at.
-pub fn evaluate<B: PhysicsBackend + FallCapable>(
+pub fn evaluate<B: PhysicsBackend>(
     env: &mut TrackingEnv<B>,
     controller: &mut dyn Controller,
     steps: usize,
@@ -404,7 +380,7 @@ pub fn evaluate<B: PhysicsBackend + FallCapable>(
 /// The debug records carry the **environment's own** reward terms, the ones the policy was
 /// judged by, including confidence weighting and the learned plausibility term — not a second
 /// measurement of the same quantities.
-pub fn evaluate_exported<B: PhysicsBackend + FallCapable>(
+pub fn evaluate_exported<B: PhysicsBackend>(
     env: &mut TrackingEnv<B>,
     controller: &mut dyn Controller,
     steps: usize,
@@ -476,7 +452,7 @@ pub fn evaluate_exported<B: PhysicsBackend + FallCapable>(
                         &both,
                         crate::episode::Reference::new(
                             &references[e],
-                            crate::obs::support(&env.clip().contacts_at(reference_frames[e])),
+                            env.clip().contacts_at(reference_frames[e]).support(),
                         ),
                         &actions[e * action_dim..(e + 1) * action_dim],
                     );
@@ -522,6 +498,29 @@ pub fn replay(body: &Body, clip: &Clip) -> Evaluation {
     replay_exported(body, clip, &ExportConfig::default(), &mut Discard)
 }
 
+/// What is planted on frame `i` of `clip`, for the measures a replay takes over a *pair* of
+/// frames — the foot skate above all.
+///
+/// The clip's own flags when it states them, and otherwise ([`crate::clips::ClipContacts`],
+/// `RL-13`) what the frame itself has on the floor: `crate::clips::planted_on_floor` over the
+/// pose, the same measured-rather-than-declared contact set `crate::clips::sit` records its own
+/// flags with, at the same millimetre tolerance.
+///
+/// **Why measure rather than report nothing.** A clip that states no contacts used to
+/// synthesise no contacts here, and [`mocap_physics::foot_skate`] over an empty contact set is
+/// `0.0` — so an unstated clip read as a clean bill of health on the one metric that is about
+/// contacts sliding, over a run in which nothing was ever measured. A replay is the one place
+/// the derivation is not a guess: the state **is** the clip, frame for frame, so what the pose
+/// has on the floor is a measurement of the very body the skate is measured on. The fall gate
+/// is not derived this way — see [`crate::episode::terminated`]: suspending a termination
+/// criterion needs a claim the clip actually made.
+fn planted(body: &Body, clip: &Clip, i: usize) -> [bool; crate::obs::CONTACTS] {
+    match clip.contacts_at(i).stated() {
+        Some(f) => f,
+        None => crate::clips::planted_on_floor(body, clip.pose(i), crate::clips::PLANTED_TOLERANCE),
+    }
+}
+
 /// As [`replay`], handing every frame to `sink` (`RL-7`).
 ///
 /// The controller-free path: there is no policy and no environment, so a record's `reward` is
@@ -543,7 +542,10 @@ pub fn replay_exported(
     // A replay has no backend: the state *is* the clip, so a clip whose pose satisfies
     // `fallen` reports a fall, and the rate is a measurement of the clip — except on a frame
     // the clip itself says is resting on something that is not a foot, where `fallen`'s two
-    // root criteria cannot tell a sit from a collapse (`RL-9`, `Evaluator::observe`).
+    // root criteria cannot tell a sit from a collapse (`RL-9`, `Evaluator::observe`). A clip
+    // that says nothing has made no such claim, so its frames are judged on the root as any
+    // other frame is, and a replay of a grounded clip that dropped its contacts reports a
+    // fall rate of one — a measurement of the silence, and the loud end of `RL-13`.
     let mut eval = Evaluator::new(fall.ground_y, fall, FallReachability::Reachable);
     let action = vec![0.0f32; 3 * body.joints.len()];
     let links = crate::obs::contact_links(body);
@@ -551,10 +553,11 @@ pub fn replay_exported(
         let previous = BodyState::from_pose(body, clip.pose(i - 1));
         let state = BodyState::from_pose(body, clip.pose(i));
         let mut contacts = Vec::new();
+        let (now, before) = (planted(body, clip, i), planted(body, clip, i - 1));
         for (k, link) in links.iter().enumerate() {
             if let Some(l) = *link
-                && clip.contacts_at(i)[k]
-                && clip.contacts_at(i - 1)[k]
+                && now[k]
+                && before[k]
             {
                 contacts.extend(mocap_physics::metrics::ground_contacts(
                     body,
@@ -569,7 +572,7 @@ pub fn replay_exported(
             &previous,
             &state,
             &contacts,
-            crate::episode::Reference::new(clip.pose(i), crate::obs::support(&clip.contacts_at(i))),
+            crate::episode::Reference::new(clip.pose(i), clip.contacts_at(i).support()),
             &action,
         );
         // Step `i - 1` of the export: a replay measures frame 1 onwards, because the first
@@ -604,7 +607,7 @@ pub fn replay_exported(
 /// The plausibility-versus-style curve: one [`Evaluation`] per style temperature.
 ///
 /// The environment's style is restored before returning, so a caller can keep using it.
-pub fn plausibility_vs_s<B: PhysicsBackend + FallCapable>(
+pub fn plausibility_vs_s<B: PhysicsBackend>(
     env: &mut TrackingEnv<B>,
     controller: &mut dyn Controller,
     steps: usize,
@@ -899,6 +902,129 @@ mod tests {
             )
             .is_measurable()
         );
+    }
+
+    /// `RL-11`/`PHY-9`: the declaration is the **backend's**, on
+    /// `mocap_physics::PhysicsBackend`, so a backend this crate has never heard of can be
+    /// handed to the harness — and one that declares nothing is reported as not having
+    /// answered rather than as a backend in which nothing fell. There is no local
+    /// `FallCapable` left to implement, which is what makes this backend evaluable at all.
+    #[test]
+    fn a_backend_that_declares_nothing_about_falls_is_evaluated_and_reports_no_rate() {
+        /// Delegates every method and overrides `fall_reachability` for none of them.
+        struct Undeclared(KinematicBackend);
+        impl PhysicsBackend for Undeclared {
+            type Error = mocap_physics::PhysicsError;
+            fn body(&self) -> &Body {
+                self.0.body()
+            }
+            fn envs(&self) -> usize {
+                self.0.envs()
+            }
+            fn reset(&mut self, env: usize, state: &BodyState) {
+                self.0.reset(env, state);
+            }
+            fn set_state(&mut self, env: usize, state: &BodyState) {
+                self.0.set_state(env, state);
+            }
+            fn state(&self, env: usize) -> &BodyState {
+                self.0.state(env)
+            }
+            fn step(
+                &mut self,
+                actions: &[mocap_physics::Action],
+                dt: f32,
+            ) -> Result<(), Self::Error> {
+                self.0.step(actions, dt)
+            }
+            fn contacts(&self, env: usize) -> &[ContactPoint] {
+                self.0.contacts(env)
+            }
+        }
+
+        let body = Body::canonical();
+        let clip = stand(&body, 40);
+        let backend = Undeclared(KinematicBackend::new(body, 1));
+        assert_eq!(
+            backend.fall_reachability(),
+            FallReachability::Unreachable(mocap_physics::UNDECLARED_FALL_REACHABILITY),
+            "the trait's default is the answer that cannot be mistaken for a measurement"
+        );
+        let cfg = TrackingEnvConfig {
+            window: 1,
+            termination: Termination {
+                max_steps: 60,
+                ..Termination::default()
+            },
+            ..TrackingEnvConfig::default()
+        };
+        let mut e = TrackingEnv::new(backend, clip, cfg).expect("a valid env");
+        let result = evaluate(&mut e, &mut Zero, 20);
+        assert!(!result.fall_rate.is_measurable(), "{}", result.fall_rate);
+        assert!(
+            result.fall_rate.to_string().contains("does not declare"),
+            "{}",
+            result.fall_rate
+        );
+        assert!(result.is_finite());
+    }
+
+    /// `RL-13`, the skate metric's half: a clip that states no contacts is measured against
+    /// the **floor** rather than against an empty contact set.
+    ///
+    /// The clip is `stand` slid 1 cm along +X per frame with both feet left on the floor, so
+    /// every frame plants the feet and the toes and every pair of frames slides a centimetre.
+    /// Stated, the replay reads 0.0100 m. Unstated it reads the same number bit-for-bit,
+    /// because `clips::planted_on_floor` recovers exactly the set the flags claimed; before
+    /// `RL-13` it read **0.0** — `foot_skate` over no contacts at all — which is a clean bill
+    /// of health on the one metric that is about contacts sliding.
+    #[test]
+    fn a_clip_that_states_no_contacts_has_its_skate_measured_against_the_floor() {
+        let body = Body::canonical();
+        let mut stated = stand(&body, 5);
+        stated.periodic = false;
+        for (i, f) in stated.frames.iter_mut().enumerate() {
+            f.root_position[0] += 0.01 * i as f32;
+        }
+        let mut unstated = stated.clone();
+        unstated.contacts.clear();
+        assert!(stated.states_contacts());
+        assert!(!unstated.states_contacts());
+        assert_eq!(
+            unstated.contacts_at(0),
+            crate::clips::ClipContacts::Unstated
+        );
+
+        let with = replay(&body, &stated);
+        let without = replay(&body, &unstated);
+        assert!(
+            (with.foot_skate - 0.01).abs() < 1e-6,
+            "the stated clip slides a centimetre a frame: {}",
+            with.foot_skate
+        );
+        assert_eq!(
+            without.foot_skate, with.foot_skate,
+            "the floor and the flags are the same contact set on this clip"
+        );
+        // What it used to answer: no contacts synthesised, so nothing measured, reported as a
+        // worst-case slide of nought.
+        let empty_contacts = {
+            let fall = FallOptions::default();
+            let mut eval = Evaluator::new(fall.ground_y, fall, FallReachability::Reachable);
+            let action = vec![0.0f32; 3 * body.joints.len()];
+            for i in 1..unstated.len() {
+                eval.observe(
+                    &body,
+                    &BodyState::from_pose(&body, unstated.pose(i - 1)),
+                    &BodyState::from_pose(&body, unstated.pose(i)),
+                    &[],
+                    crate::episode::Reference::new(unstated.pose(i), None),
+                    &action,
+                );
+            }
+            eval.finish().foot_skate
+        };
+        assert_eq!(empty_contacts, 0.0, "the zero RL-13 removed");
     }
 
     /// The default is not a zero. An `Evaluation` nothing has been folded into has measured

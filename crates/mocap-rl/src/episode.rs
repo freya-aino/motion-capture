@@ -80,21 +80,36 @@ impl Default for Termination {
 }
 
 /// The reference an episode is judged against on one step: the pose, and what the reference
-/// frame says is holding the body up.
+/// frame says is holding the body up — if it says anything.
 ///
 /// The support travels with the pose rather than beside it because the two are one statement
 /// about one frame, and because a caller that has no reference pose has no support claim
 /// either — which is exactly the case in which [`terminated`] applies the fall criterion
 /// unconditionally.
+///
+/// `support` is an `Option` because a clip need not state its contacts (`RL-13`,
+/// [`crate::clips::ClipContacts`]): `None` is *this frame does not say*, which is a different
+/// thing from `Some(Support::Flight)` — a frame that says nothing is planted. [`terminated`]
+/// treats only a positive [`Support::Grounded`] claim as grounds for suspending the fall
+/// criterion, so the two behave the same way here and for different reasons.
 #[derive(Clone, Copy, Debug)]
 pub struct Reference<'a> {
     pub pose: &'a mocap_core::pose::Pose,
-    pub support: Support,
+    /// What the reference frame plants, or `None` when it does not state its contacts.
+    pub support: Option<Support>,
 }
 
 impl<'a> Reference<'a> {
-    pub fn new(pose: &'a mocap_core::pose::Pose, support: Support) -> Reference<'a> {
+    pub fn new(pose: &'a mocap_core::pose::Pose, support: Option<Support>) -> Reference<'a> {
         Reference { pose, support }
+    }
+
+    /// A reference whose frame states `support`.
+    pub fn stated(pose: &'a mocap_core::pose::Pose, support: Support) -> Reference<'a> {
+        Reference {
+            pose,
+            support: Some(support),
+        }
     }
 
     /// A reference whose own contact set is the feet: every frame of every clip in
@@ -103,7 +118,7 @@ impl<'a> Reference<'a> {
     pub fn on_feet(pose: &'a mocap_core::pose::Pose) -> Reference<'a> {
         Reference {
             pose,
-            support: Support::Feet,
+            support: Some(Support::Feet),
         }
     }
 }
@@ -124,6 +139,15 @@ impl<'a> Reference<'a> {
 /// episode ends on tracking error instead — which still fires, because a body that has
 /// collapsed away from a sit has lost the sit's rotations and root. On every other reference,
 /// including a flight phase, nothing about the criterion changed.
+///
+/// **A reference that does not state its support does not suspend it** (`RL-13`). Suspending
+/// the fall criterion needs a positive claim — *this frame rests on something that is not a
+/// foot* — and a clip that states no contacts at all has made no such claim; a silence is not
+/// a claim, and reading one as a flight phase was the defect. So a `None` support is judged
+/// exactly as a frame on its feet is, which is the behaviour from before `RL-9` and the safe
+/// direction: an episode that should have been suspended ends early and visibly as a
+/// [`TerminationReason::Fall`], rather than a collapse being trained on because the reference
+/// happened to be quiet.
 pub fn terminated(
     body: &Body,
     state: &BodyState,
@@ -135,7 +159,7 @@ pub fn terminated(
         return Some(TerminationReason::NotFinite);
     }
     let grounded_on_purpose =
-        reference.is_some_and(|r| r.support == Support::Grounded) && t.ground_suspends_fall;
+        reference.is_some_and(|r| r.support == Some(Support::Grounded)) && t.ground_suspends_fall;
     if !grounded_on_purpose && fallen(body, state, &t.fall) {
         return Some(TerminationReason::Fall);
     }
@@ -412,7 +436,7 @@ mod tests {
                 terminated(
                     &body,
                     &state,
-                    Some(Reference::new(&pose, Support::Grounded)),
+                    Some(Reference::stated(&pose, Support::Grounded)),
                     0,
                     &t
                 ),
@@ -435,7 +459,7 @@ mod tests {
                 terminated(
                     &body,
                     &state,
-                    Some(Reference::new(&pose, Support::Grounded)),
+                    Some(Reference::stated(&pose, Support::Grounded)),
                     0,
                     &strict
                 ),
@@ -452,7 +476,7 @@ mod tests {
             terminated(
                 &body,
                 &up,
-                Some(Reference::new(sit.pose(0), Support::Grounded)),
+                Some(Reference::stated(sit.pose(0), Support::Grounded)),
                 0,
                 &t
             ),
@@ -466,11 +490,62 @@ mod tests {
             terminated(
                 &body,
                 &down,
-                Some(Reference::new(&standing, Support::Flight)),
+                Some(Reference::stated(&standing, Support::Flight)),
                 0,
                 &t
             ),
             Some(TerminationReason::Fall)
+        );
+    }
+
+    /// `RL-13`, the fall guard's half: a reference that states **no** support does not
+    /// suspend the fall criterion, because suspending it needs a positive claim.
+    ///
+    /// The pose is the same sit the test above guards: `fallen` says yes on it, a stated
+    /// `Grounded` reference makes that not a termination, and a reference that says nothing
+    /// at all is a `Fall` — the behaviour from before `RL-9` and the safe direction. A clip
+    /// that came from a Take and carries no contacts therefore ends its episodes early and
+    /// visibly instead of training a policy on a collapse it read as a flight phase.
+    #[test]
+    fn a_reference_that_states_no_support_does_not_suspend_the_fall_criterion() {
+        let body = Body::canonical();
+        let t = Termination::default();
+        let sit = crate::clips::sit(&body, 1, crate::clips::MIN_SIT_FLEXION);
+        let pose = sit.pose(0).clone();
+        let state = BodyState::from_pose(&body, &pose);
+        assert!(mocap_physics::fallen(&body, &state, &t.fall));
+
+        // The clip itself, with its contacts dropped: what a Take-derived sit looks like.
+        let mut quiet = sit.clone();
+        quiet.contacts.clear();
+        assert_eq!(quiet.contacts_at(0).support(), None);
+        assert_eq!(
+            terminated(
+                &body,
+                &state,
+                Some(Reference::new(&pose, quiet.contacts_at(0).support())),
+                0,
+                &t
+            ),
+            Some(TerminationReason::Fall),
+            "a silence is not a claim to be resting on the floor"
+        );
+        // The same frame, stated, is not a termination — so the guard is reading the claim and
+        // not the pose.
+        assert_eq!(
+            terminated(
+                &body,
+                &state,
+                Some(Reference::new(&pose, sit.contacts_at(0).support())),
+                0,
+                &t
+            ),
+            None
+        );
+        assert_eq!(
+            sit.contacts_at(0).support(),
+            Some(Support::Grounded),
+            "the stated set is what suspends it"
         );
     }
 
