@@ -564,23 +564,32 @@ is a different map on a different topology: in `coco_wholebody133` both hands ar
 `left_hand_*`/`right_hand_*`, the flip really exchanges two 21-point blocks, that falls out of
 the name derivation, and a test asserts it is not the identity.
 
-## Why this is a README and not a SPEC
+## Missing work
 
-Every crate here documents itself in exactly one file. While work is outstanding that file is
-`SPEC.md` and carries the missing-work registry the
-[integration plan](../../docs/integration-plan.md) orders. This crate's registry is empty — the
-last entry in it was the `DescribeRig` addition the daemon half of `CORE-8` turned up, which
-landed as `CORE-11` — so the document stopped being a contract about work still to do and became
-a description of what is here. `tools/check_docs.py` enforces that a crate has one or the other
-and never both.
+Ordering, dependencies and gates: [integration plan](../../docs/integration-plan.md). An item is
+done when its acceptance criterion is asserted by a test, not when the code exists.
 
-**An empty registry here does not mean the protocol does everything it describes.** `CORE-6`,
+**This file was a `README.md` for part of one day, and the round trip is the convention working
+rather than churn.** A crate documents itself in exactly one file: `SPEC.md` while work is
+outstanding, `README.md` once the registry empties, because at that point the document stops
+being a contract about work still to do. This crate's registry did empty when `CORE-11` landed
+the `DescribeRig` addition that the daemon half of `CORE-8` turned up, and the spec became a
+README the same day. `ADD-2` then went looking for a proportion fit and found that
+`RigDescription` carries **no geometry** — so there is outstanding work here again, and the name
+follows the state back. If that round trip ever becomes frequent rather than notable, the rule to
+change is the one in `tools/check_docs.py`, not the name of this file.
+
+**An empty registry here never meant the protocol does everything it describes.** `CORE-6`,
 `CORE-7`, `CORE-8`, `CORE-10` and `CORE-11` are each a type and a test in this crate, and for
 several of them the work that makes the field *do* something lives in another crate — see "What
-still does not happen" above, which is the honest list and stays in the README for exactly that
-reason. Those remainders are filed in the registries of the crates that owe them, not here,
-because this crate has already done its part: the field exists, it travels, and a consumer that
-ignores it is the one in deficit.
+still does not happen" above, which is the honest list. Those remainders are filed in the
+registries of the crates that owe them, not here, because this crate has done its part: the field
+exists, it travels, and a consumer that ignores it is the one in deficit. `CORE-12` is different:
+it is a field this crate does **not** have.
+
+| Id | What is missing | Acceptance criterion | Depends on | Phase |
+| --- | --- | --- | --- | --- |
+| `CORE-12` | **`Reply::Rig` carries no geometry, so no client can fit anything to the rig it describes.** `RigDescription` is `skeleton_id`, a `{name, group}` per joint and `face_set`; `RigJoint` has no position, no length and no parent index. Found by `ADD-2`, whose proportion fit needs the Canonical Rig's rest measurements and cannot get them: the Blender addon can measure the *character* (`armature.data.bones` carries head, tail and length) but has nothing to fit it *to*, and the alternative of shipping a copy of `rest_pose.toml` in the extension was rejected because a session's character may be 53 joints or its own (`CORE-10`, `RIG-5`), so a shipped 55-joint rest would be wrong for exactly the characters a fit exists for — and it would re-create the mirror `ADD-8` deleted. The same absence blocks anything else that needs to reason about the described rig's shape rather than its names. | A position per `RigJoint`, additive and `#[serde(default)]` so an older client ignores it and an older daemon's answer still decodes, asserted over the wire on both the 55-joint and the 53-joint toe-less profile; and a client fits a character to it (`ADD-2`). | — | P3 |
 
 ## Open questions
 None. The three that stood here since the founding are answered in the body above: the wire

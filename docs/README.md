@@ -30,7 +30,7 @@ stopped being a contract about work still to do. `tools/check_docs.py` refuses b
 | --- | --- |
 | [vision survey](research/vision-survey.md) | CNN and transformer backbones, segmentation, whole-body keypoints and SMPL-X heads: what exists, what we use per mode |
 | [retargeting survey](research/retargeting-survey.md) | Learned retargeting methods and the conclusions drawn |
-| [mocap-core](../crates/mocap-core/README.md) | Perception Stream: contract between extraction and mapper |
+| [mocap-core](../crates/mocap-core/SPEC.md) | Perception Stream: contract between extraction and mapper |
 | [mocap-vision](../crates/mocap-vision/SPEC.md) | Hierarchical extraction and multi-camera fusion |
 | [mocap-burn](../crates/mocap-burn/SPEC.md) | Burn/wgpu stack, backbones, heads, losses, legacy quirks |
 | [mocap-nn](../crates/mocap-nn/README.md) | The tensor-framework seam: the only crate besides `mocap-burn` that may name `burn` |

@@ -1,4 +1,4 @@
-//! The Perception Stream: the contract between extraction and the mapper (see README.md).
+//! The Perception Stream: the contract between extraction and the mapper (see SPEC.md).
 //!
 //! Every field added after a schema release must carry `#[serde(default)]` so older data
 //! still decodes (minor bump); unknown fields from newer producers are ignored on decode.
@@ -129,7 +129,7 @@ pub struct Hands {
 }
 
 /// Inline budget for one subject's latents in one frame, in `f32` values summed over its
-/// [`LatentVector`]s (see README.md, "Latents"). Enforced by [`crate::validate::validate_frame`]:
+/// [`LatentVector`]s (see SPEC.md, "Latents"). Enforced by [`crate::validate::validate_frame`]:
 /// a subject over budget makes the frame invalid, it is not truncated.
 ///
 /// The budget is per *subject*, not per frame: a frame with three people legitimately carries
@@ -310,7 +310,7 @@ impl Frame {
     /// Every camera this frame references, from its sources and from the [`Space::Image`]
     /// observations, in sorted order.
     ///
-    /// These are *names*, not geometry: a frame never carries a calibration payload (README.md,
+    /// These are *names*, not geometry: a frame never carries a calibration payload (SPEC.md,
     /// "Calibration is referenced, not embedded"). Each one resolves against the session's
     /// [`crate::calibration::Calibration`], which arrives out of band — pushed by the client
     /// (`protocol::ClientMessage::PushCalibration`) or read from a Take header.

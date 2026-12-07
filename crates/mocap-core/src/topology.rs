@@ -1,4 +1,4 @@
-//! Named topologies referenced by `skeleton_id`, `landmark_set` and `blendshape_set` (see README.md).
+//! Named topologies referenced by `skeleton_id`, `landmark_set` and `blendshape_set` (see SPEC.md).
 //!
 //! Joint ids in the stream are indices into these name lists. New topologies are additive;
 //! an existing list never changes order (that would be a schema major bump).

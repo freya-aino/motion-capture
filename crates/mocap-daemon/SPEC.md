@@ -4,7 +4,7 @@ Status: implemented (CPU reference pipeline) · Owner: freya · Last revised: 20
 
 One Rust process owning GPU contexts, models and simulation, serving a local socket (Unix domain socket / named pipe, TCP loopback option).
 
-- Protocol: Perception Stream messages ([mocap-core](../mocap-core/README.md)) plus a control API: sessions, config, start/stop capture, recording, take loading, style (`s`, text, camera), retarget and bake requests, shutdown. Handshake exchanges schema versions and capabilities; incompatible majors are refused.
+- Protocol: Perception Stream messages ([mocap-core](../mocap-core/SPEC.md)) plus a control API: sessions, config, start/stop capture, recording, take loading, style (`s`, text, camera), retarget and bake requests, shutdown. Handshake exchanges schema versions and capabilities; incompatible majors are refused.
 - Pipelines run as tasks connected by bounded channels: `capture → extraction → (record) → mapper → retarget → client`. Back-pressure: drop oldest in Live mode, block in Transfer mode.
 - Extraction and the policy may share one wgpu device through a single submission queue owned by the daemon.
 - Client: [Blender addon](../../addons/blender/SPEC.md). Process model details: [architecture](../../docs/architecture.md).
@@ -514,7 +514,7 @@ by `Session` and already keyed by `camera_id`. `camera::CameraTable` is that tab
 staging geometry, rebuilt whole whenever a calibration arrives (`Mapper::set_calibration`, called
 in input order with the frames, so a frame is staged against the cameras known when it arrived).
 This was chosen over widening the protocol because it needs no change to
-[mocap-core](../mocap-core/README.md) at all, and because the session had a client-populated camera
+[mocap-core](../mocap-core/SPEC.md) at all, and because the session had a client-populated camera
 table already; what it does **not** reach is a camera that exists only in the client's scene, which
 is the remainder recorded as `DMN-6` below.
 

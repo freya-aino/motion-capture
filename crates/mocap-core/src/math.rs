@@ -1,6 +1,6 @@
 //! Quaternion, dual-quaternion and rigid-transform maths.
 //!
-//! Convention: `[x, y, z, w]` quaternions, right-handed, Y-up, metres (see README.md).
+//! Convention: `[x, y, z, w]` quaternions, right-handed, Y-up, metres (see SPEC.md).
 //! Everything here is allocation-free so it can run on the Live hot path.
 
 use serde::{Deserialize, Serialize};

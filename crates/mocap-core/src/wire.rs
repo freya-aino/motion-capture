@@ -1,4 +1,4 @@
-//! Binary encoding shared by the socket protocol and Take files (see README.md, "Wire and file formats").
+//! Binary encoding shared by the socket protocol and Take files (see SPEC.md, "Wire and file formats").
 //!
 //! Encoding: CBOR (RFC 8949) via serde. It is self-describing, so minor-version fields that a
 //! reader does not know are skipped, and the Blender addon can decode it in pure Python without

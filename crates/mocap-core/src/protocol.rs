@@ -23,7 +23,7 @@ pub const PROTOCOL_VERSION: (u16, u16) = crate::stream::SCHEMA_VERSION;
 ///
 /// An additive *field* is ignorable by an older peer, so no capability is needed for one; an
 /// additive *command* is not, because an older daemon's `Command` cannot decode a variant it has
-/// never heard of (README.md, "Versioning"). A client therefore looks for the name in
+/// never heard of (SPEC.md, "Versioning"). A client therefore looks for the name in
 /// [`ServerMessage::Welcome`]'s `capabilities` before sending the command, and the names are
 /// published here so the two sides spell them identically.
 pub mod capability {
@@ -102,7 +102,7 @@ impl RefusalKind {
 /// Hand-written so an unknown cause becomes [`RefusalKind::Other`] instead of a decode error:
 /// serde's `#[serde(other)]` covers only internally tagged enums, and a derived impl rejects any
 /// variant it does not know — which would make every later cause a breaking change for older
-/// clients, the opposite of what the minor-version rule promises (README.md, "Versioning").
+/// clients, the opposite of what the minor-version rule promises (SPEC.md, "Versioning").
 impl<'de> Deserialize<'de> for RefusalKind {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Kind;
@@ -316,7 +316,7 @@ pub struct SessionOptions {
 }
 
 /// Geometry of the camera a style is staged for, in **this crate's conventions**: right-handed,
-/// Y-up, metres (README.md, "Conventions"). A client whose scene is Z-up converts before sending,
+/// Y-up, metres (SPEC.md, "Conventions"). A client whose scene is Z-up converts before sending,
 /// the way the Blender addon's `convert` already converts poses.
 ///
 /// Why the geometry travels with the style rather than in a camera registry: a registry would be

@@ -19,7 +19,7 @@ Every character in this system is built on the same baseline: **Blender's bundle
 - A **bone-name map** from the pinned baseline version to the Canonical Rig ships in the repo and is verified by a test that loads the baseline and checks every canonical bone resolves.
 
 ## Skeleton
-Humanoid, **55 deform bones** (plus the system bones below), rest pose the **Rigify human meta-rig pose as loaded** (an A-pose; the arm angle and finger curl are taken from it, not invented), Y-up, metres, `[x,y,z,w]` quaternions (conventions of [mocap-core](../mocap-core/README.md)). The bone set is chosen to map one-to-one onto engine humanoid avatars (e.g. Unity Humanoid) and common retarget tools.
+Humanoid, **55 deform bones** (plus the system bones below), rest pose the **Rigify human meta-rig pose as loaded** (an A-pose; the arm angle and finger curl are taken from it, not invented), Y-up, metres, `[x,y,z,w]` quaternions (conventions of [mocap-core](../mocap-core/SPEC.md)). The bone set is chosen to map one-to-one onto engine humanoid avatars (e.g. Unity Humanoid) and common retarget tools.
 
 | Group | Bones |
 | --- | --- |

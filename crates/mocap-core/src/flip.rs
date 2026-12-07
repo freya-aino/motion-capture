@@ -1,5 +1,5 @@
 //! Keypoint left/right **flip index maps**: for each topology, the permutation that takes a
-//! point's index to the index of its mirror image (README.md "Keypoint flip maps").
+//! point's index to the index of its mirror image (SPEC.md "Keypoint flip maps").
 //!
 //! A horizontal flip is two separate operations and only one of them is here. Reflecting the
 //! *coordinates* (`x -> width - 1 - x`) depends on the image and belongs to whatever does the

@@ -1,4 +1,4 @@
-//! Range and sanity checks for Perception Stream frames (see README.md, "Validation").
+//! Range and sanity checks for Perception Stream frames (see SPEC.md, "Validation").
 //!
 //! Runs in debug builds and on file load: confidences in `[0, 1]`, unit quaternions, finite
 //! values, monotonic timestamps, and ids that resolve against [`crate::topology`].
@@ -253,7 +253,7 @@ fn subject(s: &Subject) -> Result<(), ValidationError> {
     for l in &s.latents {
         finite(&format!("{id} latent {}", l.name), &l.values)?;
     }
-    // Latents ride inline (README.md, "Latents"), so the budget is what keeps a wide low-rate
+    // Latents ride inline (SPEC.md, "Latents"), so the budget is what keeps a wide low-rate
     // code from inflating every frame. Over budget the frame is refused, never truncated:
     // a silently shortened latent decodes into a vector of the wrong width.
     let values = s.latent_values();

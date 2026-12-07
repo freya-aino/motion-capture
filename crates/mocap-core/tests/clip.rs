@@ -1,6 +1,6 @@
 //! Direct tests for `src/clip.rs`: the curve vocabulary and the reduction tolerances that moved
 //! here from `mocap-retarget` so that `protocol::Command::Bake` and `protocol::Event::BakeKeys`
-//! can name them (README.md, "A bake can ask for reduced keys").
+//! can name them (SPEC.md, "A bake can ask for reduced keys").
 //!
 //! What is asserted here is only what the *move* put at risk: that the two types have the same
 //! values and the same tolerance mapping they had in the retargeter, and that they survive the

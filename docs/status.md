@@ -21,7 +21,7 @@ crate, summed over a crate's test binaries, CPU only, default features).
 
 | Component | Tests | State | What blocks further progress |
 | --- | --- | --- | --- |
-| `mocap-core` | 232 | Implemented; **documented as [README](../crates/mocap-core/README.md), its registry empty**. Perception Stream types, math, topologies, wire framing, protocol. | All of this crate's founding questions are now decided and tested: CBOR (`CORE-2`), `RefusalKind` (`CORE-1`), the contact band (`CORE-3`), flip maps (`CORE-9`), latents inline under a budget (`CORE-4`) and calibration by reference (`CORE-5`). What remains are three additions consumers asked for: `CORE-6`, `CORE-7`, `CORE-8`. |
+| `mocap-core` | 232 | Implemented. `CORE-1`…`CORE-11` all landed; `ADD-2` then found that `Reply::Rig` carries no geometry, filed as `CORE-12`, so this crate has outstanding work again and its doc is a SPEC again. Perception Stream types, math, topologies, wire framing, protocol. | All of this crate's founding questions are now decided and tested: CBOR (`CORE-2`), `RefusalKind` (`CORE-1`), the contact band (`CORE-3`), flip maps (`CORE-9`), latents inline under a budget (`CORE-4`) and calibration by reference (`CORE-5`). What remains are three additions consumers asked for: `CORE-6`, `CORE-7`, `CORE-8`. |
 | `mocap-rig` | 123 | Implemented. 55 deform + 27 system bones, FK, limits, analytic and whole-body IK, canonical solve. | Three defects in [open-questions](open-questions.md): the foot-lock release gate, `limits::compose`/`decompose` outside the π-ball, and the Transfer/Live contact-threshold disagreement. No real motion has been solved through it. |
 | `mocap-physics` | 97 | Implemented. Body description as data, `PhysicsBackend` trait, kinematic backend, metrics. | The Rapier backend is unwritten (`PHY-4`), so there is **no dynamics solver**: no articulated-body inertia, no constraint solve, no solved contact forces. `PHY-1` fixed the grounding (the foot and toe **boxes** — not a capsule radius, as D1 said) and `PHY-3` added the self-penetration metric; `PHY-2` then measured D2 to be a **rig-limits** question (hip adduction is a free-leg range), carried by `RIG-8`. |
 | `mocap-rl` | 157 | Implemented, unvalidated. Observation/action layouts, reward, episodes, `TrackingEnv`, PPO, checkpoints, evaluation harness. | No mocap corpus and no GPU, so no trained policy. No dynamics backend, so `fall_rate` is structurally unreachable and no number here is a dynamics result. Noise profiles are read in radians against a metres-valued format. |
@@ -38,9 +38,13 @@ crate, summed over a crate's test binaries, CPU only, default features).
 
 Workspace total: **1816** Rust tests (1176 when the integration plan was written), all passing,
 three ignored. Verified by a full `cargo test --workspace --no-fail-fast` run on 2026-12-07, exit 0,
-alongside **324** Python tests for the Blender addon (`python3 addons/blender/tests/run_tests.py`,
-5 skipped). That Python suite now costs 94 s, up from 34 s: about 45 s of it is `ADD-3`'s
-end-to-end bake, which is a real 70-frame solve through a real `mocap serve` in a debug build. Per-crate counts in the table above are that run's own figures, attributed by package,
+alongside **373** Python tests for the Blender addon (`python3 addons/blender/tests/run_tests.py`,
+6 skipped — all six are the meta-tests that assert a skip is explained, so everything else ran).
+That Python suite now costs 114 s, up from 34 s, and the increase is almost entirely real work
+rather than overhead: about 45 s is `ADD-3`'s end-to-end bake of a 70-frame take, and ~14 s is
+`ADD-1`'s real daemon inside Blender. The daemon solves a whole take before sending a frame, at
+~0.9 s a frame, which is why `ADD-1`'s take is twelve frames: the reduction ratio is 34.5% at
+twelve against 34.1% at seventy-one, so the full clip is baked where no Blender is paid for. Per-crate counts in the table above are that run's own figures, attributed by package,
 and two of them were cross-checked against a separate `cargo test -p <crate>`: `mocap-core` 232 and
 `mocap-daemon` 195 agree.
 
@@ -51,7 +55,7 @@ One item each: the next thing to build, by the ordering in the [integration plan
 
 | Component | Next item | Phase |
 | --- | --- | --- |
-| `mocap-core` | ✅ every item done (`CORE-1`…`CORE-11`) — 232 tests, and the spec is now a [README](../crates/mocap-core/README.md). `CORE-6`'s client half is still absent (`ADD-2`); the rig description is now read by a client (`ADD-8`, `ADD-9`), though the addon's UI still maps bones against the canonical name list | P3 |
+| `mocap-core` | ✅ `CORE-1`…`CORE-11` landed — 232 tests · `CORE-12` (rest geometry in `Reply::Rig`, found by `ADD-2`'s blocked proportion fit) is the one open item, and nothing blocks it. `CORE-6`'s client half is still absent (`ADD-2`); the rig description is now read by a client (`ADD-8`, `ADD-9`), though the addon's UI still maps bones against the canonical name list | P3 |
 | `mocap-rig` | ✅ `RIG-1`…`RIG-5`, `RIG-7`, `RIG-8`, `RIG-9` landed — 123 tests. **Every item in this crate is done** except `RIG-6` (finger synergy), which needs hand data | P4 |
 | `mocap-physics` | ✅ `PHY-1`, `PHY-2`, `PHY-3`, `PHY-5`, `PHY-8` landed; D2 settled by `RIG-8` — 97 tests · `PHY-4` waits on the solver, `PHY-9` on `PHY-4`, `PHY-10` on the de Leva paper, `PHY-6` on meshes | P1, P4 |
 | `mocap-rl` | ✅ `RL-1`, `RL-2`, `RL-4`, `RL-5`, `RL-6`, `RL-8`, `RL-9`, `RL-10`, `RL-13` landed · **every non-gated item in this crate is done** — 157 tests · `RL-3`/`RL-11` need the solver, `RL-12` a generator a crawl can use | P3, P4 |
@@ -59,7 +63,7 @@ One item each: the next thing to build, by the ordering in the [integration plan
 | `mocap-retarget` | ✅ `RET-1`, `RET-2`, `RET-3`, `RET-6`, `RET-7` landed — 155 tests · `RET-2`'s ground half measured 1.17e-7 m and its self half is closed as unreachable · only `RET-4` (data) and `RET-5` (a licence answer) remain | P2, P4 |
 | `mocap-io` | ✅ `IO-1`, `IO-2`, `IO-5` landed — 35 tests · `IO-3`/`IO-4` gated on the engine decision, `IO-6` (import an armature) is the one that bounds everything else | P2, P4 |
 | `mocap-cli` | ✅ `CLI-1`, `CLI-3`…`CLI-6`, `CLI-8`, `CLI-9` landed — 104 tests. `mocap serve` exists, the Live gate is assembled, all nine clips are reachable and an int8 export must name its calibration set · `CLI-7` needs a signal dependency, `CLI-2` a real probe | P3, P4 |
-| Blender addon | ✅ `ADD-3`…`ADD-5`, `ADD-7`, `ADD-8`, `ADD-9` landed — **324** Python tests, run against the real `mocap serve` · a bake now keys `reduce`'s own key set (34.1% of dense on a real take) and bone matching follows a described rig · what is left: `ADD-1` (a real daemon inside the Blender session), `ADD-2` (proportion fit, the channel declaration, the overlays), `ADD-10` (the UI's own joint list), and `ADD-6`, which is a decision | P2, P3 |
+| Blender addon | ✅ `ADD-1`, `ADD-3`…`ADD-5`, `ADD-7`, `ADD-8`, `ADD-9` landed — **373** Python tests · a real `mocap serve` now runs *inside* `blender -b` and bakes a real take into `reduce`'s own key set, bone matching follows a described rig, declared deformation channels drive bone scale, and two of the three overlays draw · what is left is mostly **not effort**: `ADD-2` needs `CORE-12`'s rest geometry and a body-state stream, `ADD-10` and `ADD-6` need a decision about which bones a Rigify rig should drive, and `ADD-11` (the scene camera as `Style::view`) is the one implementable item | P3, P4 |
 | `mocap-daemon` | ✅ `DMN-1`…`DMN-14`, `DMN-16`, `DMN-17`, `DMN-18` landed, plus `ADD-3`'s reduced bake and the `bake_reduce` capability — **199 tests**, and the job fixtures no longer have a wall clock to lose · `DMN-15` is unblocked by `DMN-17` and is now a judgement, `DMN-6` needs a client, `DMN-3` is a decision | P3, P4 |
 | `mocap-burn` | ✅ `BURN-1` (weights **and** activations), `BURN-2`, `BURN-9` landed — 73 tests · `BURN-5` (the M2 heads) is the next CPU-writable item · `BURN-3`/`BURN-4`/`BURN-6`/`BURN-7` need a PyTorch env, a device or an int8 kernel | P3, P4 |
 | `mocap-nn` | ✅ `NN-1`, `NN-2` landed, plus the supervised regression step `RL-10` needed and `BURN-1`'s activation site hooks — 85 tests. **Every item in this crate is done**, and the spec is now a [README](../crates/mocap-nn/README.md) | P3 |
