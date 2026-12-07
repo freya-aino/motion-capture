@@ -24,9 +24,17 @@ python3 addons/blender/tests/run_tests.py test_client.Handshake
 The runner puts `addons/blender` (for `mocap_blender`), `tests` (for the mock daemon) and
 `tests/stubs` (for the `bpy` stand-in) on `sys.path`.
 
-`tests/test_headless_blender.py` holds the SPEC's scripted `blender -b` session. It **skips**
-unless a Blender satisfying `blender_manifest.toml`'s `blender_version_min` is available along
-with `MOCAP_DAEMON_BIN` and `MOCAP_TEST_TAKE`; the skip prints its reason.
+Two of the tests want a real Blender rather than the `bpy` stub, and find it the way
+`crates/mocap-io/tests/blender_gltf.rs` does: `MOCAP_BLENDER` names a specific binary,
+`MOCAP_BLENDER=skip` disables them, and an absent Blender **skips with a printed reason** so CI
+without Blender stays green (`tests/blender_env.py`).
+
+| Test | What it needs Blender for |
+| --- | --- |
+| `test_headless_blender.py` | The SPEC's scripted `blender -b` session: registers the addon, replays a take fixture through the in-process mock daemon and asserts the poses that land on a real Rigify meta-rig and the Actions, layer partition, shape-key keys and confidence channel a bake writes. Skips as well when the installed Blender is older than `blender_manifest.toml`'s `blender_version_min`. |
+| `test_rig_baseline.py` | Re-runs `tools/extract_rigify_rest.py` and compares it with the shipped `crates/mocap-rig/data/` baseline, bone by bone. This is the measurement the version pin rests on; it costs a `rigify_generate`, so it is the slow test here. |
+| `test_headless_ui.py` | The UI session: registers the addon, runs **every operator** on its refusal and its success path, and calls **every panel's `draw`** with a recording layout checked against real RNA. `MOCAP_OT_stream`'s modal path and Blender's layout engine stay uncovered -- see `SPEC.md`, "The UI, and what a headless run cannot see". |
+| `test_packaging.py` | Builds the extension zip, has Blender validate it, installs it into a throwaway `BLENDER_USER_RESOURCES` directory and checks that it came up enabled, with its operators, its scene properties and its preferences. |
 
 ## Layout
 
@@ -38,8 +46,23 @@ with `MOCAP_DAEMON_BIN` and `MOCAP_TEST_TAKE`; the skip prints its reason.
 | `client.py` | no | Socket transport, handshake, worker thread, queue |
 | `convert.py` | no | The single home of the Y-up/Z-up and unit conversion |
 | `faceit.py` | no | ARKit-52 / Faceit shape-key name matching |
+| `clip.py` | no | The curve set and the four-layer partition, mirroring `mocap-retarget`'s `clip.rs` |
+| `rigmap.py` | no | Canonical-joint / bone name matching for non-baseline rigs, and the conformance report |
+| `calibration.py` | no | The capture system's calibration file, validated, as `PushCalibration` carries it |
+| `daemon.py` | no | Launching the daemon as a subprocess: bounded waits, failures as messages |
 | `runtime.py` | no | Process-wide connection state and the main-thread pump |
-| `ui/` | yes | Properties, operators and the SPEC's eleven panels |
+| `ui/` | yes | Properties, preferences, operators and the SPEC's eleven panels plus the conformance report |
+| `ui/bake.py` | yes | The bake writer: one Action per layer, each on its own NLA track |
 
 `mocap_blender/__init__.py` imports `ui` only inside `register()`, so every other module is
 importable — and testable — without Blender.
+
+## Building the extension
+
+```
+python3 addons/blender/tools/build_extension.py --output-dir addons/blender/dist --validate
+```
+
+Plain CPython; `--validate` is the only part that needs Blender. The manifest's version is the
+protocol version it speaks (`<protocol major>.<protocol minor>.<addon revision>`), and the build
+refuses to run when the two disagree — see `SPEC.md`, "Packaging and install".

@@ -13,6 +13,10 @@ Layout
 * `client`   -- socket transport, handshake, worker thread and queue
 * `convert`  -- the single home of the Y-up/Z-up and unit conversion
 * `faceit`   -- ARKit-52 / Faceit shape-key name matching
+* `clip`     -- the clip curve set and the four-layer partition, mirroring `mocap-retarget`
+* `rigmap`   -- Canonical Rig joint / armature bone name matching, and the conformance report
+* `calibration` -- the capture system's calibration file, as `PushCalibration` carries it
+* `daemon`   -- launching the daemon as a subprocess, with bounded waits
 * `runtime`  -- the process-wide connection state the UI reads
 
 `bpy`-dependent: the `ui` subpackage, imported lazily from `register()` so the modules above can
@@ -46,4 +50,7 @@ def unregister() -> None:
     _registered = None
     from .runtime import runtime
 
+    # A daemon this addon started must not outlive it; `stop_daemon` disconnects first, and
+    # does nothing when the connection was to a daemon somebody else started.
+    runtime.stop_daemon()
     runtime.disconnect()

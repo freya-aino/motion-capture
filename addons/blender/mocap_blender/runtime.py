@@ -11,6 +11,7 @@ import threading
 from typing import Any
 
 from . import client as client_mod
+from . import daemon as daemon_mod
 from . import protocol
 
 __all__ = ["Runtime", "runtime"]
@@ -25,12 +26,63 @@ class Runtime:
         self.session: int | None = None
         self.job: int | None = None
         self.cancel: client_mod.CancelToken | None = None
+        #: The bake in flight, if any: an opaque writer with `.key(frame)` and `.finish()`.
+        #: Opaque exactly as `apply_pose` is, so this module stays importable without `bpy`.
+        self.bake: Any = None
+        #: The last finished writer, for the Bake panel's report and the bake test.
+        self.last_bake: Any = None
         #: Latest `GovernorStatus` payload, for the Live capture panel's indicators.
         self.governor: dict[str, Any] | None = None
         #: Latest `Event::Progress` as `(done, total)`, for Transfer and Bake.
         self.progress: tuple[int, int] | None = None
+        #: The daemon this addon launched, if any. A daemon it merely attached to is never
+        #: here, so `stop_daemon` can only ever stop one the addon started itself.
+        self.daemon: daemon_mod.DaemonProcess | None = None
+        #: The calibration last pushed, as `calibration.parse` returned it, for the UI to show.
+        self.calibration: dict | None = None
         self.last_error: str | None = None
         self.messages_seen = 0
+
+    # -- the daemon process -----------------------------------------------------------
+
+    def launch_daemon(
+        self,
+        path: str,
+        socket_path: str | None = None,
+        args=(),
+        ready=None,
+        timeout: float = daemon_mod.DEFAULT_TIMEOUT,
+    ) -> daemon_mod.DaemonProcess:
+        """Start a daemon and keep the handle. Raises `daemon.LaunchError` with a reason.
+
+        Bounded: it returns once the daemon is listening, and raises otherwise -- the UI must
+        never be left waiting on a daemon that is not coming (see `daemon`).
+        """
+        if self.daemon is not None and self.daemon.running:
+            raise daemon_mod.LaunchError(
+                f"a daemon this addon started is already running (pid {self.daemon.pid})"
+            )
+        process = daemon_mod.launch(
+            path, ready=ready, args=args, socket_path=socket_path, timeout=timeout
+        )
+        self.daemon = process
+        return process
+
+    def stop_daemon(self) -> int | None:
+        """Disconnect, then stop the daemon this addon started; `None` if there is none."""
+        process = self.daemon
+        if process is None:
+            return None
+        self.disconnect()
+        self.daemon = None
+        return process.stop()
+
+    @property
+    def daemon_line(self) -> str:
+        """One line for the Connection panel: what this addon's own daemon is doing."""
+        if self.daemon is None:
+            return "no daemon started by this addon"
+        return self.daemon.status_line()
 
     # -- connection -------------------------------------------------------------------
 
@@ -53,6 +105,7 @@ class Runtime:
         self.job = None
         self.governor = None
         self.progress = None
+        self.finish_bake()
 
     @property
     def status_line(self) -> str:
@@ -95,8 +148,34 @@ class Runtime:
                 self._on_event(body, apply_pose)
             elif kind == "Refused":
                 self.last_error = body.get("reason")
+            elif kind == "Response":
+                self._on_response(body.get("result"))
         self.messages_seen += handled
         return handled
+
+    def _on_response(self, result: Any) -> None:
+        """`Result<Reply, String>` for a request: adopt the ids, keep the daemon's message.
+
+        `SessionCreated` and `JobStarted` are the only replies that carry state the UI needs,
+        and they are how `session` and `job` are ever set -- every session-scoped operator
+        refuses without them. An `Err` is kept verbatim so a panel can show *the daemon's*
+        message rather than forming a second judgement of its own
+        (`addons/blender/SPEC.md`, "Classifying a refusal").
+        """
+        if not isinstance(result, dict):
+            return
+        if "Err" in result:
+            self.last_error = result["Err"]
+            return
+        reply = result.get("Ok")
+        if not isinstance(reply, dict):
+            return
+        name = protocol.variant_name(reply)
+        body = protocol.variant_payload(reply)
+        if name == "SessionCreated":
+            self.session = body.get("session")
+        elif name == "JobStarted":
+            self.job = body.get("job")
 
     def _on_event(self, event: Any, apply_pose) -> None:
         name = protocol.variant_name(event)
@@ -113,7 +192,19 @@ class Runtime:
             outcome = body.get("outcome")
             if isinstance(outcome, dict) and "Failed" in outcome:
                 self.last_error = outcome["Failed"].get("error")
+            # Hand the bake over whatever the outcome: a cancelled or failed job still wrote
+            # the frames that did arrive, and losing them would be worse than keeping them.
+            self.finish_bake()
             self.job = None
+
+    def finish_bake(self) -> None:
+        """Close the bake in flight, if any, and keep the writer as `last_bake`."""
+        writer = self.bake
+        if writer is None:
+            return
+        self.bake = None
+        writer.finish()
+        self.last_bake = writer
 
 
 #: The singleton the UI talks to.

@@ -69,6 +69,9 @@ REFUSAL_INCOMPATIBLE_VERSION = "IncompatibleVersion"
 REFUSAL_EXPECTED_HELLO = "ExpectedHello"
 REFUSAL_OTHER = "Other"
 
+#: Every cause this addon knows, mirroring `RefusalKind::NAMES`.
+REFUSAL_KINDS = (REFUSAL_INCOMPATIBLE_VERSION, REFUSAL_EXPECTED_HELLO, REFUSAL_OTHER)
+
 
 def refusal_kind(payload: Any) -> str:
     """The refusal's cause, defaulting to ``Other`` for an older daemon or an unknown cause."""

@@ -5,9 +5,16 @@ These are the shapes `ciborium` must be able to deserialise into `mocap_core::pr
 
 from __future__ import annotations
 
+import re
 import unittest
+from pathlib import Path
 
 from mocap_blender import protocol, wire
+
+#: `RefusalKind`'s own list of wire names, read rather than copied (see `RefusalCauses`).
+PROTOCOL_RS = (
+    Path(__file__).resolve().parents[3] / "crates" / "mocap-core" / "src" / "protocol.rs"
+)
 
 
 class Versions(unittest.TestCase):
@@ -123,6 +130,33 @@ class ExternallyTagged(unittest.TestCase):
         )
 
 
+class RefusalCauses(unittest.TestCase):
+    """The refusal causes this addon classifies, against the daemon's own list.
+
+    `protocol.REFUSAL_*` mirrors `mocap_core::protocol::RefusalKind`, and a mirror that drifts is
+    how the substring match this replaced went wrong. `RefusalKind::NAMES` is read from the crate
+    so a cause added there fails here until the addon knows it.
+    """
+
+    def test_the_known_causes_are_the_crate_s_causes(self):
+        if not PROTOCOL_RS.exists():
+            self.skipTest("running outside the repository")
+        names = re.search(
+            r"NAMES: &'static \[&'static str\] = &\[([^\]]*)\]", PROTOCOL_RS.read_text()
+        )
+        self.assertIsNotNone(names, "RefusalKind::NAMES not found in protocol.rs")
+        self.assertEqual(
+            tuple(re.findall(r'"([^"]+)"', names.group(1))), protocol.REFUSAL_KINDS
+        )
+
+    def test_a_missing_or_unknown_cause_reads_as_other(self):
+        self.assertEqual(protocol.refusal_kind({"reason": "x"}), protocol.REFUSAL_OTHER)
+        self.assertEqual(protocol.refusal_kind({"kind": 7}), protocol.REFUSAL_OTHER)
+        # An unknown cause is passed through: it is not Other, but it is not any kind this addon
+        # branches on either, so it lands in the generic arm.
+        self.assertNotIn(protocol.refusal_kind({"kind": "RateLimited"}), protocol.REFUSAL_KINDS)
+
+
 class CiboriumGoldenBytes(unittest.TestCase):
     """Bytes captured from `ciborium` itself, encoding the real `protocol.rs` types.
 
@@ -131,6 +165,10 @@ class CiboriumGoldenBytes(unittest.TestCase):
     outside the workspace). Decoding these is the check that this client's hand-written serde
     shapes are right; without them the externally tagged spellings are only an inference from
     reading `protocol.rs`.
+
+    The three `refused*` vectors were regenerated when `kind` was added, from a throwaway
+    integration test inside `mocap-core` that encoded the real `ServerMessage::Refused` with
+    `wire::encode` and printed the hex -- inside the workspace, so no definition was copied.
 
     Note `create_session_push_live` and `set_style`: ciborium writes `f32` as a **16-bit** float
     when it round-trips (`f95380` is 60.0, `f93800` is 0.5). This encoder always writes 64-bit
@@ -270,8 +308,33 @@ class CiboriumGoldenBytes(unittest.TestCase):
             },
         ),
         "refused": (
-            "a16752656675736564a166726561736f6e646e6f7065",
-            {"Refused": {"reason": "nope"}},
+            "a16752656675736564a2646b696e64654f7468657266726561736f6e646e6f7065",
+            {"Refused": {"kind": "Other", "reason": "nope"}},
+        ),
+        "refused_incompatible_version": (
+            "a16752656675736564a2646b696e6473496e636f6d70617469626c6556657273696f6e6672656173"
+            "6f6e785470726f746f636f6c2039392e3020697320696e636f6d70617469626c65207769746820746"
+            "865206461656d6f6e277320302e323b207570646174652074686520636c69656e74206f7220746865"
+            "206461656d6f6e",
+            {
+                "Refused": {
+                    "kind": "IncompatibleVersion",
+                    "reason": (
+                        "protocol 99.0 is incompatible with the daemon's 0.2; "
+                        "update the client or the daemon"
+                    ),
+                }
+            },
+        ),
+        "refused_expected_hello": (
+            "a16752656675736564a2646b696e646d457870656374656448656c6c6f66726561736f6e78236578"
+            "7065637465642048656c6c6f20617320746865206669727374206d657373616765",
+            {
+                "Refused": {
+                    "kind": "ExpectedHello",
+                    "reason": "expected Hello as the first message",
+                }
+            },
         ),
         "response_ok": (
             "a168526573706f6e7365a26269640166726573756c74a1624f6b624f6b",

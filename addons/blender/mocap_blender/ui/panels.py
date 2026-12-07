@@ -1,14 +1,31 @@
-"""The eleven panels from `addons/blender/SPEC.md`, "Features".
+"""The panels from `addons/blender/SPEC.md`, "Features", plus the conformance report.
 
 Purely declarative: every panel draws settings and operator buttons, nothing else. The panel
-list is the SPEC's table, one `Panel` subclass per row, all under one sidebar category.
+list is the SPEC's table, one `Panel` subclass per row, all under one sidebar category, and one
+child panel the table folds into "Character setup": the bone-mapping conformance report, which
+needs a row per joint and so cannot share that panel.
+
+What a `draw` is allowed to decide
+----------------------------------
+Nothing. A panel shows settings, operator buttons and whatever `runtime` last saw; it never
+judges a character or a session. In particular the conformance panel shows the **daemon's**
+refusal verbatim (`runtime.last_error`) and the local name match as a *report*, never as a
+refusal of its own -- see `addons/blender/SPEC.md`, "Classifying a refusal".
+
+`tests/test_headless_ui.py` calls every `draw` here in a real Blender with a recording layout,
+so a property or operator that does not exist fails the suite. What no test can cover is the
+layout engine itself: Blender draws a region only with a window and a GPU, and `blender -b` has
+neither.
 """
 
 from __future__ import annotations
 
 import bpy
 
+from .. import calibration as calibration_mod
+from .. import rigmap
 from ..runtime import runtime
+from . import properties
 
 __all__ = ["CLASSES"]
 
@@ -43,6 +60,12 @@ class MOCAP_PT_connection(_Base):
             row.prop(s, "tcp_host")
             row.prop(s, "tcp_port")
         layout.prop(s, "daemon_path")
+        row = layout.row(align=True)
+        row.operator("mocap.launch_daemon")
+        row.operator("mocap.stop_daemon")
+        layout.label(text=runtime.daemon_line)
+        if not properties.daemon_path(context):
+            layout.label(text="No daemon executable set; Connect attaches to a running one")
         welcome = runtime.client.welcome if runtime.client is not None else None
         if welcome is not None:
             layout.label(text=f"protocol {welcome.protocol[0]}.{welcome.protocol[1]}")
@@ -58,9 +81,17 @@ class MOCAP_PT_cameras(_Base):
     bl_parent_id = "MOCAP_PT_connection"
 
     def draw(self, context):
+        s = context.scene.mocap
         layout = self.layout
         layout.label(text="Sources come from the external capture system")
-        layout.prop(context.scene.mocap, "camera_source")
+        layout.prop(s, "camera_source")
+        layout.prop(s, "calibration_path")
+        layout.operator("mocap.push_calibration")
+        pushed = runtime.calibration
+        if pushed is not None:
+            layout.label(text=calibration_mod.summary(pushed))
+            for name in calibration_mod.stageable(pushed):
+                layout.label(text=name, icon="OUTLINER_OB_CAMERA")
 
 
 class MOCAP_PT_mode(_Base):
@@ -148,6 +179,45 @@ class MOCAP_PT_character(_Base):
         layout.prop(s, "target_armature")
         layout.prop(s, "face_mesh")
         layout.operator("mocap.check_character")
+        layout.operator("mocap.map_bones")
+        layout.prop(s, "use_bone_map")
+
+
+class MOCAP_PT_conformance(_Base):
+    """The conformance report: what the name match found, and what the daemon said about it."""
+
+    bl_idname = "MOCAP_PT_conformance"
+    bl_label = "Conformance"
+    bl_parent_id = "MOCAP_PT_character"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        s = context.scene.mocap
+        layout = self.layout
+        armature = s.target_armature
+        if armature is None or armature.type != "ARMATURE":
+            layout.label(text="Select a target armature")
+            return
+        if not s.bone_map:
+            layout.label(text="Run Map bones for the conformance report")
+            return
+        mapping = rigmap.map_bones(
+            list(armature.data.bones.keys()), properties.bone_overrides(s)
+        )
+        layout.label(text=mapping.report())
+        layout.prop(s, "show_mapped_joints")
+        for entry in s.bone_map:
+            if entry.state == "auto" and not s.show_mapped_joints:
+                continue
+            row = layout.row(align=True)
+            row.prop_search(entry, "bone", armature.data, "bones", text=entry.joint)
+            if entry.state == "ambiguous":
+                row.label(text="", icon="ERROR")
+        for name in mapping.helpers:
+            layout.label(text=f"{name}: helper bone, never driven", icon="INFO")
+        if runtime.last_error:
+            # The daemon's own words, not a second judgement formed here.
+            layout.label(text=runtime.last_error, icon="ERROR")
 
 
 class MOCAP_PT_style(_Base):
@@ -159,7 +229,12 @@ class MOCAP_PT_style(_Base):
         layout = self.layout
         layout.prop(s, "style_s", slider=True)
         layout.prop(s, "style_text")
+        layout.prop(s, "style_camera_name")
         layout.prop(s, "style_camera")
+        if s.style_camera is not None and not s.style_camera_name:
+            layout.label(
+                text="A scene camera does not resolve on the daemon yet (CORE-6)", icon="INFO"
+            )
         layout.prop(s, "squash_stretch")
         layout.operator("mocap.set_style")
 
@@ -176,7 +251,10 @@ class MOCAP_PT_bake(_Base):
         row.prop(s, "bake_end")
         row.prop(s, "bake_step")
         layout.prop(s, "bake_interpolation")
+        layout.prop(s, "bake_confidence")
         layout.operator("mocap.bake")
+        if runtime.last_bake is not None:
+            layout.label(text=runtime.last_bake.summary())
 
 
 class MOCAP_PT_debug(_Base):
@@ -193,7 +271,7 @@ class MOCAP_PT_debug(_Base):
         layout.label(text=f"{runtime.messages_seen} message(s) drained")
 
 
-#: The SPEC's panel list, in its order.
+#: The SPEC's panel list, in its order, with the conformance report under Character setup.
 CLASSES = (
     MOCAP_PT_connection,
     MOCAP_PT_cameras,
@@ -203,6 +281,7 @@ CLASSES = (
     MOCAP_PT_takes,
     MOCAP_PT_import,
     MOCAP_PT_character,
+    MOCAP_PT_conformance,
     MOCAP_PT_style,
     MOCAP_PT_bake,
     MOCAP_PT_debug,

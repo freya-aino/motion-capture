@@ -56,6 +56,12 @@ class types:  # noqa: N801
     class Panel(_Struct):
         pass
 
+    class AddonPreferences(_Struct):
+        pass
+
+    class UIList(_Struct):
+        pass
+
     class Object(_Struct):
         pass
 

@@ -1,16 +1,35 @@
 schema_version = "1.0.0"
 
 id = "mocap_blender"
-version = "0.1.0"
+# Tied to `mocap_core::protocol::PROTOCOL_VERSION` (= `protocol.PROTOCOL_VERSION`): the first
+# two components of this version *are* the protocol version the addon speaks, and the third is
+# the addon's own revision against it. `tools/build_extension.py` refuses to build when they
+# disagree, so a protocol bump cannot ship as an addon that claims the old one -- which is what
+# a user needs, since the handshake's compatibility rule is the protocol major alone.
+version = "0.2.0"
 name = "Motion Capture"
 tagline = "Drive Rigify characters from the local mocap daemon"
 maintainer = "freya"
 type = "add-on"
 
-# Baseline pinned in addons/blender/SPEC.md and crates/mocap-rig/SPEC.md.
-blender_version_min = "5.2.3"
+# The Rigify baseline the Canonical Rig is defined against (addons/blender/SPEC.md,
+# crates/mocap-rig/SPEC.md). Two versions are in play and the distinction matters:
+# `crates/mocap-rig/data/rest_pose.toml` records `blender = "5.2.2 LTS"` as the version the shipped
+# baseline was *extracted* from, while the Blender installed here is **5.2.3 LTS**.
+# `tests/test_rig_baseline.py` re-extracts on whatever is installed, and on 5.2.3 it reproduces the
+# shipped file **byte-identically** -- so the Rigify meta-rig is stable across 5.2.2 -> 5.2.3, which
+# is a stronger result than the equality alone and is what `RIG-7`'s version-bump question wanted.
+# The pin stays at the extraction version: a user on 5.2.2 must not be told to upgrade for a
+# baseline their own Blender produced, which is the rule test_rig_baseline.py enforces.
+# Caveat, stated rather than implied: 5.2.2 produced the data but has never *hosted* this addon --
+# every headless session here has run on 5.2.3. Raising this pin needs a re-extraction, not an edit.
+blender_version_min = "5.2.2"
 
 license = ["SPDX:GPL-3.0-only"]
+
+# `__pycache__` is a build artefact of running the tests, never part of the extension.
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc"]
 
 # The addon opens a local socket to the daemon (Unix domain socket, TCP loopback fallback);
 # Blender's extension system covers both under the `network` permission. Takes, BVH imports and

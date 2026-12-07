@@ -1,9 +1,10 @@
 """Wiring checks for the UI layer, against the `bpy` stub.
 
 These prove only that `mocap_blender.ui` imports, that `register()`/`unregister()` are balanced,
-and that the panel list is the SPEC's. **No UI behaviour is tested**: the stub draws nothing and
-runs no operator, and Blender's UI cannot be exercised outside Blender. Treat everything in the
-`ui` package as unverified beyond import and registration.
+and that the panel and operator lists are the SPEC's. **No UI behaviour is tested here**: the
+stub draws nothing and runs no operator, and Blender's UI cannot be exercised outside Blender.
+What each panel draws and what each operator does is `tests/test_headless_ui.py`'s, in a real
+`blender -b`.
 """
 
 from __future__ import annotations
@@ -35,10 +36,34 @@ class BpyFreeCore(unittest.TestCase):
                     del sys.modules[name]
             sys.modules["bpy"] = None  # any import of bpy now raises
             import mocap_blender
-            from mocap_blender import cbor, client, convert, faceit, protocol, runtime, wire
+            from mocap_blender import (
+                calibration,
+                cbor,
+                clip,
+                client,
+                convert,
+                daemon,
+                faceit,
+                protocol,
+                rigmap,
+                runtime,
+                wire,
+            )
 
             self.assertEqual(mocap_blender.PROTOCOL_VERSION, (0, 2))
-            for module in (cbor, wire, protocol, client, convert, faceit, runtime):
+            for module in (
+                cbor,
+                wire,
+                protocol,
+                client,
+                convert,
+                faceit,
+                runtime,
+                clip,
+                rigmap,
+                calibration,
+                daemon,
+            ):
                 self.assertIsNotNone(module)
             with self.assertRaises(ImportError):
                 import mocap_blender.ui  # noqa: F401
@@ -73,9 +98,22 @@ class Registration(unittest.TestCase):
         self.assertEqual(self.bpy.utils.registered, list(ui.CLASSES))
         names = [c.__name__ for c in ui.CLASSES]
         self.assertIn("MocapSettings", names)
-        self.assertEqual(sum(1 for n in names if n.startswith("MOCAP_OT_")), 15)
-        self.assertEqual(sum(1 for n in names if n.startswith("MOCAP_PT_")), 11)
+        self.assertEqual(sum(1 for n in names if n.startswith("MOCAP_OT_")), 19)
+        self.assertEqual(sum(1 for n in names if n.startswith("MOCAP_PT_")), 12)
+        self.assertIn("MocapPreferences", names)
         self.addon.unregister()
+
+    def test_every_panel_has_a_draw_and_a_unique_idname(self):
+        """Registration can only check the declarations; `test_headless_ui.py` runs the draws."""
+        from mocap_blender.ui import panels
+
+        idnames = [p.bl_idname for p in panels.CLASSES]
+        self.assertEqual(len(set(idnames)), len(idnames))
+        for panel in panels.CLASSES:
+            self.assertTrue(callable(panel.draw), panel.bl_idname)
+            parent = getattr(panel, "bl_parent_id", None)
+            if parent is not None:
+                self.assertIn(parent, idnames, f"{panel.bl_idname} has no parent panel")
 
     def test_the_panel_list_is_the_spec_list(self):
         from mocap_blender.ui import panels
@@ -91,6 +129,7 @@ class Registration(unittest.TestCase):
                 "Takes",
                 "Import",
                 "Character setup",
+                "Conformance",
                 "Style",
                 "Bake",
                 "Debug",

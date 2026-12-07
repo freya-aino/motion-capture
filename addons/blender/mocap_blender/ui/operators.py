@@ -7,10 +7,15 @@ client queue on the main thread. Long operations are cancellable: `MOCAP_OT_canc
 
 from __future__ import annotations
 
+import os
+
 import bpy
 
-from .. import convert, faceit, protocol
+from .. import calibration as calibration_mod
+from .. import convert, faceit, protocol, rigmap
+from .. import daemon as daemon_mod
 from ..runtime import runtime
+from . import bake, properties
 
 __all__ = ["CLASSES"]
 
@@ -26,13 +31,38 @@ def _tcp(settings):
 
 
 def _style(settings):
-    camera = settings.style_camera.name if settings.style_camera else None
+    """`protocol::Style` from the Style panel.
+
+    The camera is a **name**, which is all `Style` carries. A camera from the pushed calibration
+    wins, because that is the only name the daemon can resolve (`DMN-6`); a scene camera's name
+    is sent when there is nothing else, and the daemon abstains from staging rather than
+    inventing a view for a camera it cannot find (`CORE-6`).
+    """
+    camera = settings.style_camera_name or None
+    if camera is None and settings.style_camera:
+        camera = settings.style_camera.name
     return protocol.style(
         s=settings.style_s,
         text=settings.style_text or None,
         camera=camera,
         squash_stretch=settings.squash_stretch,
     )
+
+
+def _bone_names(settings):
+    """Pose-bone name per joint index, or `None` to zip poses onto pose bones by index.
+
+    `None` is the baseline behaviour and the default: which bones a Rigify rig should be driven
+    through is still `ADD-6`'s question, so turning the map on is the user's choice. With the
+    map on, the applier *and* the bake writer get the same list, so keys land on the bones the
+    poses were written to.
+    """
+    armature = settings.target_armature
+    if not settings.use_bone_map or armature is None or armature.type != "ARMATURE":
+        return None
+    names = list(armature.data.bones.keys())
+    mapping = rigmap.map_bones(names, properties.bone_overrides(settings))
+    return [name or "" for name in mapping.by_index]
 
 
 class MOCAP_OT_connect(bpy.types.Operator):
@@ -53,6 +83,52 @@ class MOCAP_OT_disconnect(bpy.types.Operator):
 
     def execute(self, context):
         runtime.disconnect()
+        return {"FINISHED"}
+
+
+class MOCAP_OT_launch_daemon(bpy.types.Operator):
+    bl_idname = "mocap.launch_daemon"
+    bl_label = "Launch daemon"
+    bl_description = (
+        "Start the daemon executable from the addon preferences as a subprocess and wait, "
+        "bounded, until it is listening"
+    )
+
+    def execute(self, context):
+        settings = _settings(context)
+        path = properties.daemon_path(context)
+        socket_path = settings.socket_path or None
+        ready = None
+        if socket_path is None and settings.use_tcp_fallback:
+            # Nothing to watch on the filesystem, so readiness is a loopback connect.
+            ready = daemon_mod.tcp_ready(settings.tcp_host, settings.tcp_port)
+        try:
+            process = runtime.launch_daemon(
+                path,
+                socket_path=socket_path,
+                args=settings.daemon_args.split(),
+                ready=ready,
+                timeout=settings.daemon_timeout,
+            )
+        except daemon_mod.LaunchError as exc:
+            # A failure to start is a message, never a wait: `daemon` bounds every wait.
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"daemon running (pid {process.pid})")
+        return {"FINISHED"}
+
+
+class MOCAP_OT_stop_daemon(bpy.types.Operator):
+    bl_idname = "mocap.stop_daemon"
+    bl_label = "Stop daemon"
+    bl_description = "Disconnect and stop the daemon this addon started"
+
+    def execute(self, _context):
+        if runtime.daemon is None:
+            self.report({"ERROR"}, "this addon did not start a daemon")
+            return {"CANCELLED"}
+        code = runtime.stop_daemon()
+        self.report({"INFO"}, f"daemon stopped (exit {code})")
         return {"FINISHED"}
 
 
@@ -198,6 +274,12 @@ class MOCAP_OT_retarget(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _bake_name(settings) -> str:
+    """Action name base: the take's file stem, so a bake is recognisable in the Action list."""
+    stem = os.path.splitext(os.path.basename(settings.take_path or ""))[0]
+    return f"mocap-{stem}" if stem else "mocap"
+
+
 class MOCAP_OT_bake(bpy.types.Operator):
     bl_idname = "mocap.bake"
     bl_label = "Bake"
@@ -208,6 +290,22 @@ class MOCAP_OT_bake(bpy.types.Operator):
         if runtime.client is None:
             self.report({"ERROR"}, "not connected")
             return {"CANCELLED"}
+        if settings.target_armature is None:
+            self.report({"ERROR"}, "no target armature")
+            return {"CANCELLED"}
+        # The range and step go to the daemon as well, so a cooperative daemon sends less; the
+        # writer applies them again locally, so one that ignores them still bakes what was asked.
+        runtime.bake = bake.BakeWriter(
+            settings.target_armature,
+            settings.face_mesh,
+            name=_bake_name(settings),
+            start=settings.bake_start,
+            end=settings.bake_end,
+            step=settings.bake_step,
+            interpolation=settings.bake_interpolation,
+            confidence=settings.bake_confidence,
+            bones=_bone_names(settings),
+        )
         runtime.client.request(
             protocol.Commands.bake(
                 settings.take_path,
@@ -232,6 +330,58 @@ class MOCAP_OT_check_character(bpy.types.Operator):
             self.report({"ERROR"}, "the selected object has no shape keys")
             return {"CANCELLED"}
         mapping = faceit.map_shape_keys(list(keys.key_blocks.keys()))
+        self.report({"INFO"}, mapping.report())
+        return {"FINISHED"}
+
+
+class MOCAP_OT_push_calibration(bpy.types.Operator):
+    bl_idname = "mocap.push_calibration"
+    bl_label = "Push calibration"
+    bl_description = (
+        "Send the external capture system's camera calibration to the session, which is what "
+        "lets the daemon resolve a camera-referenced style (DMN-6)"
+    )
+
+    def execute(self, context):
+        settings = _settings(context)
+        if runtime.client is None or runtime.session is None:
+            self.report({"ERROR"}, "no session")
+            return {"CANCELLED"}
+        try:
+            calibration = calibration_mod.load(settings.calibration_path)
+        except calibration_mod.CalibrationError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        runtime.client.send(protocol.push_calibration(runtime.session, calibration))
+        runtime.calibration = calibration
+        self.report({"INFO"}, calibration_mod.summary(calibration))
+        return {"FINISHED"}
+
+
+class MOCAP_OT_map_bones(bpy.types.Operator):
+    bl_idname = "mocap.map_bones"
+    bl_label = "Map bones"
+    bl_description = (
+        "Match the target armature's bone names to the Canonical Rig's joints and fill the "
+        "conformance report; the rows are then editable by hand"
+    )
+
+    def execute(self, context):
+        settings = _settings(context)
+        armature = settings.target_armature
+        if armature is None or armature.type != "ARMATURE":
+            self.report({"ERROR"}, "no target armature")
+            return {"CANCELLED"}
+        names = list(armature.data.bones.keys())
+        mapping = rigmap.map_bones(names, properties.bone_overrides(settings))
+        settings.bone_map.clear()
+        for joint, bone, state in mapping.rows():
+            entry = settings.bone_map.add()
+            entry.joint = joint
+            entry.bone = bone
+            entry.state = state
+        # A report, not a refusal: an incomplete map is still sent, and the refusal -- if there
+        # is one -- is the daemon's message (`addons/blender/SPEC.md`, "Classifying a refusal").
         self.report({"INFO"}, mapping.report())
         return {"FINISHED"}
 
@@ -269,31 +419,55 @@ class MOCAP_OT_stream(bpy.types.Operator):
 def _make_pose_applier(context):
     """Return the one callback that writes daemon poses onto bpy data.
 
-    All coordinate and unit handling goes through `convert`, per the SPEC.
+    All coordinate and unit handling goes through `convert`, per the SPEC. When a bake is in
+    flight (`runtime.bake`), the frame is keyed after it is applied -- the writer reads the
+    values back off bpy, so the conversion still happens in exactly one place.
     """
     settings = _settings(context)
     armature = settings.target_armature
     unit_scale = context.scene.unit_settings.scale_length
+    # Resolved once per drain, not per frame: the map is a name match over the whole armature.
+    bone_names = _bone_names(settings)
+    cache: dict[tuple, faceit.ShapeKeyMap] = {}
+
+    def driven(bones):
+        """The pose bone per joint index: the bone map's, or the index zip's."""
+        if bone_names is None:
+            return list(bones)
+        return [bones.get(name) if name else None for name in bone_names]
+
+    def mapping(keys):
+        """The ARKit/Faceit mapping, recomputed only when the mesh's key names change."""
+        names = tuple(keys.key_blocks.keys())
+        if names not in cache:
+            cache.clear()
+            cache[names] = faceit.map_shape_keys(list(names))
+        return cache[names]
 
     def apply_pose(_source, pose_frame):
         if armature is None or pose_frame is None:
             return
         pose = pose_frame.get("pose", {})
-        bones = armature.pose.bones
+        bones = driven(armature.pose.bones)
         root = pose.get("root_position")
-        if root is not None and len(bones) > 0:
+        if root is not None and bones and bones[0] is not None:
             bones[0].location = convert.position_to_blender(tuple(root), unit_scale)
         for bone, rotation in zip(bones, pose.get("rotations", ())):
+            if bone is None:
+                continue
             bone.rotation_mode = "QUATERNION"
             bone.rotation_quaternion = convert.rotation_to_blender_wxyz(tuple(rotation))
         weights = pose.get("face", ())
         mesh = settings.face_mesh
         keys = getattr(getattr(mesh, "data", None), "shape_keys", None)
         if keys is not None and weights:
-            mapping = faceit.map_shape_keys(list(keys.key_blocks.keys()))
-            for index, key_name in enumerate(mapping.by_index):
+            for index, key_name in enumerate(mapping(keys).by_index):
                 if key_name is not None and index < len(weights):
                     keys.key_blocks[key_name].value = weights[index]
+        bake.apply_channels(armature, mesh, pose.get("channels"))
+        writer = runtime.bake
+        if writer is not None:
+            writer.key(pose_frame)
 
     return apply_pose
 
@@ -309,6 +483,8 @@ def _send(operator, command_factory):
 CLASSES = (
     MOCAP_OT_connect,
     MOCAP_OT_disconnect,
+    MOCAP_OT_launch_daemon,
+    MOCAP_OT_stop_daemon,
     MOCAP_OT_cancel,
     MOCAP_OT_create_session,
     MOCAP_OT_start_capture,
@@ -321,5 +497,7 @@ CLASSES = (
     MOCAP_OT_retarget,
     MOCAP_OT_bake,
     MOCAP_OT_check_character,
+    MOCAP_OT_push_calibration,
+    MOCAP_OT_map_bones,
     MOCAP_OT_stream,
 )

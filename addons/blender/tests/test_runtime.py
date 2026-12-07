@@ -94,6 +94,33 @@ class Dispatch(unittest.TestCase):
         self.assertIsNone(self.runtime.progress)
         self.assertIsNone(self.runtime.last_error)
 
+    def test_a_response_carries_the_session_and_job_ids(self):
+        """`Reply::SessionCreated`/`JobStarted` are the only way these are ever set."""
+        self.runtime.client = FakeClient(
+            [
+                {"Response": {"id": 1, "result": {"Ok": {"SessionCreated": {"session": 7}}}}},
+                {"Response": {"id": 2, "result": {"Ok": {"JobStarted": {"job": 12}}}}},
+            ]
+        )
+        self.assertEqual(self.runtime.drain(), 2)
+        self.assertEqual(self.runtime.session, 7)
+        self.assertEqual(self.runtime.job, 12)
+
+    def test_a_refused_command_keeps_the_daemons_own_message(self):
+        """What the conformance panel shows: the daemon's words, not a second judgement."""
+        self.runtime.client = FakeClient(
+            [{"Response": {"id": 3, "result": {"Err": "the rig has no jaw bone"}}}]
+        )
+        self.runtime.drain()
+        self.assertEqual(self.runtime.last_error, "the rig has no jaw bone")
+
+    def test_an_ordinary_ok_reply_changes_nothing(self):
+        self.runtime.client = FakeClient([{"Response": {"id": 4, "result": {"Ok": "Ok"}}}])
+        self.runtime.drain()
+        self.assertIsNone(self.runtime.session)
+        self.assertIsNone(self.runtime.job)
+        self.assertIsNone(self.runtime.last_error)
+
     def test_refusal_is_recorded(self):
         self.runtime.client = FakeClient([{"Refused": {"reason": "go away"}}])
         self.runtime.drain()

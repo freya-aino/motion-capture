@@ -1,0 +1,743 @@
+"""The UI beyond import and registration (`ADD-2`): every panel's `draw`, every operator.
+
+`tests/test_headless_blender.py` drives a *session* -- connect, poses, bake -- and that leaves
+most of `ui/` untouched. This module is the other half, in the same `blender -b` style and with
+the same mock daemon: it runs **every operator** in a real Blender, on its refusal path and on
+its success path, and calls **every panel's `draw`** against real RNA.
+
+How a `draw` is exercised without a window
+------------------------------------------
+Blender draws a region only with a window and a GPU, and `blender -b` has neither, so the
+layout *engine* cannot run here and no test in this repo covers it. What can be covered is
+everything a panel decides: `draw(self, context)` is called with the real `context` and a
+recording stand-in for `self.layout`, and the recording is then checked against real RNA --
+
+* every `prop`/`prop_search` names a property the data actually has (`data.bl_rna.properties`),
+  which is the failure mode of a declarative draw: a renamed property that silently draws
+  nothing;
+* every `operator` names a registered operator;
+* every `icon` is one of Blender's own icon enum values;
+* and the branch-specific text (the governor's figures, the progress line, the bake summary,
+  the daemon's refusal) appears when the state that produces it is set.
+
+So "the panel draws the right things" is asserted and "Blender lays them out" is not.
+
+`MOCAP_OT_stream` is **partly unexercisable**, and deliberately not faked: its `invoke`
+refusal and its `cancel` are called directly, but the `RUNNING_MODAL` path needs
+`window_manager.event_timer_add(window=...)` and there is no window in `-b`. Its timer body is
+`runtime.drain(apply_pose=...)`, which `test_headless_blender.py` drives on the main thread
+exactly as the timer would.
+
+The daemon is `tests/mock_daemon.py` again -- no `mocap-daemon` binary, no `.take` file -- so
+what is asserted is the message the addon *sent*, not what a daemon would do with it. The
+daemon a launch starts here is a shell one-liner that creates the socket path, because there is
+no daemon binary to start; the launch failure paths are pinned in `test_daemon_launch.py`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import blender_env
+
+#: A Mixamo export's bone names: the non-baseline rig `ADD-2` asks to be mapped through the UI.
+MIXAMO = [
+    "mixamorig:Hips",
+    "mixamorig:Spine",
+    "mixamorig:Spine1",
+    "mixamorig:Spine2",
+    "mixamorig:Neck",
+    "mixamorig:Head",
+]
+for _side in ("Left", "Right"):
+    MIXAMO += [
+        f"mixamorig:{_side}Shoulder",
+        f"mixamorig:{_side}Arm",
+        f"mixamorig:{_side}ForeArm",
+        f"mixamorig:{_side}Hand",
+    ]
+    for _finger in ("Thumb", "Index", "Middle", "Ring", "Pinky"):
+        MIXAMO += [f"mixamorig:{_side}Hand{_finger}{_i}" for _i in (1, 2, 3)]
+    MIXAMO += [
+        f"mixamorig:{_side}UpLeg",
+        f"mixamorig:{_side}Leg",
+        f"mixamorig:{_side}Foot",
+        f"mixamorig:{_side}ToeBase",
+        f"mixamorig:{_side}Toe_End",
+    ]
+
+#: The daemon's own refusal of a command, which the conformance panel must show verbatim.
+REFUSAL = "the rig has no jaw bone, and the face set needs one"
+
+#: A calibration the capture system could have written: one camera that can stage, one that
+#: cannot (no projection), so the panel has to say so rather than imply both work.
+CALIBRATION = {
+    "cameras": [
+        {
+            "camera_id": "front",
+            "world_from_camera": {
+                "position": [0.0, 1.5, -3.0],
+                "rotation": [0.0, 0.0, 0.0, 1.0],
+            },
+            "pinhole": {
+                "fx": 800.0,
+                "fy": 800.0,
+                "cx": 640.0,
+                "cy": 360.0,
+                "width": 1280,
+                "height": 720,
+            },
+        },
+        {
+            "camera_id": "side",
+            "world_from_camera": {
+                "position": [2.0, 1.5, 0.0],
+                "rotation": [0.0, 0.7071068, 0.0, 0.7071068],
+            },
+        },
+    ]
+}
+
+SESSION = '''
+"""Runs inside `blender -b`: registers the addon, draws every panel, runs every operator.
+
+Any assertion failure aborts the process (`--python-exit-code 1`); the marker on stdout is what
+the outer test looks for.
+"""
+
+import json
+import math
+import os
+import sys
+import time
+
+sys.path.insert(0, os.environ["MOCAP_ADDON_ROOT"])
+sys.path.insert(0, os.environ["MOCAP_TESTS_ROOT"])
+
+import bpy
+
+import mocap_blender
+from mocap_blender import calibration as calibration_mod
+from mocap_blender import clip, convert, faceit, protocol, rigmap
+from mocap_blender.runtime import runtime
+from mocap_blender.ui import operators, panels, properties
+from mock_daemon import MockDaemon
+
+with open(os.environ["MOCAP_FIXTURE"]) as f:
+    fixture = json.load(f)
+
+BONES = fixture["bones"]
+REFUSAL = fixture["refusal"]
+CALIBRATION_PATH = os.environ["MOCAP_CALIBRATION"]
+TAKE = os.environ["MOCAP_TAKE"]
+JOB = 11
+
+#: Every icon Blender knows, so a typo in an `icon=` argument cannot pass.
+ICONS = set(bpy.types.UILayout.bl_rna.functions["label"].parameters["icon"].enum_items.keys())
+
+
+# -- the recording layout ----------------------------------------------------------------------
+
+
+class Layout:
+    """A stand-in for `UILayout` that records what a `draw` asked for.
+
+    It is not a layout engine and makes no attempt to be one: `row`, `column`, `box` and
+    `split` return the same recorder, so nesting is flattened. What it preserves is exactly
+    what can be checked outside a window: the data each `prop` names, the operators, the text
+    and the icons.
+    """
+
+    def __init__(self):
+        self.props = []
+        self.operators = []
+        self.labels = []
+        self.icons = []
+
+    # containers
+    def row(self, **_kw):
+        return self
+
+    column = box = split = grid_flow = row
+
+    def separator(self, **_kw):
+        return None
+
+    # content
+    def label(self, text="", icon="NONE", **_kw):
+        self.labels.append(text)
+        self.icons.append(icon)
+
+    def prop(self, data, name, **_kw):
+        self.props.append((data, name))
+
+    def prop_search(self, data, name, _search_data, _search_prop, **_kw):
+        self.props.append((data, name))
+
+    def operator(self, idname, **_kw):
+        self.operators.append(idname)
+        return _OperatorProperties()
+
+    def template_list(self, *_a, **_kw):
+        return None
+
+
+class _OperatorProperties:
+    """What `UILayout.operator` returns: a settings holder a draw may assign to."""
+
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+
+
+class Panel:
+    """What a `Panel` subclass's `draw` needs of `self`: the layout."""
+
+    def __init__(self, layout):
+        self.layout = layout
+
+
+#: Every operator any panel drew, over every state drawn below: the reachability check.
+DRAWN = set()
+
+
+def draw_all(where):
+    """Call every panel's `poll` and `draw`, and check the recording against real RNA."""
+    seen = {}
+    for cls in panels.CLASSES:
+        assert cls.poll(bpy.context) is True, (cls.bl_idname, where)
+        layout = Layout()
+        cls.draw(Panel(layout), bpy.context)
+        for data, name in layout.props:
+            assert name in data.bl_rna.properties, (
+                f"{cls.bl_idname} draws {name!r} in {where}, which {data.bl_rna.identifier} "
+                f"does not have"
+            )
+        DRAWN.update(layout.operators)
+        for idname in layout.operators:
+            module, _, operator = idname.partition(".")
+            assert module == "mocap", idname
+            assert hasattr(getattr(bpy.ops, module), operator), (
+                f"{cls.bl_idname} draws an unregistered operator {idname} in {where}"
+            )
+        for icon in layout.icons:
+            assert icon in ICONS, f"{cls.bl_idname} draws icon {icon!r}, which is not an icon"
+        for text in layout.labels:
+            assert text != "" or True  # an icon-only label is legitimate
+        seen[cls.bl_idname] = layout
+    return seen
+
+
+def refuses(call, fragment, what):
+    """Run an operator that must refuse, and assert the message it refused with.
+
+    Blender turns an operator's `{'ERROR'}` report into a `RuntimeError` when it is called from
+    Python, so a refusal is visible either as that exception or as a `CANCELLED` return; both
+    are accepted, and the message has to carry `fragment` either way.
+    """
+    try:
+        result = call()
+    except RuntimeError as exc:
+        assert fragment in str(exc), f"{what}: {exc}"
+        return
+    assert result == {"CANCELLED"}, f"{what}: returned {result} instead of refusing"
+
+
+# -- the daemon --------------------------------------------------------------------------------
+
+
+def serve(daemon, message):
+    """Answer every request; refuse `SetStyle` with a message the UI has to show verbatim."""
+    if protocol.variant_name(message) != "Request":
+        return
+    body = protocol.variant_payload(message)
+    command = protocol.variant_name(body["command"])
+    if command == "CreateSession":
+        daemon.respond(body["id"], {"SessionCreated": {"session": 4}})
+        return
+    if command == "SetStyle":
+        daemon.respond_err(body["id"], REFUSAL)
+        return
+    if command == "Bake":
+        daemon.respond(body["id"], {"JobStarted": {"job": JOB}})
+        daemon.event(
+            {
+                "JobFinished": {
+                    "job": JOB,
+                    "outcome": {"Completed": {"frames": 0, "output": None}},
+                }
+            }
+        )
+        return
+    daemon.respond(body["id"], "Ok")
+
+
+def pump(until, timeout=30.0):
+    """Drain the queue on the main thread until `until()`, the way the modal timer would."""
+    applier = operators._make_pose_applier(bpy.context)
+    deadline = time.monotonic() + timeout
+    while not until() and time.monotonic() < deadline:
+        runtime.drain(apply_pose=applier)
+    assert until(), "the daemon never answered"
+
+
+# -- the scene ---------------------------------------------------------------------------------
+
+armature_data = bpy.data.armatures.new("mixamo")
+rig = bpy.data.objects.new("mixamo", armature_data)
+bpy.context.collection.objects.link(rig)
+bpy.context.view_layer.objects.active = rig
+bpy.ops.object.mode_set(mode="EDIT")
+for index, name in enumerate(BONES):
+    bone = armature_data.edit_bones.new(name)
+    bone.head = (0.1 * index, 0.0, 0.0)
+    bone.tail = (0.1 * index, 0.0, 0.1)
+bpy.ops.object.mode_set(mode="OBJECT")
+assert list(armature_data.bones.keys()) == BONES, list(armature_data.bones.keys())
+
+bpy.ops.mesh.primitive_cube_add()
+face = bpy.context.object
+face.name = "face"
+face.shape_key_add(name="Basis")
+for name in faceit.ARKIT52_NAMES:
+    face.shape_key_add(name=name)
+
+bpy.ops.mesh.primitive_cube_add()
+bare = bpy.context.object  # a mesh with no shape keys, for check_character's refusal
+bare.name = "bare"
+
+bpy.ops.object.camera_add()
+scene_camera = bpy.context.object
+
+# -- the addon ---------------------------------------------------------------------------------
+
+mocap_blender.register()
+settings = bpy.context.scene.mocap
+assert properties.preferences(bpy.context) is None, (
+    "a checkout registered by calling register() has no addon preferences; "
+    "tests/test_packaging.py is where that path is covered"
+)
+assert properties.daemon_path(bpy.context) == ""
+
+# ==============================================================================================
+# 1. Every panel draws before anything is connected: the state a user first sees.
+# ==============================================================================================
+
+fresh = draw_all("the fresh state")
+assert "not connected" in fresh["MOCAP_PT_connection"].labels
+assert "mocap.launch_daemon" in fresh["MOCAP_PT_connection"].operators
+assert "no daemon started by this addon" in fresh["MOCAP_PT_connection"].labels
+assert "Select a target armature" in fresh["MOCAP_PT_conformance"].labels
+assert "mocap.push_calibration" in fresh["MOCAP_PT_cameras"].operators
+assert "mocap.stream" in fresh["MOCAP_PT_live"].operators
+assert "mocap.bake" in fresh["MOCAP_PT_bake"].operators
+# ==============================================================================================
+# 2. Every operator refuses cleanly while there is no connection.
+# ==============================================================================================
+
+refuses(bpy.ops.mocap.create_session, "not connected", "create_session")
+refuses(bpy.ops.mocap.load_take, "not connected", "load_take")
+refuses(bpy.ops.mocap.import_bvh, "not connected", "import_bvh")
+refuses(bpy.ops.mocap.retarget, "not connected", "retarget")
+refuses(bpy.ops.mocap.bake, "not connected", "bake")
+refuses(bpy.ops.mocap.start_capture, "no session", "start_capture")
+refuses(bpy.ops.mocap.stop_capture, "no session", "stop_capture")
+refuses(bpy.ops.mocap.start_recording, "no session", "start_recording")
+refuses(bpy.ops.mocap.stop_recording, "no session", "stop_recording")
+refuses(bpy.ops.mocap.set_style, "no session", "set_style")
+refuses(bpy.ops.mocap.push_calibration, "no session", "push_calibration")
+refuses(bpy.ops.mocap.map_bones, "no target armature", "map_bones")
+refuses(bpy.ops.mocap.stop_daemon, "did not start a daemon", "stop_daemon")
+refuses(bpy.ops.mocap.launch_daemon, "no daemon executable configured", "launch_daemon")
+# These two take no connection and no session, so they are the operators that always work.
+assert bpy.ops.mocap.cancel() == {"FINISHED"}
+assert bpy.ops.mocap.disconnect() == {"FINISHED"}
+
+# `MOCAP_OT_stream` cannot run modally in `-b`: no window, so no timer and no modal handler.
+# What can be called is its refusal and its teardown, directly.
+class Reporter:
+    """A stand-in `self` for an operator method called outside `bpy.ops`."""
+
+    def __init__(self):
+        self.reports = []
+        self._timer = None
+
+    def report(self, level, message):
+        self.reports.append((level, message))
+
+
+stream = Reporter()
+assert operators.MOCAP_OT_stream.invoke(stream, bpy.context, None) == {"CANCELLED"}
+assert stream.reports == [({"ERROR"}, "not connected")], stream.reports
+assert operators.MOCAP_OT_stream.cancel(stream, bpy.context) == {"CANCELLED"}
+assert stream._timer is None
+
+# ==============================================================================================
+# 3. The daemon launch, as the Connection panel drives it.
+# ==============================================================================================
+
+launch_socket = os.path.join(os.environ["MOCAP_WORK"], "launched.sock")
+settings.socket_path = launch_socket
+settings.daemon_path = os.path.join(os.environ["MOCAP_WORK"], "no-such-daemon")
+settings.daemon_timeout = 2.0
+# A failure to start is a message, not a hang: the operator must come back, and quickly.
+started = time.monotonic()
+refuses(bpy.ops.mocap.launch_daemon, "would not start", "launch_daemon with a bad path")
+assert time.monotonic() - started < 10.0, "the launch waited instead of reporting"
+assert runtime.daemon is None
+
+# There is no daemon binary to start, so the "daemon" is a shell script that creates the socket
+# path the addon waits for and then stays up. `tests/test_daemon_launch.py` covers a stand-in
+# that really binds, and every failure path.
+settings.daemon_path = os.environ["MOCAP_FAKE_DAEMON"]
+settings.daemon_timeout = 30.0
+assert bpy.ops.mocap.launch_daemon() == {"FINISHED"}
+assert runtime.daemon is not None and runtime.daemon.running
+assert os.path.exists(launch_socket), "the launch returned before the daemon was listening"
+launched = draw_all("a launched daemon")
+assert any("daemon running (pid" in text for text in launched["MOCAP_PT_connection"].labels)
+# A second launch is refused rather than leaking the first daemon.
+refuses(bpy.ops.mocap.launch_daemon, "already running", "launch_daemon twice")
+assert bpy.ops.mocap.stop_daemon() == {"FINISHED"}
+assert runtime.daemon is None
+os.unlink(launch_socket)
+
+# ==============================================================================================
+# 4. Connected: every operator's success path, and the command that reached the daemon.
+# ==============================================================================================
+
+daemon = MockDaemon(handler=serve).start()
+try:
+    settings.socket_path = daemon.socket_path
+    settings.use_tcp_fallback = False
+    settings.mode = "live"
+    settings.tier = "balanced"
+    settings.take_path = TAKE
+    settings.record_path = os.path.join(os.environ["MOCAP_WORK"], "recorded.take")
+    settings.bvh_path = os.path.join(os.environ["MOCAP_WORK"], "walk.bvh")
+    settings.target_armature = rig
+    settings.face_mesh = face
+    settings.calibration_path = CALIBRATION_PATH
+    settings.style_s = 0.5
+    settings.style_text = "a heavier walk"
+    settings.style_camera = scene_camera
+
+    assert bpy.ops.mocap.connect() == {"FINISHED"}
+    runtime.client.wait_until_connected(timeout=30.0)
+    assert runtime.client.connected, runtime.client.error
+
+    def commands():
+        return [
+            protocol.variant_payload(m)["command"]
+            for m in daemon.received
+            if protocol.variant_name(m) == "Request"
+        ]
+
+    def sent(name):
+        return [c for c in commands() if protocol.variant_name(c) == name]
+
+    assert bpy.ops.mocap.create_session() == {"FINISHED"}
+    pump(lambda: runtime.session == 4)
+    options = protocol.variant_payload(sent("CreateSession")[0])
+    assert options["mode"] == "live", options
+    assert options["tier"] == "balanced", options
+    assert options["engine_rate_hz"] == settings.engine_rate_hz, options
+
+    for operator, name in (
+        (bpy.ops.mocap.start_capture, "StartCapture"),
+        (bpy.ops.mocap.stop_capture, "StopCapture"),
+        (bpy.ops.mocap.start_recording, "StartRecording"),
+        (bpy.ops.mocap.stop_recording, "StopRecording"),
+        (bpy.ops.mocap.load_take, "LoadTake"),
+        (bpy.ops.mocap.set_style, "SetStyle"),
+    ):
+        assert operator() == {"FINISHED"}, name
+        pump(lambda name=name: sent(name))
+        assert protocol.variant_payload(sent(name)[0]) is not None, name
+
+    assert protocol.variant_payload(sent("StartRecording")[0])["path"] == settings.record_path
+    assert protocol.variant_payload(sent("LoadTake")[0])["path"] == TAKE
+    style = protocol.variant_payload(sent("SetStyle")[0])["style"]
+    assert style["s"] == 0.5 and style["text"] == "a heavier walk", style
+    # No calibration camera is set, so the scene camera's *name* is what goes -- and the daemon
+    # cannot resolve it (CORE-6). Nothing is invented for it.
+    assert style["camera"] == scene_camera.name, style
+
+    # A camera from the pushed calibration wins, because it is the only resolvable kind.
+    settings.style_camera_name = "front"
+    assert bpy.ops.mocap.set_style() == {"FINISHED"}
+    pump(lambda: len(sent("SetStyle")) == 2)
+    assert protocol.variant_payload(sent("SetStyle")[1])["style"]["camera"] == "front"
+
+    # The daemon refused SetStyle, and the refusal has to be *the daemon's words*.
+    pump(lambda: runtime.last_error == REFUSAL)
+    assert runtime.last_error == REFUSAL, runtime.last_error
+
+    assert bpy.ops.mocap.import_bvh() == {"FINISHED"}
+    pump(lambda: len(sent("CreateSession")) == 2)
+    source = protocol.variant_payload(protocol.variant_payload(sent("CreateSession")[1])["source"])
+    assert source["path"] == settings.bvh_path, source
+
+    assert bpy.ops.mocap.retarget(output="/tmp/out.glb") == {"FINISHED"}
+    pump(lambda: sent("Retarget"))
+    assert protocol.variant_payload(sent("Retarget")[0])["output"] == "/tmp/out.glb"
+
+    # PushCalibration: the capture system's file, forwarded unchanged.
+    assert bpy.ops.mocap.push_calibration() == {"FINISHED"}
+    pushed = [m for m in daemon.received if protocol.variant_name(m) == "PushCalibration"]
+    pump(lambda: [m for m in daemon.received if protocol.variant_name(m) == "PushCalibration"])
+    pushed = protocol.variant_payload(
+        [m for m in daemon.received if protocol.variant_name(m) == "PushCalibration"][0]
+    )
+    assert pushed["session"] == 4, pushed
+    with open(CALIBRATION_PATH) as f:
+        on_disk = calibration_mod.parse(json.load(f))
+    assert pushed["calibration"] == on_disk, pushed["calibration"]
+    assert runtime.calibration == on_disk
+    assert calibration_mod.stageable(runtime.calibration) == ["front"]
+
+    # A calibration file that is not one is a message, not a traceback.
+    settings.calibration_path = os.path.join(os.environ["MOCAP_WORK"], "broken.json")
+    with open(settings.calibration_path, "w") as f:
+        f.write('{"cameras": [{"camera_id": "front"}]}')
+    refuses(bpy.ops.mocap.push_calibration, "world_from_camera", "push_calibration, bad file")
+    settings.calibration_path = CALIBRATION_PATH
+
+    # -- character setup: a non-baseline rig, mapped through the UI path -----------------
+    settings.face_mesh = bare
+    refuses(bpy.ops.mocap.check_character, "no shape keys", "check_character on a bare mesh")
+    settings.face_mesh = face
+    assert bpy.ops.mocap.check_character() == {"FINISHED"}
+
+    assert bpy.ops.mocap.map_bones() == {"FINISHED"}
+    rows = {entry.joint: (entry.bone, entry.state) for entry in settings.bone_map}
+    assert len(rows) == len(rigmap.CANONICAL_NAMES), len(rows)
+    assert rows["upper_arm_l"] == ("mixamorig:LeftArm", "auto"), rows["upper_arm_l"]
+    assert rows["thumb_2_r"] == ("mixamorig:RightHandThumb2", "auto"), rows["thumb_2_r"]
+    assert rows["chest"] == ("", "missing"), rows["chest"]
+    assert rows["jaw"] == ("", "missing"), rows["jaw"]
+
+    # The conformance panel shows the report, the helper warning and the daemon's refusal.
+    settings.show_mapped_joints = True
+    report = draw_all("a mapped non-baseline rig")["MOCAP_PT_conformance"]
+    assert any("50/55 joints mapped" in text for text in report.labels), report.labels
+    assert any(
+        "mixamorig:LeftToe_End: helper bone, never driven" == text for text in report.labels
+    ), report.labels
+    assert REFUSAL in report.labels, "the daemon's refusal is not shown verbatim"
+    # One editable row per joint that needs attention, and `prop_search` is what edits it.
+    assert ("bone" in [name for _data, name in report.props]), report.props
+
+    # A user fills one of the gaps by hand; the map then reports it as `manual`.
+    for entry in settings.bone_map:
+        if entry.joint == "chest":
+            entry.bone = "mixamorig:Spine1"
+    assert bpy.ops.mocap.map_bones() == {"FINISHED"}
+    rows = {entry.joint: (entry.bone, entry.state) for entry in settings.bone_map}
+    assert rows["chest"] == ("mixamorig:Spine1", "manual"), rows["chest"]
+
+    # -- and the map is what the poses then follow ---------------------------------------
+    settings.use_bone_map = True
+    names = operators._bone_names(settings)
+    assert names[rigmap.CANONICAL_INDEX["upper_arm_l"]] == "mixamorig:LeftArm"
+    assert names[rigmap.CANONICAL_INDEX["chest"]] == "mixamorig:Spine1"
+    assert names[rigmap.CANONICAL_INDEX["jaw"]] == ""
+
+    rotation = [0.0, 0.0, math.sin(0.25), math.cos(0.25)]
+    rotations = [[0.0, 0.0, 0.0, 1.0] for _ in rigmap.CANONICAL_NAMES]
+    rotations[rigmap.CANONICAL_INDEX["upper_arm_l"]] = rotation
+    frame = {
+        "frame_index": 0,
+        "pose": {"root_position": [0.0, 1.0, 0.0], "rotations": rotations, "face": []},
+    }
+    operators._make_pose_applier(bpy.context)(1, frame)
+    want = convert.rotation_to_blender_wxyz(tuple(rotation))
+    got = rig.pose.bones["mixamorig:LeftArm"].rotation_quaternion
+    for axis in range(4):
+        assert abs(got[axis] - want[axis]) < 1e-5, (axis, list(got), list(want))
+    # The bone at that *index* is a different bone, so this is the map and not the index zip.
+    assert rig.pose.bones[rigmap.CANONICAL_INDEX["upper_arm_l"]].name != "mixamorig:LeftArm"
+    for axis, component in enumerate((1.0, 0.0, 0.0, 0.0)):
+        other = rig.pose.bones[rigmap.CANONICAL_INDEX["upper_arm_l"]].rotation_quaternion
+        assert abs(other[axis] - component) < 1e-5, "the index zip wrote the pose, not the map"
+    # The root followed the map too: Mixamo's hips, not the first bone in the armature.
+    assert abs(rig.pose.bones["mixamorig:Hips"].location[2] - 1.0) < 1e-5, (
+        list(rig.pose.bones["mixamorig:Hips"].location)
+    )
+
+    # -- the Bake panel's own button, which no test had pressed before --------------------
+    settings.bake_start = 0
+    settings.bake_end = 0
+    settings.bake_step = 1
+    previous = runtime.last_bake
+    assert bpy.ops.mocap.bake() == {"FINISHED"}
+    assert runtime.bake is not None, "mocap.bake started no writer"
+    assert runtime.bake.bone_names is not None, "the bake ignored the bone map"
+    assert (
+        runtime.bake.bone_names[rigmap.CANONICAL_INDEX["upper_arm_l"]] == "mixamorig:LeftArm"
+    )
+    pump(lambda: runtime.last_bake is not previous)
+    assert runtime.bake is None
+    # This daemon streams no poses, so the bake is empty -- and says so rather than claiming a
+    # bake. The frames and the keys are `test_headless_blender.py`'s.
+    assert runtime.last_bake.frames == 0, runtime.last_bake.summary()
+    assert runtime.last_bake.summary() == "nothing baked", runtime.last_bake.summary()
+
+    # -- every panel again, with every indicator populated -------------------------------
+    runtime.governor = {
+        "tier": "balanced",
+        "ladder_step": 2,
+        "latency_p50_ms": 12.5,
+        "frame_time_p99_ms": 31.0,
+        "over_budget": True,
+    }
+    runtime.progress = (3, 7)
+    full = draw_all("a live session with every indicator")
+    connection = full["MOCAP_PT_connection"]
+    assert any(text.startswith("connected to") for text in connection.labels), connection.labels
+    assert any(text.startswith("protocol 0.") for text in connection.labels), connection.labels
+    assert "bake" in connection.labels, connection.labels  # a capability, one label each
+    live = full["MOCAP_PT_live"]
+    assert "tier balanced step 2" in live.labels, live.labels
+    assert "latency p50 12.5 ms" in live.labels, live.labels
+    assert "over budget" in live.labels, live.labels
+    assert "ERROR" in live.icons, live.icons
+    transfer = full["MOCAP_PT_transfer"]
+    assert "3/7" in transfer.labels, transfer.labels
+    assert "mocap.cancel" in transfer.operators, transfer.operators
+    assert "nothing baked" in full["MOCAP_PT_bake"].labels, full["MOCAP_PT_bake"].labels
+    cameras = full["MOCAP_PT_cameras"]
+    assert any("1 without a projection, which cannot stage" in t for t in cameras.labels)
+    assert "front" in cameras.labels, cameras.labels
+    debug = full["MOCAP_PT_debug"]
+    assert any(text.endswith("message(s) drained") for text in debug.labels), debug.labels
+    # The scene camera's own caveat is drawn only while no calibration camera is chosen.
+    settings.style_camera_name = ""
+    style_panel = draw_all("a scene camera and no calibration camera")["MOCAP_PT_style"]
+    assert any("does not resolve on the daemon yet" in t for t in style_panel.labels)
+
+    assert bpy.ops.mocap.disconnect() == {"FINISHED"}
+    after = draw_all("after disconnecting")
+    assert "not connected" in after["MOCAP_PT_connection"].labels
+finally:
+    daemon.stop()
+    mocap_blender.unregister()
+
+# Every registered operator is drawn by some panel in some state, or it is UI nobody can reach.
+registered = {cls.bl_idname for cls in operators.CLASSES}
+assert registered - DRAWN == set(), sorted(registered - DRAWN)
+
+print("UI-OK")
+'''
+
+
+def _reason() -> str | None:
+    """`None` when the UI session may run, otherwise why it may not."""
+    binary, skip = blender_env.blender_binary()
+    if skip is not None:
+        return skip
+    version, parsed = blender_env.blender_version(binary)
+    minimum = blender_env.manifest_minimum()
+    if not blender_env.version_at_least(parsed, minimum):
+        return (
+            f"Blender {version} is older than the manifest's blender_version_min "
+            f"{'.'.join(map(str, minimum))}, so the addon refuses to install there"
+        )
+    return None
+
+
+_SKIP = _reason()
+
+
+@unittest.skipIf(_SKIP is not None, _SKIP or "")
+class HeadlessUI(unittest.TestCase):
+    def test_every_panel_draws_and_every_operator_runs(self):
+        binary, _ = blender_env.blender_binary()
+        work = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mocap-ui-")))
+        script = work / "ui_session.py"
+        script.write_text(SESSION)
+        fixture = work / "fixture.json"
+        fixture.write_text(json.dumps({"bones": MIXAMO, "refusal": REFUSAL}))
+        calibration = work / "calibration.json"
+        calibration.write_text(json.dumps(CALIBRATION))
+        take = work / "take.take"
+        take.write_text("not a take: no operator here reads one")
+        # The stand-in daemon the launch operator starts: it creates the socket path it is
+        # given (`--socket <path>` is $1/$2 here) and stays up until it is stopped.
+        fake = work / "fake-daemon.sh"
+        fake.write_text('#!/bin/sh\ntouch "$2"\nexec sleep 300\n')
+        fake.chmod(0o755)
+        env = dict(
+            os.environ,
+            MOCAP_ADDON_ROOT=str(blender_env.ADDON_ROOT),
+            MOCAP_TESTS_ROOT=str(blender_env.TESTS_ROOT),
+            MOCAP_FIXTURE=str(fixture),
+            MOCAP_CALIBRATION=str(calibration),
+            MOCAP_TAKE=str(take),
+            MOCAP_WORK=str(work),
+            MOCAP_FAKE_DAEMON=str(fake),
+        )
+        result = subprocess.run(
+            [
+                binary,
+                "-b",
+                "--factory-startup",
+                "--python-exit-code",
+                "1",
+                "--python",
+                str(script),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=work,
+            timeout=900,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"the UI session failed:\n{result.stdout[-6000:]}\n{result.stderr[-6000:]}",
+        )
+        self.assertIn("UI-OK", result.stdout, result.stderr[-4000:])
+
+
+class WhatIsNotCovered(unittest.TestCase):
+    """The uncovered paths, named rather than left to be noticed."""
+
+    def test_the_modal_path_of_the_stream_operator_needs_a_window(self):
+        """`invoke`'s `RUNNING_MODAL` branch and `modal` itself cannot run in `blender -b`.
+
+        They need `WindowManager.event_timer_add(window=...)` and a window to deliver events,
+        and `-b` has neither. The body the timer runs is `runtime.drain`, which
+        `test_headless_blender.py` drives on the main thread exactly as the timer would, and
+        `test_runtime.py` covers against the stub; what stays unexercised is Blender's own
+        modal dispatch.
+        """
+        from mocap_blender.ui import operators
+
+        self.assertTrue(hasattr(operators.MOCAP_OT_stream, "modal"))
+
+    def test_the_layout_engine_itself_is_not_exercised(self):
+        """A `draw` is called here, but no region is ever laid out: that needs a GPU.
+
+        What `test_headless_ui.py` asserts is what each `draw` *asks* for -- the properties,
+        the operators, the text and the icons, all checked against real RNA. Whether Blender
+        then arranges them legibly is not something a headless run can see.
+        """
+        self.assertIsNotNone(SESSION)
+
+
+class SkipIsExplained(unittest.TestCase):
+    def test_the_reason_is_recorded(self):
+        if _SKIP is None:
+            self.skipTest("the UI session can run in this environment")
+        sys.stderr.write(f"\nheadless UI session skipped: {_SKIP}\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

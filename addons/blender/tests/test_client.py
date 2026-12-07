@@ -97,6 +97,34 @@ class Handshake(ClientCase):
             c.wait_until_connected(timeout=5.0)
         self.assertNotIsInstance(caught.exception, client_mod.VersionMismatch)
 
+    def test_every_known_cause_is_classified_without_reading_the_reason(self):
+        # One wording for all of them, so only the discriminant can be doing the work.
+        for kind in protocol.REFUSAL_KINDS:
+            with self.subTest(kind=kind):
+                d = self.daemon(refuse="refused", refuse_kind=kind)
+                c = self.client(d)
+                c.connect()
+                want = (
+                    client_mod.VersionMismatch
+                    if kind == protocol.REFUSAL_INCOMPATIBLE_VERSION
+                    else client_mod.HandshakeError
+                )
+                with self.assertRaises(want) as caught:
+                    c.wait_until_connected(timeout=5.0)
+                if kind != protocol.REFUSAL_INCOMPATIBLE_VERSION:
+                    self.assertNotIsInstance(caught.exception, client_mod.VersionMismatch)
+
+    def test_a_cause_this_addon_has_never_heard_of_is_still_a_refusal(self):
+        # A newer daemon's cause reads as Other rather than breaking the handshake, which is what
+        # makes adding one a minor change.
+        d = self.daemon(refuse="too many connections", refuse_kind="RateLimited")
+        c = self.client(d)
+        c.connect()
+        with self.assertRaises(client_mod.HandshakeError) as caught:
+            c.wait_until_connected(timeout=5.0)
+        self.assertNotIsInstance(caught.exception, client_mod.VersionMismatch)
+        self.assertIn("too many connections", str(caught.exception))
+
     def test_a_refusal_from_a_daemon_without_the_kind_field_still_decodes(self):
         # An older daemon sends no `kind`; it must read as Other, not crash the handshake.
         d = self.daemon(refuse="some older daemon")

@@ -40,7 +40,9 @@ class MockDaemon:
     protocol_version:
         Version sent in `Welcome`. Use a different major number to exercise the mismatch path.
     refuse:
-        When set, answer `Hello` with `ServerMessage::Refused { reason }` instead.
+        When set, answer `Hello` with `ServerMessage::Refused { kind, reason }` instead.
+    refuse_kind:
+        The refusal's cause; `None` omits the field, as a daemon predating it would.
     handler:
         ``handler(daemon, message)`` called for each decoded `ClientMessage` after the
         handshake. Use `daemon.send` / `daemon.send_bytes` to answer.
@@ -54,7 +56,7 @@ class MockDaemon:
         self,
         protocol_version: tuple[int, int] = protocol.PROTOCOL_VERSION,
         refuse: str | None = None,
-        refuse_kind: str = "IncompatibleVersion",
+        refuse_kind: str | None = "IncompatibleVersion",
         handler: Callable[["MockDaemon", Any], None] | None = None,
         unix: bool = True,
         chunk_size: int | None = None,
