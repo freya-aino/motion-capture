@@ -1,10 +1,20 @@
-"""The headless Blender session from the SPEC's "Testing" section.
+"""The headless Blender sessions from the SPEC's "Testing" section.
 
 `blender -b` registers the addon for real -- every operator, panel and property class through
-`bpy.utils.register_class` -- connects it to a daemon replaying a recorded take, pumps the
-queue the way the modal operator does, and asserts what landed on a real Rigify human meta-rig
-and a real mesh with ARKit-named shape keys. It is the addon's only coverage with a real `bpy`
-behind it; everything else here runs against `tests/stubs/bpy.py`.
+`bpy.utils.register_class` -- connects it to a daemon replaying a take, pumps the queue the way
+the modal operator does, and asserts what landed on a real Rigify human meta-rig and a real
+mesh with ARKit-named shape keys. It is the addon's only coverage with a real `bpy` behind it;
+everything else here runs against `tests/stubs/bpy.py`.
+
+There are **two** sessions, because they can assert different things and neither can assert the
+other's:
+
+* `HeadlessSession` replays a **fixture** through `tests/mock_daemon.py`, in-process. Every
+  value in it was computed by this module, so it can state what every pose and every key has to
+  be, exactly -- and nothing about a real daemon or a real take.
+* `RealDaemonSession` (`ADD-1`) launches the **real `mocap serve`** through the addon's own
+  launch path and bakes a real `mocap rollout` `.take`. It cannot state what the motion is, so
+  it states the relations that hold whatever the motion is; see its own docstring.
 
 Skipping
 --------
@@ -12,21 +22,18 @@ It skips with a message when Blender is absent, when `MOCAP_BLENDER=skip`, or wh
 installed Blender is older than the manifest's `blender_version_min` -- see `blender_env` for
 the conventions, which are `crates/mocap-io/tests/blender_gltf.rs`'s.
 
-What is real here and what is not
----------------------------------
-The daemon is `tests/mock_daemon.py`, running inside the Blender process. That is not a
+What is real in the fixture session and what is not
+---------------------------------------------------
+Its daemon is `tests/mock_daemon.py`, running inside the Blender process. That is not a
 shortcut around the protocol: the mock frames and encodes with this package's own `wire` and
 `cbor`, byte-for-byte as `mocap-core/src/wire.rs` does, and the golden vectors in
 `test_protocol.py` are what tie those bytes to `ciborium`. What it is *not* is the real daemon,
-and it stays the mock on purpose even though `CLI-5` landed one (`ADD-7`): the session's whole
-subject is a take replayed frame by frame with **known expected values**, and the only take this
-workspace can produce is a `mocap rollout` one, whose poses are a procedural clip through the
-solver and so are not values this module could state expectations for. (It can be baked: the
-daemon's own bake job, and its reduction, are asserted against it in `test_daemon_launch.py`,
-outside Blender.) The real daemon's handshake, capability list and session flow are covered
-there too. So nothing *here* covers the daemon's own replay, its bake job or its reduction: the
-take is the fixture below, replayed as `Event::Pose`, and what the session proves is that the
-addon writes correct Blender data from correct protocol messages -- nothing end to end.
+and it stays the mock on purpose: the session's whole subject is a take replayed frame by frame
+with **known expected values**, and a real take's poses are a procedural clip through the
+solver, which no module here can state values for. So nothing in *that* session covers the
+daemon's own replay, its bake job or its reduction: the take is the fixture below, replayed as
+`Event::Pose`, and what it proves is that the addon writes correct Blender data from correct
+protocol messages.
 
 `MOCAP_OT_stream` cannot be exercised: it is a modal operator and `blender -b` has no window,
 so the test calls `runtime.drain` with the same applier the operator uses. Panel `draw` methods
@@ -45,10 +52,10 @@ The third bake is the reduced one (`ADD-3`): the mock answers `Command::Bake`'s 
 `Event::BakeKeys` before the poses, and the session asserts the f-curves carry **only** those
 keys. The key set is this module's fixture, not a reduction of these frames -- `reduce` is
 `mocap-retarget`'s, it is a fixed point, and the addon neither has it nor may have it. That the
-*daemon's* key set is `reduce`'s own output, and is sparser than dense on real motion, is
-`test_daemon_launch.py`'s `test_the_real_daemon_reduces_a_bake_and_sends_the_key_set_before_the_poses`
-(measured there: 1338 keys against 3920 on a 70-frame rollout). The split is deliberate: the
-daemon side needs a real daemon and no Blender, this side needs real Blender and no daemon.
+key set a *real* daemon's `reduce` produces is what real Blender then keys is `RealDaemonSession`'s,
+in one run; `test_daemon_launch.py`'s
+`test_the_real_daemon_reduces_a_bake_and_sends_the_key_set_before_the_poses` measures the same
+reduction over the whole 71-frame rollout with no Blender in it (1338 keys against 3920).
 
 The first two bakes ask for no reduction, and are made to by narrowing the `Welcome`'s
 capability list rather than by changing the daemon: the Bake operator consults nothing else, so
@@ -68,6 +75,8 @@ import unittest
 from pathlib import Path
 
 import blender_env
+import blender_space
+from mocap_blender import cbor
 
 #: Joints the fixture rotates, by index into `pose.rotations`, which `apply_pose` zips with the
 #: armature's pose bones in order. Index-based because bone *mapping* is `ADD-2`; this asserts
@@ -216,27 +225,15 @@ def reduced_expectations(joints: int, face_len: int, channels) -> dict:
     }
 
 
-def _quat_mul(a, b):
-    ax, ay, az, aw = a
-    bx, by, bz, bw = b
-    return (
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-        aw * bw - ax * bx - ay * by - az * bz,
-    )
-
-
 def _expected_rotation_wxyz(q):
     """The Blender-space `(w, x, y, z)` a wire rotation must arrive as.
 
-    Computed here from the SPEC's rule -- conjugation by -90 degrees about X, `c* q c` -- rather
-    than by calling `convert`, so the session is not checked against the module it is checking.
+    The SPEC's rule -- conjugation by -90 degrees about X, `c* q c` -- restated in
+    `blender_space` rather than taken from `convert`, so the session is not checked against the
+    module it is checking. It lives there because the real-daemon session below needs the same
+    rule *inside* Blender, where there is nothing to precompute an expectation from.
     """
-    h = math.sqrt(2.0) / 2.0
-    c = (-h, 0.0, 0.0, h)
-    x, y, z, w = _quat_mul(_quat_mul((-c[0], -c[1], -c[2], c[3]), q), c)
-    return (w, x, y, z)
+    return blender_space.rotation_to_blender_wxyz(q)
 
 
 def _confidence(frame_index: int, joints: int) -> list[float]:
@@ -372,6 +369,7 @@ import addon_utils
 import bpy
 
 import mocap_blender
+from blender_actions import action_curves, only, values_at
 from mocap_blender import faceit, protocol
 from mocap_blender.runtime import runtime
 from mocap_blender.ui import operators
@@ -583,30 +581,6 @@ try:
             id_type, path = baked["channel_targets"][key]
             return (id_type, path, 1)
         raise AssertionError("unknown curve kind " + kind)
-
-    def action_curves(action):
-        """`(id_type, data_path)` -> its f-curves, over every slot of a slotted Action."""
-        out = {}
-        strip = action.layers[0].strips[0]
-        for slot in action.slots:
-            bag = strip.channelbag(slot)
-            if bag is None:
-                continue
-            for fcurve in bag.fcurves:
-                out.setdefault((slot.target_id_type, fcurve.data_path), []).append(fcurve)
-        return out
-
-    def only(curves, handle, index=0):
-        """The one f-curve for `handle` at array index `index`."""
-        for fcurve in curves[handle]:
-            if fcurve.array_index == index:
-                return fcurve
-        raise AssertionError(f"no f-curve {handle} index {index}")
-
-    def values_at(fcurve, want_frames):
-        got = [round(point.co[0], 3) for point in fcurve.keyframe_points]
-        assert got == [float(f) for f in want_frames], f"{fcurve.data_path}: {got}"
-        return [point.co[1] for point in fcurve.keyframe_points]
 
     # The first two bakes are a daemon with no reduction to offer, which is what makes their
     # dense expectations honest: the Bake operator consults the `Welcome`'s capability list and
@@ -884,6 +858,618 @@ class HeadlessSession(unittest.TestCase):
         self.assertIn("HEADLESS-OK", result.stdout, result.stderr[-4000:])
 
 
+# ======================================================================================
+# The real daemon, inside the session (`ADD-1`)
+# ======================================================================================
+
+#: The clip `mocap rollout` exports the real `.take` from, and how many control steps of it.
+#:
+#: The length is the only thing about this take that this module chooses, and it was chosen by
+#: measurement: the daemon's bake *solves* the take before it sends a frame, at about 0.8 s a
+#: frame on the machine this was written on, so the whole 71-frame `walk` costs ~70 s of real
+#: solve. Twelve frames cost ~10 s and reduce to 34.5% of a dense bake against the whole
+#: clip's 34.1%, so nothing measured here needs the other 59 frames -- and the suite does not
+#: pay for them. `test_daemon_launch.py` bakes the whole clip, with no Blender in it.
+ROLLOUT_CLIP = "walk"
+ROLLOUT_STEPS = 12
+
+#: `mocap_io::take`'s container: the file magic, and the magic of the trailer a cleanly closed
+#: recording ends with (a `u64` index offset followed by these 8 bytes).
+TAKE_MAGIC = b"MOCAPTAK"
+TAKE_INDEX_MAGIC = b"MCTKIDX1"
+
+
+def _take_digest(payload: bytes) -> int:
+    """`mocap_io::take::digest`: FNV-1a, 64-bit, over one record's payload."""
+    h = 0xCBF29CE484222325
+    for byte in payload:
+        h = ((h ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def take_records(path) -> list:
+    """Every CBOR record of a real `.take`, read off the file by `mocap-io`'s own layout.
+
+    The layout is `crates/mocap-io/src/take.rs`'s: the magic, a little-endian `u16` container
+    version, then length-prefixed CBOR records -- with an 8-byte payload digest since container
+    version 2 -- and, for a cleanly closed file, a 16-byte trailer.
+
+    Thirty lines of framing rather than a dependency, which this addon may not have. The digest
+    is checked, so a misreading of the framing fails here instead of producing plausible
+    nonsense; the CBOR decode is `mocap_blender.cbor`'s, the same decoder `test_cbor.py` holds
+    against `ciborium`'s golden vectors.
+    """
+    data = Path(path).read_bytes()
+    assert data[:8] == TAKE_MAGIC, data[:8]
+    version = int.from_bytes(data[8:10], "little")
+    assert 1 <= version <= 2, version
+    head = 4 if version < 2 else 12
+    offset, end = 10, len(data)
+    if data[end - 8 :] == TAKE_INDEX_MAGIC:
+        end -= 16
+    records = []
+    while offset < end:
+        length = int.from_bytes(data[offset : offset + 4], "little")
+        payload = data[offset + head : offset + head + length]
+        assert len(payload) == length, f"record at {offset} is truncated"
+        if version >= 2:
+            want = int.from_bytes(data[offset + 4 : offset + 12], "little")
+            assert _take_digest(payload) == want, f"digest of the record at {offset}"
+        records.append(cbor.loads(payload))
+        offset += head + length
+    assert offset == end, f"{end - offset} byte(s) left over"
+    return records
+
+
+def take_frames(path) -> list[list]:
+    """`[frame_index, timestamp]` per frame of a real `.take`, in file order.
+
+    This is the whole of what a test can say in advance about a `mocap rollout` take: its
+    numbering and its clock. The *poses* a bake of it delivers are the canonical solver's
+    output -- they are not in the file, and nothing in this package could predict them.
+    """
+    frames = []
+    for record in take_records(path):
+        if isinstance(record, dict) and "Chunk" in record:
+            for frame in record["Chunk"]["frames"]:
+                frames.append([int(frame["frame_index"]), float(frame["timestamp"])])
+    return frames
+
+
+REAL_SESSION = '''
+"""Runs inside `blender -b`: launches the real `mocap serve` and bakes a real `.take`.
+
+The fixture session's shape with the mock taken out: the daemon is the binary, the take is a
+`mocap rollout` one, and every expectation is a relation rather than a value -- see
+`RealDaemonSession` in the outer module for which relations and why those.
+"""
+
+import json
+import os
+import sys
+
+sys.path.insert(0, os.environ["MOCAP_ADDON_ROOT"])
+sys.path.insert(0, os.environ["MOCAP_TESTS_ROOT"])
+
+import addon_utils
+import bpy
+
+import blender_space
+import mocap_blender
+import waiting
+from blender_actions import action_curves, only, values_at
+from mocap_blender import protocol
+from mocap_blender.runtime import runtime
+from mocap_blender.ui import operators
+
+with open(os.environ["MOCAP_EXPECT"]) as f:
+    expect = json.load(f)
+
+take_path = os.environ["MOCAP_TAKE"]
+socket_path = os.environ["MOCAP_SOCKET"]
+tolerance = expect["tolerance"]
+#: The take's own numbering and clock, read off the file by the outer module.
+take_times = dict((int(index), timestamp) for index, timestamp in expect["take_frames"])
+#: The confidence property's name, which is the addon's own spelling and so is passed in.
+CONFIDENCE_PROP = expect["confidence_prop"]
+
+
+def close(a, b, what):
+    assert abs(float(a) - float(b)) <= tolerance, "%s: %s != %s" % (what, a, b)
+
+
+def curve_of(tag):
+    """One wire `Curve`, externally tagged, as `clip.py`'s `(kind, key)` tuple.
+
+    Restated here rather than decoded with `mocap_blender.clip.curve_from_wire`, because what
+    the daemon's key set *says* is exactly what the writer is being checked against.
+    """
+    if tag == "Root":
+        return ("root",)
+    name = list(tag)[0]
+    return ({"Bone": "bone", "Face": "weight", "Channel": "channel"}[name], tag[name])
+
+
+def frame_of(index):
+    """`BakeWriter.frame_of`: `frame_offset + index - start`, which is `index + 1` here.
+
+    This bake starts at 0 with the default offset of 1, so a take frame lands on the Blender
+    frame one past its own index. Restated for the same reason as everything else here.
+    """
+    return 1 + index
+
+
+# -- the scene: the baseline rig, and no face mesh -- this take carries no face data ---------
+
+addon_utils.enable("rigify", default_set=True)
+bpy.ops.object.armature_human_metarig_add()
+rig = bpy.context.object
+rig.name = "rig"
+
+mocap_blender.register()
+
+settings = bpy.context.scene.mocap
+settings.socket_path = socket_path
+settings.use_tcp_fallback = False
+settings.daemon_path = os.environ["MOCAP_BIN"]
+settings.daemon_args = "serve"
+# The one wait the addon bounds by wall clock on purpose: a daemon that is not coming must not
+# leave the UI waiting (`addons/blender/SPEC.md`, "Launching the daemon"). It bounds the socket
+# appearing, not any work.
+settings.daemon_timeout = 60.0
+settings.mode = "transfer"
+settings.take_path = take_path
+settings.target_armature = rig
+settings.bake_start = 0
+settings.bake_end = 0
+settings.bake_step = 1
+settings.bake_interpolation = expect["interpolation"]
+settings.bake_confidence = True
+
+# The addon's own launch path, through the operator an animator presses.
+assert bpy.ops.mocap.launch_daemon() == {"FINISHED"}
+process = runtime.daemon
+assert process is not None, "launch_daemon kept no handle"
+assert process.running, process.status_line()
+assert list(process.args) == ["serve", "--socket", socket_path], process.args
+try:
+    assert bpy.ops.mocap.connect() == {"FINISHED"}
+    runtime.client.wait_until_connected(timeout=60.0)
+    assert runtime.client.connected, runtime.client.error
+    welcome = runtime.client.welcome
+    # The real daemon's own `Welcome`, not a mock's: its name, its protocol and its capability.
+    assert welcome.server.startswith("mocap-daemon "), welcome.server
+    assert welcome.protocol[0] == protocol.PROTOCOL_VERSION[0], welcome.protocol
+    assert protocol.CAPABILITY_BAKE_REDUCE in welcome.capabilities, welcome.capabilities
+
+    # Every message as it arrived, teed off the client's own queue, so the expectations below
+    # are read from the daemon's bytes rather than from the addon's record of them.
+    wire = []
+    queued = runtime.client.drain
+
+    def teed(limit=256):
+        messages = queued(limit)
+        wire.extend(messages)
+        return messages
+
+    runtime.client.drain = teed
+
+    applier = operators._make_pose_applier(bpy.context)
+    applied = []
+
+    def apply(source, frame):
+        applied.append(frame)
+        applier(source, frame)
+
+    def pump():
+        """One drain on the main thread, as the modal timer would."""
+        return runtime.drain(apply_pose=apply)
+
+    # Every wait here is `waiting.until`: the budget is on *silence*, never on the work
+    # (`DMN-18`). A real solve takes longer on a loaded machine and that is not a defect; a
+    # bake that has stopped talking is.
+    assert bpy.ops.mocap.create_session() == {"FINISHED"}
+    waiting.until(
+        pump,
+        lambda: runtime.session is not None
+        and runtime.rig_described
+        and not runtime.rig_pending,
+        what="the real daemon's session and rig description",
+    )
+
+    # -- the rig, as the daemon described it on the wire ---------------------------------
+    described = None
+    for message in wire:
+        if protocol.server_message_kind(message) != "Response":
+            continue
+        result = protocol.variant_payload(message).get("result")
+        reply = result.get("Ok") if isinstance(result, dict) else None
+        if isinstance(reply, dict) and protocol.variant_name(reply) == "Rig":
+            described = protocol.variant_payload(reply)
+    assert described is not None, "the real daemon never described its rig"
+    joints = described["joints"]
+    assert len(joints) > 1, joints
+    assert len(runtime.groups) == len(joints), (len(runtime.groups), len(joints))
+    assert len(rig.pose.bones) >= len(joints), len(rig.pose.bones)
+
+    # -- the bake ------------------------------------------------------------------------
+    previous = runtime.last_bake
+    assert bpy.ops.mocap.bake() == {"FINISHED"}
+    assert runtime.bake is not None, "mocap.bake started no writer"
+    waiting.until(
+        pump,
+        lambda: runtime.last_bake is not previous,
+        what=lambda: "%d pose(s) applied of %d message(s)" % (len(applied), len(wire)),
+    )
+    writer = runtime.last_bake
+    assert runtime.bake is None, "the writer was not handed over"
+
+    events = [
+        protocol.variant_payload(m)
+        for m in wire
+        if protocol.server_message_kind(m) == "Event"
+    ]
+    names = [protocol.variant_name(e) for e in events]
+    # The solve is the long silence a budget would have failed on; it is not silent, and this
+    # is what says so.
+    assert "Progress" in names, names
+    # The ordering a client's curve allocation depends on, asserted on arrival order: the key
+    # set was *read* before the first pose, not merely sent before it.
+    assert names.count("BakeKeys") == 1, names
+    assert names.index("BakeKeys") < names.index("Pose"), names
+
+    keys = {}
+    for tag, frames in protocol.variant_payload(events[names.index("BakeKeys")])["keys"]:
+        curve = curve_of(tag)
+        assert curve not in keys, curve
+        keys[curve] = sorted(int(f) for f in frames)
+
+    poses = [
+        protocol.variant_payload(e)["frame"]
+        for e in events
+        if protocol.variant_name(e) == "Pose"
+    ]
+    delivered = [int(f["frame_index"]) for f in poses]
+    outcome = protocol.variant_payload(events[names.index("JobFinished")])
+    assert protocol.variant_name(outcome["outcome"]) == "Completed", outcome
+    assert outcome["outcome"]["Completed"]["frames"] == len(delivered), (
+        outcome,
+        len(delivered),
+    )
+
+    # -- against the take ----------------------------------------------------------------
+    # The take's own frames and clock, which is what this session can state in advance: the
+    # bake delivered every frame of the take, in the take's numbering, carrying the take's
+    # timestamps. Nothing renumbered, reordered or invented.
+    assert delivered == sorted(take_times), (delivered, sorted(take_times))
+    for frame in poses:
+        index = int(frame["frame_index"])
+        close(frame["timestamp"], take_times[index], "timestamp of take frame %d" % index)
+    assert writer.offered == len(delivered), writer.summary()
+    assert writer.frames == len(delivered), writer.summary()
+
+    # Why no face layer and no deformation layer appear below: this take has neither, and the
+    # curves of the clip the daemon reduced say so too.
+    for frame in poses:
+        pose = frame["pose"]
+        assert len(pose["rotations"]) == len(joints), len(pose["rotations"])
+        assert not pose.get("face"), pose.get("face")
+        assert not pose.get("channels"), pose.get("channels")
+        assert len(frame["confidence"]) == len(joints), len(frame["confidence"])
+    assert sorted(keys) == sorted(
+        [("root",)] + [("bone", i) for i in range(len(joints))]
+    ), sorted(c for c in keys if c[0] not in ("root", "bone"))
+
+    # -- the key set the writer honoured is the one on the wire ---------------------------
+    # `clip.bake_keys`' decode against this session's own, of the same bytes.
+    assert writer.reduced, writer.summary()
+    assert dict((c, sorted(f)) for c, f in writer.keys.items()) == keys, writer.summary()
+
+    bones = rig.pose.bones
+
+    def handle(curve):
+        """The `(id_type, data_path, components)` one clip curve has to become.
+
+        The bone is the pose bone at the joint's index, which is the applier's own index zip;
+        which bones of a Rigify rig mocap *should* drive is `ADD-6`.
+        """
+        if curve[0] == "root":
+            return ("OBJECT", 'pose.bones["%s"].location' % bones[0].name, 3)
+        return (
+            "OBJECT",
+            'pose.bones["%s"].rotation_quaternion' % bones[curve[1]].name,
+            4,
+        )
+
+    # One handle may be in one layer only, so a flat view over the layers is unambiguous; the
+    # layer partition itself is the fixture session's subject.
+    curves = {}
+    for layer_name, action in writer.actions.items():
+        for key, fcurves in action_curves(action).items():
+            assert key not in curves, (key, layer_name)
+            curves[key] = fcurves
+
+    dense_frames = [frame_of(i) for i in delivered]
+    for curve, frames in sorted(keys.items()):
+        id_type, path, components = handle(curve)
+        fcurves = curves[(id_type, path)]
+        assert len(fcurves) == components, (curve, len(fcurves))
+        for fcurve in fcurves:
+            # The exact frames, which is the whole claim: only the key set's own, and all of
+            # them -- `reduce`'s answer, keyed by real Blender, in one run.
+            values_at(fcurve, [frame_of(i) for i in frames])
+            for point in fcurve.keyframe_points:
+                assert point.interpolation == expect["interpolation"], point.interpolation
+
+    # Confidence is every curve that is not a clip curve, and it is dense: `Clip::curves` has
+    # no confidence curve, so no key set covers it (`ADD-3`).
+    clip_handles = set((handle(c)[0], handle(c)[1]) for c in keys)
+    confidence = sorted(h for h in curves if h not in clip_handles)
+    assert ("OBJECT", '["%s"]' % CONFIDENCE_PROP) in confidence, confidence[:4]
+    assert len(confidence) == len(joints) + 1, len(confidence)
+    for key in confidence:
+        for fcurve in curves[key]:
+            values_at(fcurve, dense_frames)
+
+    # -- the values the kept keys carry --------------------------------------------------
+    # A pose a solver produced cannot be predicted, but the *rule* it has to arrive by can:
+    # `blender_space` is the SPEC's conversion restated, and every kept key has to carry that
+    # rule applied to the pose that arrived on its frame. So a reduction drops keys and does
+    # not resample, and a curve keyed off the wrong frame's pose fails here.
+    by_index = dict((int(f["frame_index"]), f) for f in poses)
+    root = handle(("root",))
+    for axis in range(3):
+        fcurve = only(curves, root[:2], axis)
+        for point in fcurve.keyframe_points:
+            index = int(round(point.co[0])) - 1
+            want = blender_space.position_to_blender(by_index[index]["pose"]["root_position"])
+            close(point.co[1], want[axis], "root axis %d on take frame %d" % (axis, index))
+
+    # Two joints, chosen by the key set rather than by hand: the one it reduced hardest and the
+    # one it reduced least, so neither a curve that lost most of its keys nor one that kept
+    # nearly all of them can be keyed off the wrong frame.
+    bone_keys = dict((c, f) for c, f in keys.items() if c[0] == "bone")
+    sparsest = min(bone_keys, key=lambda c: (len(bone_keys[c]), c[1]))
+    densest = max(bone_keys, key=lambda c: (len(bone_keys[c]), c[1]))
+    assert len(bone_keys[sparsest]) < len(dense_frames), bone_keys[sparsest]
+    for curve in (sparsest, densest):
+        id_type, path, _ = handle(curve)
+        for axis in range(4):
+            fcurve = only(curves, (id_type, path), axis)
+            for point in fcurve.keyframe_points:
+                index = int(round(point.co[0])) - 1
+                rotation = by_index[index]["pose"]["rotations"][curve[1]]
+                want = blender_space.rotation_to_blender_wxyz(rotation)
+                close(
+                    point.co[1],
+                    want[axis],
+                    "joint %d wxyz[%d] on take frame %d" % (curve[1], axis, index),
+                )
+
+    # -- how many keys an animator ends up with ------------------------------------------
+    # Stated exactly, because every term is a decision: the key set's own frames times each
+    # curve's component count, plus confidence, which is dense by definition rather than by
+    # omission.
+    expected_keys = 3 * len(keys[("root",)])
+    expected_keys += 4 * sum(len(f) for f in bone_keys.values())
+    expected_keys += (len(joints) + 1) * len(delivered)
+    assert writer.keyframes == expected_keys, (
+        writer.keyframes,
+        expected_keys,
+        writer.summary(),
+    )
+    assert "reduced keys" in writer.summary(), writer.summary()
+
+    # And it is a reduction rather than a formality. Reported as this run's own measurement
+    # rather than pinned: it is the canonical solver's output on this rollout and would move
+    # with either.
+    reduced_keys = sum(len(f) for f in keys.values())
+    dense_keys = len(keys) * len(delivered)
+    assert reduced_keys * 2 < dense_keys, (reduced_keys, dense_keys)
+
+    # -- one NLA track per layer, and Blender has to accept the result --------------------
+    tracks = dict((t.strips[0].action.name, t.name) for t in rig.animation_data.nla_tracks)
+    for layer_name, action in writer.actions.items():
+        assert tracks.get(action.name) == "mocap:" + layer_name, (layer_name, tracks)
+    assert rig.animation_data.action is None, "an active Action would stack on the NLA result"
+
+    bpy.context.scene.frame_set(dense_frames[-1])
+    bpy.context.view_layer.update()
+    graph = bpy.context.evaluated_depsgraph_get()
+    close(
+        rig.evaluated_get(graph)[CONFIDENCE_PROP],
+        min(by_index[delivered[-1]]["confidence"]),
+        "evaluated confidence on the last baked frame",
+    )
+
+    print(
+        "MEASURED %d frames of %s through a real mocap serve: %d keys of %d dense (%.1f%%), "
+        "plus %d dense confidence keys"
+        % (
+            len(delivered),
+            os.path.basename(take_path),
+            reduced_keys,
+            dense_keys,
+            100.0 * reduced_keys / dense_keys,
+            (len(joints) + 1) * len(delivered),
+        )
+    )
+finally:
+    stopped = bpy.ops.mocap.stop_daemon()
+    mocap_blender.unregister()
+
+assert stopped == {"FINISHED"}, stopped
+assert not process.running, "the daemon this addon started is still running"
+print("REAL-DAEMON-OK")
+'''
+
+
+#: The real-daemon session needs everything the fixture session needs, and the binary as well.
+_REAL_SKIP = _SKIP or blender_env.mocap_binary()[1]
+
+
+@unittest.skipIf(_REAL_SKIP is not None, _REAL_SKIP or "")
+class RealDaemonSession(unittest.TestCase):
+    """`ADD-1`: a real `mocap serve` replaying a real `.take`, inside a real Blender session.
+
+    What this covers that no other test does, because it is the combination rather than any one
+    of the parts: the addon's launch path starts the real daemon *inside* Blender, the real
+    daemon solves and reduces a real `mocap rollout` take, and real Blender f-curves end up
+    carrying exactly the key set `mocap_retarget::clip::reduce` produced. `ADD-3`'s claim that
+    "the keys an animator gets are `reduce`'s own output" was an inference across two tests
+    before this: the fixture session honoured a key set *this module* wrote, and
+    `test_daemon_launch.py` measured the daemon's key set with no Blender in it.
+
+    Where the expectations come from, since the poses cannot be predicted
+    --------------------------------------------------------------------
+    A `mocap rollout` take's poses are the canonical solver's output; nothing in Python can say
+    what they are, and a session that recomputed them would be asserting a second
+    implementation. So this session states no values of its own. It states:
+
+    * what the **take file** says -- its frame numbering and its clock, read off the file by
+      `take_frames` through `mocap-io`'s documented container, digest and all. The bake has to
+      deliver those frames, in that order, carrying those timestamps.
+    * what the **daemon put on the wire** -- the key set, decoded from the teed messages by
+      this module's own `curve_of` rather than by `mocap_blender.clip`. Every f-curve has to be
+      keyed on exactly those frames, and `BakeKeys` has to have arrived before the first pose.
+    * the **rule**, for the values: `blender_space` is the SPEC's Y-up/Z-up conversion written
+      out a second time, and a kept key has to carry that rule applied to the pose that arrived
+      on its frame. That is what makes "a reduction drops keys, it does not resample" a
+      measurement here rather than a hope.
+
+    What it does not state is how sparse the reduction is: that is reported, not pinned, with
+    only "it is at least half" asserted -- the figure is `reduce`'s own on this rollout and
+    moves with either.
+
+    Cost: ~12 s of real solve, which is why the take is `ROLLOUT_STEPS` frames and not the
+    whole clip. It skips with a message where Blender or the `mocap` binary is missing, like
+    every other real-consumer test here.
+    """
+
+    def test_a_real_daemon_in_blender_bakes_a_real_take_into_reduces_own_key_set(self):
+        blender, _ = blender_env.blender_binary()
+        mocap_bin, _ = blender_env.mocap_binary()
+        # Both are present or this class skipped; stated so the paths below are paths.
+        assert blender is not None and mocap_bin is not None, _REAL_SKIP
+        work = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mocap-real-")))
+
+        take = work / f"{ROLLOUT_CLIP}.take"
+        made = subprocess.run(
+            [
+                mocap_bin, "rollout",
+                "--clip", ROLLOUT_CLIP,
+                "--steps", str(ROLLOUT_STEPS),
+                "--out", str(take),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(made.returncode, 0, made.stderr[-2000:])
+        frames = take_frames(take)
+        # Read before Blender is started, so a take that is not what this expects fails here
+        # with the take's own numbers rather than inside the session.
+        self.assertEqual(
+            [index for index, _ in frames],
+            list(range(ROLLOUT_STEPS)),
+            f"`mocap rollout --steps {ROLLOUT_STEPS}` wrote {len(frames)} frame(s)",
+        )
+
+        script = work / "real_session.py"
+        script.write_text(REAL_SESSION)
+        expected = work / "expect.json"
+        expected.write_text(
+            json.dumps(
+                {
+                    "take_frames": frames,
+                    "tolerance": TOLERANCE,
+                    "interpolation": INTERPOLATION,
+                    "confidence_prop": "mocap_confidence",
+                }
+            )
+        )
+        env = dict(
+            os.environ,
+            MOCAP_ADDON_ROOT=str(blender_env.ADDON_ROOT),
+            MOCAP_TESTS_ROOT=str(blender_env.TESTS_ROOT),
+            MOCAP_BIN=str(mocap_bin),
+            MOCAP_TAKE=str(take),
+            MOCAP_SOCKET=str(work / "daemon.sock"),
+            MOCAP_EXPECT=str(expected),
+        )
+        result = subprocess.run(
+            [blender, "-b", "--factory-startup", "--python-exit-code", "1",
+             "--python", str(script)],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=work,
+            # A backstop against a Blender that dies without saying so, not a budget on the
+            # bake: the session's own waits bound silence and nothing else (`waiting.until`).
+            timeout=900,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"the real-daemon session failed:\n{result.stdout[-4000:]}\n{result.stderr[-4000:]}",
+        )
+        self.assertIn("REAL-DAEMON-OK", result.stdout, result.stderr[-4000:])
+        measured = [
+            line for line in result.stdout.splitlines() if line.startswith("MEASURED ")
+        ]
+        self.assertEqual(len(measured), 1, result.stdout[-2000:])
+        sys.stderr.write("\n" + measured[0][len("MEASURED ") :] + "\n")
+
+
+class RealTakeReader(unittest.TestCase):
+    """`take_records`' framing, checked where it is cheap: on bytes this module wrote."""
+
+    def _framed(self, payloads, version: int = 2) -> bytes:
+        out = bytearray(TAKE_MAGIC + version.to_bytes(2, "little"))
+        for payload in payloads:
+            out += len(payload).to_bytes(4, "little")
+            if version >= 2:
+                out += _take_digest(payload).to_bytes(8, "little")
+            out += payload
+        return bytes(out)
+
+    def _write(self, data: bytes) -> Path:
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "t.take"
+        path.write_bytes(data)
+        return path
+
+    def test_the_digest_is_the_hash_mocap_io_documents(self):
+        """FNV-1a's own test vector, so a transcription slip is not a silent pass."""
+        self.assertEqual(_take_digest(b""), 0xCBF29CE484222325)
+        self.assertEqual(_take_digest(b"a"), 0xAF63DC4C8601EC8C)
+
+    def test_records_are_read_in_file_order(self):
+        payloads = [cbor.dumps({"Header": {"schema": 1}}), cbor.dumps({"Index": []})]
+        self.assertEqual(
+            take_records(self._write(self._framed(payloads))),
+            [{"Header": {"schema": 1}}, {"Index": []}],
+        )
+
+    def test_a_damaged_payload_is_refused_rather_than_decoded(self):
+        data = bytearray(self._framed([cbor.dumps({"Index": [1, 2, 3]})]))
+        data[-1] ^= 0xFF
+        with self.assertRaises(AssertionError) as caught:
+            take_records(self._write(bytes(data)))
+        self.assertIn("digest", str(caught.exception))
+
+    def test_the_trailer_of_a_cleanly_closed_file_is_not_a_record(self):
+        data = self._framed([cbor.dumps({"Index": []})])
+        data += (len(data)).to_bytes(8, "little") + TAKE_INDEX_MAGIC
+        self.assertEqual(take_records(self._write(data)), [{"Index": []}])
+
+    def test_a_version_one_container_has_no_digest_field(self):
+        payload = cbor.dumps({"Header": {"schema": 1}})
+        self.assertEqual(
+            take_records(self._write(self._framed([payload], version=1))),
+            [{"Header": {"schema": 1}}],
+        )
+
+
 class TakeFixture(unittest.TestCase):
     """The fixture is checked where it is cheap to check: outside Blender."""
 
@@ -907,6 +1493,16 @@ class TakeFixture(unittest.TestCase):
         want = convert.rotation_to_blender_wxyz(q)
         for got, expected in zip(_expected_rotation_wxyz(q), want):
             self.assertAlmostEqual(got, expected, places=9)
+
+    def test_the_expected_position_matches_the_addons_own_converter(self):
+        """The same for `position_to_blender`, which the real-daemon session states roots by."""
+        from mocap_blender import convert
+
+        p = (0.25, 1.5, -0.75)
+        for got, expected in zip(
+            blender_space.position_to_blender(p), convert.position_to_blender(p)
+        ):
+            self.assertAlmostEqual(got, expected, places=12)
 
     def test_every_weight_stays_inside_a_shape_keys_slider_range(self):
         """A weight over 1.0 would be clamped by Blender, and the bake would read it back."""
@@ -936,6 +1532,12 @@ class SkipIsExplained(unittest.TestCase):
         if _SKIP is None:
             self.skipTest("the headless session can run in this environment")
         sys.stderr.write(f"\nheadless Blender session skipped: {_SKIP}\n")
+
+    def test_the_real_daemon_sessions_reason_is_recorded(self):
+        """Its own reason, because it can skip for one more cause: an unbuilt `mocap`."""
+        if _REAL_SKIP is None:
+            self.skipTest("the real-daemon session can run in this environment")
+        sys.stderr.write(f"\nreal-daemon Blender session skipped: {_REAL_SKIP}\n")
 
 
 if __name__ == "__main__":

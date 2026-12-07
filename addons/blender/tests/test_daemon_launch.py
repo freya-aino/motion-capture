@@ -36,6 +36,7 @@ import unittest
 from pathlib import Path
 
 import blender_env
+import waiting
 from mocap_blender import client as client_mod
 from mocap_blender import clip, daemon, protocol, rigmap
 from mocap_blender import runtime as runtime_mod
@@ -356,29 +357,27 @@ class RealDaemon(unittest.TestCase):
         """Collect messages until `done(messages)`; the budget is on *silence*, not on the work.
 
         The rule `DMN-18` settled for the daemon's own socket tests, applied to this side of the
-        socket: a solve on a loaded machine takes longer than the same solve on an idle one, so
-        a wall-clock deadline on the whole wait fails for the one reason that is not a defect.
-        A bake is never legitimately silent -- it reports progress through the solve and then
-        streams poses -- so silence is exactly the thing worth bounding, and the failure says
-        which silence it found.
+        socket -- see `waiting.until`, which is where it lives now that the real-daemon Blender
+        session waits by it too. A bake is never legitimately silent, so silence is exactly the
+        thing worth bounding, and the failure says which silence it found.
         """
         seen: list = []
-        start = last = time.monotonic()
-        while True:
+
+        def poll():
             messages = c.drain()
-            if messages:
-                seen.extend(messages)
-                last = time.monotonic()
-                if done(seen):
-                    return seen
-            elif time.monotonic() - last > idle:
-                waited = time.monotonic() - start
-                self.fail(
-                    f"{len(seen)} message(s) and then {idle} s of silence ({waited:.1f} s in "
-                    f"all): the bake stopped before this test's condition was met"
-                )
-            else:
-                time.sleep(0.01)
+            seen.extend(messages)
+            return len(messages)
+
+        try:
+            waiting.until(
+                poll,
+                lambda: done(seen),
+                idle=idle,
+                what=lambda: f"{len(seen)} message(s) and then silence",
+            )
+        except waiting.Stalled as stalled:
+            self.fail(str(stalled))
+        return seen
 
     def test_the_real_daemon_reduces_a_bake_and_sends_the_key_set_before_the_poses(self):
         """`ADD-3` end to end: the addon asks, the real daemon reduces, the addon decodes it.
