@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import bpy
 
-from . import operators, panels, properties
+from . import operators, overlay, panels, properties
 
 __all__ = ["CLASSES", "register", "unregister"]
 
@@ -23,6 +23,9 @@ def register() -> None:
 
 
 def unregister() -> None:
+    # A viewport draw handler outlives `unregister_class`, so one left behind would call into
+    # unregistered code on the next redraw.
+    overlay.unregister_all()
     properties.unregister_properties()
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

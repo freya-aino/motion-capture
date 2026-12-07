@@ -155,6 +155,7 @@ class Archive(unittest.TestCase):
             "ui/panels.py",
             "ui/properties.py",
             "ui/bake.py",
+            "ui/overlay.py",
         ):
             self.assertIn(name, self.names)
 

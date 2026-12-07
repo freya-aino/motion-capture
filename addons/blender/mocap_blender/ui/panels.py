@@ -25,6 +25,8 @@ import bpy
 from .. import calibration as calibration_mod
 from .. import rigmap
 from ..runtime import runtime
+from . import bake as bake_mod
+from . import overlay as overlay_mod
 from . import properties
 
 __all__ = ["CLASSES"]
@@ -220,6 +222,45 @@ class MOCAP_PT_conformance(_Base):
             layout.label(text=runtime.last_error, icon="ERROR")
 
 
+class MOCAP_PT_channels(_Base):
+    """The deformation-channel declaration (`ADD-2`), which is character setup's.
+
+    One row per channel the stream has carried, each pointed at a shape key, a custom property
+    or a bone's scale. The rows come from `mocap.declare_channels` rather than from a list held
+    here: the canonical channel list is rig data and `Reply::Rig` does not carry it (`ADD-8`).
+    """
+
+    bl_idname = "MOCAP_PT_channels"
+    bl_label = "Deformation channels"
+    bl_parent_id = "MOCAP_PT_character"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        s = context.scene.mocap
+        layout = self.layout
+        layout.operator("mocap.declare_channels")
+        if not s.deform_channels:
+            if runtime.channels_seen:
+                layout.label(text="Run Declare channels for the channels seen so far")
+            else:
+                layout.label(text="No deformation channel has arrived yet")
+            return
+        armature = s.target_armature
+        keys = getattr(getattr(s.face_mesh, "data", None), "shape_keys", None)
+        for entry in s.deform_channels:
+            row = layout.row(align=True)
+            row.label(text=entry.channel)
+            row.prop(entry, "target", text="")
+            if entry.target == bake_mod.KIND_KEY and keys is not None:
+                row.prop_search(entry, "shape_key", keys, "key_blocks", text="")
+            elif entry.target == bake_mod.KIND_SCALE:
+                if armature is not None and armature.type == "ARMATURE":
+                    row.prop_search(entry, "bone", armature.data, "bones", text="")
+                else:
+                    row.label(text="", icon="ERROR")
+                row.prop(entry, "mode", text="")
+
+
 class MOCAP_PT_style(_Base):
     bl_idname = "MOCAP_PT_style"
     bl_label = "Style"
@@ -271,6 +312,11 @@ class MOCAP_PT_debug(_Base):
         layout.prop(s, "show_physical_body")
         layout.prop(s, "show_fused_skeleton")
         layout.prop(s, "show_confidence")
+        # What each toggle is drawing, and what it cannot: the Physical Body has no stream
+        # (`ui/overlay.py`), an image-space observation is not viewport geometry, and an
+        # overlay with no frame yet says so instead of looking broken.
+        for line in overlay_mod.status_lines(s):
+            layout.label(text=line, icon="INFO")
         layout.label(text=f"{runtime.messages_seen} message(s) drained")
 
 
@@ -285,6 +331,7 @@ CLASSES = (
     MOCAP_PT_import,
     MOCAP_PT_character,
     MOCAP_PT_conformance,
+    MOCAP_PT_channels,
     MOCAP_PT_style,
     MOCAP_PT_bake,
     MOCAP_PT_debug,

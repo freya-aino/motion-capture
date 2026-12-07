@@ -104,5 +104,136 @@ class Summary(unittest.TestCase):
         self.assertEqual(w.summary(), "nothing baked")
 
 
+class _Key:
+    def __init__(self, name):
+        self.name = name
+        self.value = 0.0
+
+
+class _Keys:
+    """A `Key` datablock's `key_blocks`, which is all `resolve_channel` looks at."""
+
+    def __init__(self, names):
+        self.name = "Key"
+        self.key_blocks = {n: _Key(n) for n in names}
+
+
+class _Mesh:
+    def __init__(self, names):
+        self.data = type("Data", (), {"shape_keys": _Keys(names)})()
+
+
+class ChannelScale(unittest.TestCase):
+    """`channel_scale` against `mocap_rig::deformation::bone_scales`, which defines it.
+
+    The Rust cannot be called from here, so what is asserted is the two properties that
+    identify the formulas rather than a copy of their arithmetic: axial preserves volume and
+    limb does not scale across the bone at all.
+    """
+
+    def test_axial_preserves_volume_exactly(self):
+        for value in (-0.3, -0.05, 0.0, 0.4, 2.0):
+            sx, sy, sz = bake.channel_scale(bake.MODE_AXIAL, value)
+            self.assertAlmostEqual(sx * sy * sz, 1.0, places=12, msg=value)
+            self.assertAlmostEqual(sy, 1.0 + value, places=12)
+            self.assertEqual(sx, sz, "the cross-section is isotropic, so no roll convention")
+
+    def test_limb_stretches_only_along_the_bone(self):
+        self.assertEqual(bake.channel_scale(bake.MODE_LIMB, 0.3), (1.0, 1.3, 1.0))
+
+    def test_a_channel_at_rest_is_the_identity(self):
+        """`s = 0` writes no deformation channel at all (`DMN-11`), and a zero that does arrive
+        must leave the bone exactly where it was."""
+        for mode in bake.SCALE_MODES:
+            self.assertEqual(bake.channel_scale(mode, 0.0), (1.0, 1.0, 1.0))
+
+    def test_a_value_that_would_invert_the_bone_leaves_it_at_rest(self):
+        """The rig file's own `min`/`max` clamp is rig data the addon does not carry; the one
+        bound it can apply itself is that a bone is not collapsed or mirrored."""
+        for mode in bake.SCALE_MODES:
+            self.assertEqual(bake.channel_scale(mode, -1.0), (1.0, 1.0, 1.0))
+            self.assertEqual(bake.channel_scale(mode, -4.0), (1.0, 1.0, 1.0))
+
+
+class ChannelTargets(unittest.TestCase):
+    def test_undeclared_is_the_shape_key_where_the_character_has_one(self):
+        mesh = _Mesh(["squash"])
+        self.assertEqual(
+            bake.resolve_channel(mesh, "squash"), (bake.KIND_KEY, "squash", "")
+        )
+
+    def test_undeclared_falls_back_to_a_custom_property(self):
+        self.assertEqual(
+            bake.resolve_channel(_Mesh([]), "stretch_torso"),
+            (bake.KIND_PROP, "mocap_stretch_torso", ""),
+        )
+
+    def test_a_declaration_wins_over_the_default(self):
+        """Bone scale is reachable *only* through the declaration: nothing guesses a bone."""
+        declared = {"stretch_torso": bake.ChannelTarget(bake.KIND_SCALE, "spine", "axial")}
+        self.assertEqual(
+            bake.resolve_channel(_Mesh(["stretch_torso"]), "stretch_torso", declared),
+            (bake.KIND_SCALE, "spine", "axial"),
+        )
+
+    def test_an_incomplete_declaration_behaves_as_if_it_were_not_there(self):
+        """A scale row with no bone, and a mode this build does not know: both are half-filled
+        rows, and a half-filled row must bake as it did before it was added."""
+        for target in (
+            bake.ChannelTarget(bake.KIND_SCALE, "", "axial"),
+            bake.ChannelTarget(bake.KIND_SCALE, "spine", "sideways"),
+            bake.ChannelTarget(bake.KIND_KEY, ""),
+        ):
+            self.assertEqual(
+                bake.resolve_channel(_Mesh([]), "squash", {"squash": target}),
+                (bake.KIND_PROP, "mocap_squash", ""),
+                target,
+            )
+
+
+class _Bone:
+    def __init__(self):
+        self.scale = (1.0, 1.0, 1.0)
+
+
+class _Armature:
+    def __init__(self, names):
+        self.pose = type("Pose", (), {"bones": {n: _Bone() for n in names}})()
+        self._props = {}
+
+    def __setitem__(self, key, value):
+        self._props[key] = value
+
+    def get(self, key, default=None):
+        return self._props.get(key, default)
+
+
+class ScaleAccumulation(unittest.TestCase):
+    def targets(self):
+        return {
+            "stretch_torso": bake.ChannelTarget(bake.KIND_SCALE, "spine", bake.MODE_AXIAL),
+            "limb_torso": bake.ChannelTarget(bake.KIND_SCALE, "spine", bake.MODE_LIMB),
+        }
+
+    def test_two_channels_on_one_bone_multiply(self):
+        """`bone_scales` multiplies into one accumulator per joint; so does this."""
+        scales = bake.scale_bones(
+            _Armature(["spine"]), None, {"stretch_torso": 0.2, "limb_torso": 0.5}, self.targets()
+        )
+        axial = bake.channel_scale(bake.MODE_AXIAL, 0.2)
+        limb = bake.channel_scale(bake.MODE_LIMB, 0.5)
+        self.assertEqual(len(scales), 1)
+        for axis, got in enumerate(scales["spine"]):
+            self.assertAlmostEqual(got, axial[axis] * limb[axis], places=12)
+
+    def test_a_declared_bone_with_no_value_this_frame_returns_to_rest(self):
+        """`bone_scales` starts from 1 every frame, so a channel that stops has to let go."""
+        scales = bake.scale_bones(_Armature(["spine"]), None, {}, self.targets())
+        self.assertEqual(scales, {"spine": (1.0, 1.0, 1.0)})
+
+    def test_without_a_declaration_nothing_is_scaled(self):
+        self.assertEqual(bake.scale_bones(_Armature(["spine"]), None, {"squash": 1.0}), {})
+
+
 if __name__ == "__main__":
     unittest.main()

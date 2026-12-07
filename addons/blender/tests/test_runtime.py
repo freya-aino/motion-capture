@@ -248,6 +248,91 @@ class Dispatch(unittest.TestCase):
         self.assertIsNone(self.runtime.session)
 
 
+class WhatTheOverlaysRead(unittest.TestCase):
+    """`ADD-2`: the two overlays that can draw read what the dispatch now keeps.
+
+    Both were being dropped on the floor before this: `Event::Frame` was not handled at all,
+    and a pose frame's `confidence` reached the applier and nowhere else.
+    """
+
+    def setUp(self):
+        self.runtime = Runtime()
+
+    def test_a_perception_frame_is_kept_for_the_fused_skeleton_overlay(self):
+        body = {"session": 2, "frame": {"frame_index": 5, "subjects": []}}
+        self.runtime.client = FakeClient([{"Event": {"Frame": body}}])
+        self.runtime.drain()
+        self.assertEqual(self.runtime.frame, body)
+
+    def test_a_pose_frames_confidence_is_kept(self):
+        frame = {"frame_index": 0, "pose": {"rotations": []}, "confidence": [0.9, 0.2]}
+        self.runtime.client = FakeClient([{"Event": {"Pose": {"source": 1, "frame": frame}}}])
+        self.runtime.drain()
+        self.assertEqual(self.runtime.confidence, (0.9, 0.2))
+
+    def test_an_empty_confidence_stays_empty_rather_than_becoming_ones(self):
+        """`PoseFrame.confidence` empty is the daemon's "all 1"; filling it in here would be a
+        measurement nobody made, and the overlay draws nothing instead."""
+        frame = {"frame_index": 0, "pose": {"rotations": []}, "confidence": []}
+        self.runtime.client = FakeClient([{"Event": {"Pose": {"source": 1, "frame": frame}}}])
+        self.runtime.drain()
+        self.assertEqual(self.runtime.confidence, ())
+
+    def test_the_channels_seen_are_what_the_declaration_is_offered(self):
+        """The addon holds no channel list of its own (`ADD-8`), so the stream is the list."""
+        self.runtime.client = FakeClient(
+            [
+                {
+                    "Event": {
+                        "Pose": {
+                            "source": 1,
+                            "frame": {"pose": {"channels": {"stretch_torso": 0.2}}},
+                        }
+                    }
+                },
+                {
+                    "Event": {
+                        "Pose": {
+                            "source": 1,
+                            "frame": {"pose": {"channels": {"limb_arm_l": 0.1, "stretch_torso": 0.0}}},
+                        }
+                    }
+                },
+            ]
+        )
+        self.runtime.drain()
+        self.assertEqual(self.runtime.channels_seen, ("limb_arm_l", "stretch_torso"))
+
+    def test_disconnecting_forgets_the_streams_but_keeps_the_channel_list(self):
+        """A declaration the user filled in survives a reconnect, and so must the list it was
+        declared from; the last frame and confidence are stale and go."""
+        self.runtime.client = FakeClient([])
+        self.runtime.frame = {"session": 1}
+        self.runtime.confidence = (0.5,)
+        self.runtime.channels_seen = ("stretch_torso",)
+        self.runtime.disconnect()
+        self.assertIsNone(self.runtime.frame)
+        self.assertEqual(self.runtime.confidence, ())
+        self.assertEqual(self.runtime.channels_seen, ("stretch_torso",))
+
+    def test_subscribing_names_the_whole_stream_set(self):
+        """`Session::subscribe` replaces the connection's `Subscriber`, so the list is the whole
+        subscription; `Runtime` sends what it is given and remembers no set of its own."""
+        client = FakeClient([])
+        self.runtime.client = client
+        self.runtime.session = 3
+        self.assertIsNotNone(self.runtime.subscribe(["Poses", "Frames"]))
+        self.assertEqual(
+            client.requests, [protocol.Commands.subscribe(3, ["Poses", "Frames"])]
+        )
+
+    def test_without_a_session_there_is_nothing_to_subscribe_to(self):
+        client = FakeClient([])
+        self.runtime.client = client
+        self.assertIsNone(self.runtime.subscribe(["Poses"]))
+        self.assertEqual(client.requests, [])
+
+
 def rig_reply(request_id, joints, skeleton_id="canonical55", face_set="arkit52"):
     """A `Response` carrying `Reply::Rig`, shaped as the daemon sends it."""
     return {

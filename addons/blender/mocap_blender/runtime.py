@@ -8,14 +8,53 @@ socket work stays on the client's worker thread.
 from __future__ import annotations
 
 import threading
-from typing import Any
+from typing import Any, Protocol
 
 from . import clip as clip_mod
 from . import client as client_mod
 from . import daemon as daemon_mod
 from . import protocol
 
-__all__ = ["Runtime", "runtime"]
+__all__ = ["ClientLike", "Runtime", "runtime"]
+
+
+class ClientLike(Protocol):
+    """Exactly what this module uses of `client.DaemonClient`, and nothing more.
+
+    Structural, so the real client satisfies it by having the surface rather than by inheriting
+    anything, and so a test's stand-in is a `Runtime.client` a type checker accepts -- which is
+    the whole reason it is written down: `tests/test_runtime.py` drives the dispatch with a fake
+    client, and that is the supported way to use this class, not a trick the annotation should
+    reject. It is also narrower than `DaemonClient`: `send`, `call`, `push_frame` and the waits
+    are the UI layer's, and a protocol that listed them would reject a stand-in for things this
+    module never asks of it. The snapshot fields are read-only here because they are read-only on the client:
+    they are `@property`, computed from the worker thread's state.
+    """
+
+    @property
+    def state(self) -> str: ...
+
+    @property
+    def error(self) -> str | None: ...
+
+    @property
+    def welcome(self) -> Any: ...
+
+    @property
+    def transport(self) -> str: ...
+
+    @property
+    def connected(self) -> bool: ...
+
+    def supports(self, capability: str) -> bool: ...
+
+    def request(self, command: Any) -> int: ...
+
+    def drain(self, limit: int = 256) -> list[Any]: ...
+
+    def close(self) -> None: ...
+
+    def request_describe_rig(self, skeleton_id: str, session: Any = None) -> int | None: ...
 
 
 class _Unasked:
@@ -33,7 +72,7 @@ class Runtime:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self.client: client_mod.DaemonClient | None = None
+        self.client: ClientLike | None = None
         self.session: int | None = None
         self.job: int | None = None
         self.cancel: client_mod.CancelToken | None = None
@@ -52,6 +91,20 @@ class Runtime:
         self.daemon: daemon_mod.DaemonProcess | None = None
         #: The calibration last pushed, as `calibration.parse` returned it, for the UI to show.
         self.calibration: dict | None = None
+        #: The last `Event::Frame` body (`{"session": .., "frame": Frame}`), which is the
+        #: Perception Stream's own fused observation and the only thing the fused-skeleton
+        #: overlay has to draw (`ADD-2`, "The debug overlays"). Kept as the decoded dict: the
+        #: overlay reads `subjects[].body.joints` and nothing here interprets it.
+        self.frame: dict | None = None
+        #: The last pose frame's per-joint `confidence`, for the confidence overlay. Empty is
+        #: the daemon's own "all 1" (`PoseFrame.confidence`), so it is kept empty rather than
+        #: filled with ones -- a flat curve would claim a measurement nobody made.
+        self.confidence: tuple[float, ...] = ()
+        #: Deformation channel names that have actually arrived, in sorted order: what the
+        #: channel declaration is a declaration *of*. The addon holds no channel list of its
+        #: own (the canonical one is rig data, which `ADD-8` stopped mirroring), so the only
+        #: honest source is the stream.
+        self.channels_seen: tuple[str, ...] = ()
         #: The session's rig as the daemon described it (`protocol.RigDescription`), or `None`
         #: while nothing has been described -- which is both "not asked yet" and "this daemon
         #: does not advertise `describe_rig`". `ADD-8`: the layer partition reads its `groups`,
@@ -130,6 +183,10 @@ class Runtime:
         self.rig = None
         self.rig_session = _UNASKED
         self._rig_request = None
+        self.frame = None
+        self.confidence = ()
+        # `channels_seen` is deliberately *not* cleared: a declaration the user has already
+        # filled in survives a reconnect, and so must the list it was declared from.
         self.finish_bake()
 
     # -- the session's rig (`ADD-8`) --------------------------------------------------
@@ -160,6 +217,20 @@ class Runtime:
         self.rig = None
         self._rig_request = request_id
         return request_id
+
+    def subscribe(self, streams) -> int | None:
+        """Subscribe this connection to `streams` for the active session; `None` if it cannot.
+
+        **The list is the whole subscription, not an addition.** `Session::subscribe` drops the
+        connection's previous `Subscriber` and pushes the new one, so a client that subscribes
+        to `Frames` alone has unsubscribed itself from `Poses`. Every caller therefore names the
+        full set it wants, and nothing here remembers a set of its own.
+        """
+        if self.client is None or self.session is None:
+            return None
+        return self.client.request(
+            protocol.Commands.subscribe(self.session, list(streams))
+        )
 
     @property
     def groups(self) -> tuple:
@@ -294,9 +365,18 @@ class Runtime:
             writer = self.bake
             if writer is not None and body.get("job") == self.job:
                 writer.adopt_keys(clip_mod.bake_keys(body))
-        elif name in ("Pose", "Engine") and apply_pose is not None:
-            source = body.get("source", body.get("session"))
-            apply_pose(source, body.get("frame"))
+        elif name == "Frame":
+            # The Perception Stream's own frame. Kept rather than dropped, because it is what
+            # the fused-skeleton overlay draws; nothing else reads it.
+            self.frame = body
+        elif name in ("Pose", "Engine"):
+            frame = body.get("frame")
+            if isinstance(frame, dict):
+                self.confidence = tuple(frame.get("confidence") or ())
+                self._note_channels(frame)
+            if apply_pose is not None:
+                source = body.get("source", body.get("session"))
+                apply_pose(source, frame)
         elif name == "JobFinished":
             self.progress = None
             outcome = body.get("outcome")
@@ -306,6 +386,13 @@ class Runtime:
             # the frames that did arrive, and losing them would be worse than keeping them.
             self.finish_bake()
             self.job = None
+
+    def _note_channels(self, frame) -> None:
+        """Remember which deformation channels this stream carries, in sorted order."""
+        channels = (frame.get("pose") or {}).get("channels") or {}
+        if not channels or set(channels).issubset(self.channels_seen):
+            return
+        self.channels_seen = tuple(sorted(set(self.channels_seen) | set(channels)))
 
     def finish_bake(self) -> None:
         """Close the bake in flight, if any, and keep the writer as `last_bake`."""

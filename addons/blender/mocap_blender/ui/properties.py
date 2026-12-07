@@ -21,15 +21,19 @@ from .. import client as client_mod
 from .. import daemon as daemon_mod
 from .. import protocol
 from .. import rigmap
+from . import bake
 
 __all__ = [
     "MocapBoneMapEntry",
+    "MocapDeformChannel",
     "MocapSettings",
     "MocapPreferences",
     "ADDON_PACKAGE",
     "preferences",
     "daemon_path",
     "bone_overrides",
+    "bone_names",
+    "channel_targets",
     "CLASSES",
 ]
 
@@ -50,6 +54,81 @@ class MocapBoneMapEntry(bpy.types.PropertyGroup):
     bone: bpy.props.StringProperty(name="Bone")
     #: `auto`, `manual`, `ambiguous` or `missing`, as `rigmap.BoneMap.rows` reports it.
     state: bpy.props.StringProperty(name="State", default="missing")
+
+
+class MocapDeformChannel(bpy.types.PropertyGroup):
+    """One row of the **deformation-channel declaration** (`ADD-2`).
+
+    `addons/blender/SPEC.md`, "Data mapping", puts this in character setup: a deformation
+    channel is mapped onto a shape key, a custom property or **bone scale**, and bone scale is
+    the one that cannot be guessed -- it names a bone of *this* armature, which only the user
+    knows. So the declaration is a collection the user fills, one row per channel the stream
+    has actually carried (`mocap.declare_channels`), and `target` defaults to `auto`: exactly
+    what the bake did before the declaration existed, named rather than implied.
+    """
+
+    #: The channel's name as `PoseFrame.pose.channels` spells it (`stretch_torso`, ...).
+    channel: bpy.props.StringProperty(name="Channel")
+    target: bpy.props.EnumProperty(
+        name="Target",
+        description="What this channel drives on the character",
+        items=[
+            (
+                "auto",
+                "Automatic",
+                (
+                    "A shape key of the channel's own name where the character has one, else "
+                    "a mocap_<channel> custom property on the armature"
+                ),
+            ),
+            (bake.KIND_KEY, "Shape key", "A shape key on the face mesh, named below"),
+            (
+                bake.KIND_PROP,
+                "Custom property",
+                "A mocap_<channel> custom property on the armature, for a driver to read",
+            ),
+            (
+                bake.KIND_SCALE,
+                "Bone scale",
+                "The scale of a pose bone, as mocap-rig's deformation layer defines it",
+            ),
+        ],
+        default="auto",
+    )
+    #: The shape key `target == "key"` writes to; empty means the channel's own name.
+    shape_key: bpy.props.StringProperty(name="Shape key")
+    #: The pose bone `target == "scale"` scales. A row with none is incomplete and behaves as
+    #: `auto` rather than silently scaling nothing.
+    bone: bpy.props.StringProperty(name="Bone")
+    mode: bpy.props.EnumProperty(
+        name="Mode",
+        description=(
+            "How the value scales the bone, mirroring mocap-rig's ChannelKind: axial preserves "
+            "volume (1+v along the bone, 1/sqrt(1+v) across it), limb stretches only along it"
+        ),
+        items=[
+            (bake.MODE_AXIAL, "Axial", "Volume-preserving squash and stretch"),
+            (bake.MODE_LIMB, "Limb", "Stretch along the bone only"),
+        ],
+        default=bake.MODE_AXIAL,
+    )
+
+
+def _sync_overlays(_self, context) -> None:
+    """Add or remove the viewport draw handlers when a Debug toggle changes.
+
+    Imported here rather than at module level because `overlay` reads these settings: the
+    update callback is the one direction that would close the cycle. Called from the property
+    rather than from a panel's `draw`, because a `draw` decides nothing (`panels`).
+    """
+    from . import overlay
+
+    settings = context.scene.mocap if context.scene is not None else None
+    overlay.sync(settings)
+    # The fused skeleton is the one overlay whose data has to be *asked* for: `Event::Frame` is
+    # the Perception Stream, which a session sends only to a subscriber.
+    if settings is not None and settings.show_fused_skeleton:
+        overlay.request_streams()
 
 
 class MocapSettings(bpy.types.PropertyGroup):
@@ -151,6 +230,7 @@ class MocapSettings(bpy.types.PropertyGroup):
         ),
         default=False,
     )
+    deform_channels: bpy.props.CollectionProperty(type=MocapDeformChannel)
     show_mapped_joints: bpy.props.BoolProperty(
         name="Show mapped joints",
         description="List every joint in the conformance report, not only the unmapped ones",
@@ -207,10 +287,28 @@ class MocapSettings(bpy.types.PropertyGroup):
         default="BEZIER",
     )
 
-    # Debug overlays
-    show_physical_body: bpy.props.BoolProperty(name="Physical Body", default=False)
-    show_fused_skeleton: bpy.props.BoolProperty(name="Fused skeleton", default=False)
-    show_confidence: bpy.props.BoolProperty(name="Confidence", default=False)
+    # Debug overlays. Two draw (`ui/overlay.py`); the Physical Body has no stream to draw
+    # from, which the Debug panel says rather than leaving a dead toggle (`ADD-2`).
+    show_physical_body: bpy.props.BoolProperty(
+        name="Physical Body",
+        description=(
+            "Nothing is drawn: no protocol stream carries the simulated body. StreamKind is "
+            "Frames, Poses, Engine and Governor, and none of them is a BodyState"
+        ),
+        default=False,
+    )
+    show_fused_skeleton: bpy.props.BoolProperty(
+        name="Fused skeleton",
+        description="Draw the Perception Stream's own fused joints (Event::Frame) in the viewport",
+        default=False,
+        update=_sync_overlays,
+    )
+    show_confidence: bpy.props.BoolProperty(
+        name="Confidence",
+        description="Colour the driven bones by the last pose frame's per-joint confidence",
+        default=False,
+        update=_sync_overlays,
+    )
 
 
 class MocapPreferences(bpy.types.AddonPreferences):
@@ -264,7 +362,49 @@ def bone_overrides(settings) -> dict:
     }
 
 
-CLASSES = (MocapBoneMapEntry, MocapSettings, MocapPreferences)
+def bone_names(settings):
+    """Pose-bone name per joint index, or `None` to zip poses onto pose bones by index.
+
+    `None` is the baseline behaviour and the default: which bones a Rigify rig should be driven
+    through is still `ADD-6`'s question, so turning the map on is the user's choice. The applier,
+    the bake writer and the confidence overlay all resolve bones through this one answer, so
+    they cannot disagree about which bone a joint is.
+    """
+    armature = settings.target_armature
+    if not settings.use_bone_map or armature is None or armature.type != "ARMATURE":
+        return None
+    mapping = rigmap.map_bones(list(armature.data.bones.keys()), bone_overrides(settings))
+    return [name or "" for name in mapping.by_index]
+
+
+def channel_targets(settings) -> dict:
+    """`{channel: bake.ChannelTarget}` from the declaration, skipping the `auto` rows.
+
+    An `auto` row is not a declaration -- it is the default spelled out -- so it is left out
+    and `bake.resolve_channel` answers for it as it always did. A row whose target needs a name
+    it does not have (a scale with no bone) is left in deliberately: `resolve_channel` reads it
+    as incomplete and falls back, which is one rule in one place rather than two filters.
+    """
+    out = {}
+    for entry in settings.deform_channels:
+        if not entry.channel or entry.target == "auto":
+            continue
+        if entry.target == bake.KIND_KEY:
+            out[entry.channel] = bake.ChannelTarget(
+                bake.KIND_KEY, entry.shape_key or entry.channel
+            )
+        elif entry.target == bake.KIND_PROP:
+            out[entry.channel] = bake.ChannelTarget(
+                bake.KIND_PROP, bake.CHANNEL_PREFIX + entry.channel
+            )
+        elif entry.target == bake.KIND_SCALE:
+            out[entry.channel] = bake.ChannelTarget(
+                bake.KIND_SCALE, entry.bone, entry.mode
+            )
+    return out
+
+
+CLASSES = (MocapBoneMapEntry, MocapDeformChannel, MocapSettings, MocapPreferences)
 
 
 def register_properties() -> None:

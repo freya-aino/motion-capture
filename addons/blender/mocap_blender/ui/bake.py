@@ -12,8 +12,10 @@ Per frame it keys:
 
 * the root bone's `location` (3 f-curves) and one `rotation_quaternion` per joint (4 each),
 * the mapped ARKit/Faceit shape keys' `value` on the face mesh's shape-key datablock,
-* every deformation channel the frame carries, on a shape key of the same name where the
-  character has one and on a `mocap_<name>` custom property of the armature otherwise,
+* every deformation channel the frame carries, on whatever character setup's declaration points
+  it at -- a shape key, a `mocap_<name>` custom property or a pose bone's `scale` -- defaulting
+  to a shape key of the channel's own name where the character has one and the custom property
+  otherwise (`resolve_channel`),
 * and, unless switched off, the frame's confidence.
 
 The layer representation, and why
@@ -74,6 +76,9 @@ cannot describe its rig -- keys every bone into `body` rather than inventing a s
 
 from __future__ import annotations
 
+import math
+from typing import NamedTuple
+
 import bpy
 
 from .. import clip, faceit
@@ -83,7 +88,16 @@ __all__ = [
     "CONFIDENCE_LAYER",
     "CONFIDENCE_PROP",
     "CHANNEL_PREFIX",
+    "KIND_KEY",
+    "KIND_PROP",
+    "KIND_SCALE",
+    "MODE_AXIAL",
+    "MODE_LIMB",
+    "SCALE_MODES",
+    "ChannelTarget",
+    "channel_scale",
     "resolve_channel",
+    "scale_bones",
     "apply_channels",
     "BakeWriter",
 ]
@@ -100,6 +114,65 @@ CONFIDENCE_PROP = "mocap_confidence"
 #: Prefix for the custom property a deformation channel lands on when no shape key matches.
 CHANNEL_PREFIX = "mocap_"
 
+#: The three things a deformation channel can drive, as `ChannelTarget.kind` spells them.
+KIND_KEY = "key"
+KIND_PROP = "prop"
+KIND_SCALE = "scale"
+
+#: How a declared bone-scale channel scales its bone, mirroring `mocap_rig::rig::ChannelKind`'s
+#: two scaling kinds as `mocap_rig::deformation::bone_scales` applies them. The other two kinds
+#: are not scales there either: `SpineCurve` folds into rotations (which the daemon has already
+#: applied by the time a pose arrives here) and `Shape` is a morph target, which is `KIND_KEY`.
+MODE_AXIAL = "axial"
+MODE_LIMB = "limb"
+SCALE_MODES = (MODE_AXIAL, MODE_LIMB)
+
+
+class ChannelTarget(NamedTuple):
+    """Where one deformation channel is written, as `resolve_channel` answers it.
+
+    `kind` is `KIND_KEY` (a shape key named `target`), `KIND_PROP` (a custom property named
+    `target` on the armature) or `KIND_SCALE` (the scale of the pose bone named `target`, in
+    `mode`). `mode` is empty for everything but a scale.
+    """
+
+    kind: str
+    target: str
+    mode: str = ""
+
+
+def channel_scale(mode: str, value: float) -> tuple[float, float, float]:
+    """A channel value as a pose-bone scale, mirroring `mocap_rig::deformation::bone_scales`.
+
+    That function is the one definition of what a deformation channel does to a bone, and this
+    is its two scaling cases, in bone-local axes with Y along the bone:
+
+    * `MODE_AXIAL`: ``sa = 1 + v`` along the bone and ``1 / sqrt(sa)`` across it, so the
+      scale preserves volume -- ``sx * sy * sz == 1`` exactly;
+    * `MODE_LIMB`: ``1 + v`` along the bone and nothing across it, so a limb stretches without
+      thinning.
+
+    **Why the axes need no roll convention.** Both cases are isotropic across the bone (axial
+    scales X and Z by the same factor, limb scales neither), so which of the daemon's
+    cross-section axes is Blender's X does not arise. A channel that scaled X and Z differently
+    would need one; `mocap-rig` defines none.
+
+    **The clamp is not here.** `bone_scales` clamps `v` to the channel's own `min`/`max` from
+    the rig file, which is rig data the addon does not carry (`ADD-8`: the description is names
+    and groups). The one bound this *can* apply is that a bone may not be inverted or collapsed,
+    so a value at or below -1 leaves the bone at rest rather than writing an infinite or
+    negative scale, and a declaration is not the place to discover that a channel is out of
+    range.
+    """
+    v = float(value)
+    if v <= -1.0:
+        return (1.0, 1.0, 1.0)
+    along = 1.0 + v
+    if mode == MODE_LIMB:
+        return (1.0, along, 1.0)
+    across = 1.0 / math.sqrt(along)
+    return (across, along, across)
+
 _ID_OBJECT = "OBJECT"
 _ID_KEY = "KEY"
 
@@ -109,32 +182,77 @@ def _shape_keys(face_mesh):
     return getattr(getattr(face_mesh, "data", None), "shape_keys", None)
 
 
-def resolve_channel(face_mesh, name: str) -> tuple[str, str]:
+def resolve_channel(face_mesh, name: str, declared=None) -> ChannelTarget:
     """Where deformation channel `name` is written.
 
-    ``("key", <shape key name>)`` when the character carries a shape key of that name -- the
-    SPEC's "deformation shapes" -- and ``("prop", "mocap_<name>")`` otherwise, a custom property
-    on the armature that a driver or a Rigify control can pick up. Mapping a channel onto *bone
-    scale* needs the channel declaration that character setup does not collect yet (`ADD-2`),
-    so that target is not offered here rather than being guessed at.
+    The **declaration** wins: `declared` is `{channel: ChannelTarget}` as character setup
+    collected it (`properties.channel_targets`), which is the only way a channel reaches bone
+    scale -- the SPEC's "Data mapping" line puts that choice in character setup, and nothing
+    here guesses which bone a channel means. A declaration naming a scale with no bone, or a
+    mode this build does not know, is *incomplete* rather than wrong and falls through to the
+    default below, so a half-filled row behaves as it did before it was added.
+
+    The default, unchanged and the behaviour of every character that declares nothing:
+    `KIND_KEY` on a shape key of the channel's own name where the character has one -- the
+    SPEC's "deformation shapes" -- and `KIND_PROP` on a `mocap_<name>` custom property of the
+    armature otherwise, which a driver or a Rigify control can pick up.
     """
+    target = (declared or {}).get(name)
+    if target is not None:
+        if target.kind == KIND_SCALE and target.target and target.mode in SCALE_MODES:
+            return target
+        if target.kind in (KIND_KEY, KIND_PROP) and target.target:
+            return target
     keys = _shape_keys(face_mesh)
     if keys is not None and name in keys.key_blocks:
-        return ("key", name)
-    return ("prop", CHANNEL_PREFIX + name)
+        return ChannelTarget(KIND_KEY, name)
+    return ChannelTarget(KIND_PROP, CHANNEL_PREFIX + name)
 
 
-def apply_channels(armature, face_mesh, channels) -> None:
-    """Write a frame's deformation channels to wherever `resolve_channel` sends them."""
-    if not channels:
-        return
+def scale_bones(armature, face_mesh, channels, declared=None) -> dict:
+    """`{bone name: (sx, sy, sz)}` for the declared bone-scale channels of one frame.
+
+    Every bone a declaration names is in the result, at rest scale when its channels are all
+    zero or absent: `bone_scales` starts each frame from 1 rather than accumulating, so a
+    channel that returns to rest has to put its bone back. Two channels on one bone **multiply**
+    componentwise, which is what `bone_scales` does with its per-joint accumulator.
+    """
+    if not declared or armature is None:
+        return {}
+    scales: dict[str, list[float]] = {}
+    for name in declared:
+        resolved = resolve_channel(face_mesh, name, declared)
+        if resolved.kind != KIND_SCALE:
+            continue
+        accumulated = scales.setdefault(resolved.target, [1.0, 1.0, 1.0])
+        value = (channels or {}).get(name)
+        if value is None:
+            continue
+        for axis, factor in enumerate(channel_scale(resolved.mode, value)):
+            accumulated[axis] *= factor
+    return {bone: tuple(scale) for bone, scale in scales.items()}
+
+
+def apply_channels(armature, face_mesh, channels, declared=None) -> None:
+    """Write a frame's deformation channels to wherever `resolve_channel` sends them.
+
+    The scales are written for every declared bone even when the frame carries no value for
+    the channel, so switching a channel off returns its bone to rest instead of freezing it.
+    """
     keys = _shape_keys(face_mesh)
-    for name, value in channels.items():
-        kind, target = resolve_channel(face_mesh, name)
-        if kind == "key" and keys is not None:
-            keys.key_blocks[target].value = float(value)
-        elif kind == "prop" and armature is not None:
-            armature[target] = float(value)
+    for name, value in (channels or {}).items():
+        resolved = resolve_channel(face_mesh, name, declared)
+        if resolved.kind == KIND_KEY and keys is not None:
+            if resolved.target in keys.key_blocks:
+                keys.key_blocks[resolved.target].value = float(value)
+        elif resolved.kind == KIND_PROP and armature is not None:
+            armature[resolved.target] = float(value)
+    if armature is None:
+        return
+    for bone_name, scale in scale_bones(armature, face_mesh, channels, declared).items():
+        bone = armature.pose.bones.get(bone_name)
+        if bone is not None:
+            bone.scale = scale
 
 
 class _LayerAction:
@@ -204,6 +322,7 @@ class BakeWriter:
         frame_offset: int = 1,
         bones=None,
         groups=(),
+        channels=None,
     ) -> None:
         self.armature = armature
         self.face_mesh = face_mesh
@@ -224,6 +343,10 @@ class BakeWriter:
         #: not advertise `describe_rig` -- and then every bone keys into `body`, which is what
         #: `clip.layer_of` answers for a joint whose group is unknown.
         self.groups = tuple(groups)
+        #: The deformation-channel declaration, `{channel: ChannelTarget}` as character setup
+        #: collected it (`properties.channel_targets`). `None` or empty is the undeclared
+        #: default: shape key where the character has one, custom property otherwise.
+        self.channel_targets = dict(channels) if channels else {}
         #: The reduced key set, as `clip.bake_keys` decoded it: `{curve: {frame_index, ...}}`,
         #: or `None` for a dense bake. `adopt_keys` is the only writer.
         self.keys: dict[tuple, frozenset] | None = None
@@ -380,25 +503,49 @@ class BakeWriter:
             )
 
     def _key_channels(self, pose, frame: int, index: int) -> None:
-        """Every `Curve::Channel`, on the target `resolve_channel` picked."""
+        """Every `Curve::Channel`, on the target `resolve_channel` picked.
+
+        A declared bone-scale channel keys the bone's three `scale` components instead of a
+        weight or a property. Two channels can be declared onto one bone, and then there is
+        **one** curve for both: the key set names channels, so the bone is keyed on the frames
+        *any* of its channels is keyed on -- the union, because the alternative drops a key
+        another channel asked for. Only bones this frame carries a channel for are keyed; a
+        declared channel that never arrives gets no flat curve claiming it was measured.
+        """
         channels = pose.get("channels") or {}
         if not channels:
             return
         keys = _shape_keys(self.face_mesh)
         layer = self._layer(clip.DEFORMATION)
+        scaled: dict[str, list[str]] = {}
         for name in sorted(channels):
+            resolved = resolve_channel(self.face_mesh, name, self.channel_targets)
+            if resolved.kind == KIND_SCALE:
+                scaled.setdefault(resolved.target, []).append(name)
+                continue
             if not self.wants((clip.CHANNEL, name), index):
                 continue
-            kind, target = resolve_channel(self.face_mesh, name)
-            if kind == "key" and keys is not None:
+            if resolved.kind == KIND_KEY and keys is not None:
                 layer.key(
-                    _ID_KEY, keys.name, f'key_blocks["{target}"].value', 0, frame,
-                    keys.key_blocks[target].value, self.interpolation,
+                    _ID_KEY, keys.name, f'key_blocks["{resolved.target}"].value', 0, frame,
+                    keys.key_blocks[resolved.target].value, self.interpolation,
                 )
-            elif kind == "prop":
+            elif resolved.kind == KIND_PROP:
                 layer.key(
-                    _ID_OBJECT, self.armature.name, f'["{target}"]', 0, frame,
-                    self.armature.get(target, 0.0), self.interpolation,
+                    _ID_OBJECT, self.armature.name, f'["{resolved.target}"]', 0, frame,
+                    self.armature.get(resolved.target, 0.0), self.interpolation,
+                )
+        for bone_name in sorted(scaled):
+            if not any(self.wants((clip.CHANNEL, n), index) for n in scaled[bone_name]):
+                continue
+            bone = self.armature.pose.bones.get(bone_name)
+            if bone is None:
+                continue
+            path = f'pose.bones["{bone_name}"].scale'
+            for axis in range(3):
+                layer.key(
+                    _ID_OBJECT, self.armature.name, path, axis, frame,
+                    bone.scale[axis], self.interpolation,
                 )
 
     def _key_confidence(self, pose_frame, frame: int) -> None:

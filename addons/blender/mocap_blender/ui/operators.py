@@ -49,20 +49,10 @@ def _style(settings):
     )
 
 
-def _bone_names(settings):
-    """Pose-bone name per joint index, or `None` to zip poses onto pose bones by index.
-
-    `None` is the baseline behaviour and the default: which bones a Rigify rig should be driven
-    through is still `ADD-6`'s question, so turning the map on is the user's choice. With the
-    map on, the applier *and* the bake writer get the same list, so keys land on the bones the
-    poses were written to.
-    """
-    armature = settings.target_armature
-    if not settings.use_bone_map or armature is None or armature.type != "ARMATURE":
-        return None
-    names = list(armature.data.bones.keys())
-    mapping = rigmap.map_bones(names, properties.bone_overrides(settings))
-    return [name or "" for name in mapping.by_index]
+#: Pose-bone name per joint index, or `None` for the index zip. It lives in `properties` now,
+#: because the confidence overlay resolves bones through the same answer as the applier and the
+#: bake writer; this name is kept because it is what the headless UI session calls.
+_bone_names = properties.bone_names
 
 
 class MOCAP_OT_connect(bpy.types.Operator):
@@ -318,6 +308,9 @@ class MOCAP_OT_bake(bpy.types.Operator):
             interpolation=settings.bake_interpolation,
             confidence=settings.bake_confidence,
             bones=_bone_names(settings),
+            # The deformation-channel declaration (`ADD-2`): the writer keys a declared channel
+            # on whatever it was pointed at, bone scale included.
+            channels=properties.channel_targets(settings),
             # The layer partition's joint groups, from the daemon's own description of this
             # session's rig (`ADD-8`). Empty only when the daemon cannot describe it, which
             # the refusal above has already ruled out for the case where one is coming.
@@ -386,6 +379,44 @@ class MOCAP_OT_push_calibration(bpy.types.Operator):
         runtime.client.send(protocol.push_calibration(runtime.session, calibration))
         runtime.calibration = calibration
         self.report({"INFO"}, calibration_mod.summary(calibration))
+        return {"FINISHED"}
+
+
+class MOCAP_OT_declare_channels(bpy.types.Operator):
+    bl_idname = "mocap.declare_channels"
+    bl_label = "Declare channels"
+    bl_description = (
+        "Fill the deformation-channel declaration with one row per channel the daemon has "
+        "actually sent, so each can be pointed at a shape key, a custom property or bone scale"
+    )
+
+    def execute(self, context):
+        settings = _settings(context)
+        seen = runtime.channels_seen
+        if not seen:
+            # The addon holds no channel list of its own: the canonical one is rig data, and
+            # `Reply::Rig` carries names and groups rather than channels (`ADD-8`). So the only
+            # honest list is the one the stream has carried, and saying so beats offering rows
+            # for channels this daemon may never send.
+            self.report(
+                {"ERROR"},
+                "no deformation channel has arrived yet; run a take and declare them then",
+            )
+            return {"CANCELLED"}
+        # Rows the user has already filled in are kept: a declaration is work, and a second
+        # take must not undo it. Only the channels that are new are added.
+        declared = {entry.channel for entry in settings.deform_channels}
+        added = 0
+        for name in seen:
+            if name in declared:
+                continue
+            entry = settings.deform_channels.add()
+            entry.channel = name
+            added += 1
+        self.report(
+            {"INFO"},
+            f"{len(seen)} channel(s) seen, {added} new; pick a target for each",
+        )
         return {"FINISHED"}
 
 
@@ -459,6 +490,8 @@ def _make_pose_applier(context):
     unit_scale = context.scene.unit_settings.scale_length
     # Resolved once per drain, not per frame: the map is a name match over the whole armature.
     bone_names = _bone_names(settings)
+    # Resolved once per drain for the same reason: the declaration is scene data, not per-frame.
+    declared = properties.channel_targets(settings)
     cache: dict[tuple, faceit.ShapeKeyMap] = {}
 
     def driven(bones):
@@ -495,7 +528,7 @@ def _make_pose_applier(context):
             for index, key_name in enumerate(mapping(keys).by_index):
                 if key_name is not None and index < len(weights):
                     keys.key_blocks[key_name].value = weights[index]
-        bake.apply_channels(armature, mesh, pose.get("channels"))
+        bake.apply_channels(armature, mesh, pose.get("channels"), declared)
         writer = runtime.bake
         if writer is not None:
             writer.key(pose_frame)
@@ -530,5 +563,6 @@ CLASSES = (
     MOCAP_OT_check_character,
     MOCAP_OT_push_calibration,
     MOCAP_OT_map_bones,
+    MOCAP_OT_declare_channels,
     MOCAP_OT_stream,
 )

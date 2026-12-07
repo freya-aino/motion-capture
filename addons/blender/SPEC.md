@@ -1,6 +1,6 @@
 # 07 Blender Addon
 
-Status: Python layer implemented, UI and packaging exercised in a headless Blender, the rig asked for rather than mirrored · Owner: freya · Last revised: 2026-12-07
+Status: Python layer implemented, UI and packaging exercised in a headless Blender, the rig asked for rather than mirrored, deformation channels declared and the overlays drawn · Owner: freya · Last revised: 2026-12-07
 
 ## Principle
 A **thin, pure-Python addon** with no native code. All computation lives in `mocap-daemon`; the addon only manages UI, scene data and a socket connection. This keeps GPU contexts and long-running work out of Blender's process.
@@ -26,15 +26,17 @@ A **thin, pure-Python addon** with no native code. All computation lives in `moc
 | Transfer | Transfer mode: process a Take with progress and cancel, then bake; Live takes can be re-processed in Transfer mode |
 | Takes | Record, list, load, replay Takes; store as Blender Actions |
 | Import | Import external mocap (BVH) as a Take to drive the mapper |
-| Character setup | Choose target armature; name matching maps what it can and the bone-mapping UI (the Conformance panel) is where the rest is filled in, with a conformance report that warns on twist/helper bones, which are never driven; face blendshape mapping. See "Character setup, measured" -- *proportion fit* is still absent (`ADD-2`) |
-| Style | Temperature slider `s`, text prompt field, camera selector, toggle squash/stretch. The camera is a *name*: only one from the pushed calibration resolves on the daemon, and a scene camera needs `CORE-6` -- see "The camera the addon can honestly offer" |
-| Bake | Bake result to keyframes/Actions (including deformation channels as bone scale / shape keys) with range, step and interpolation options. Implemented as one Action per layer on its own NLA track, plus a confidence channel; see "The bake". Keys are **reduced** when the daemon advertises `bake_reduce`: the addon asks for a reduction and keys the key set the daemon's `reduce` resolved to, with confidence left dense. Bone scale as a channel target waits on the deformation-channel declaration character setup still does not collect (`ADD-2`). |
-| Debug | Toggles for the Physical Body, the fused skeleton and the confidence overlay. The toggles exist and are drawn; **no overlay is drawn from them** -- a viewport overlay needs a GPU draw handler nothing headless can exercise (`ADD-2`) |
+| Character setup | Choose target armature; name matching maps what it can and the bone-mapping UI (the Conformance panel) is where the rest is filled in, with a conformance report that warns on twist/helper bones, which are never driven; face blendshape mapping, and the **deformation-channel declaration** that says what each channel drives. See "Character setup, measured" -- *proportion fit* is still absent, and is blocked rather than unwritten (`ADD-2`) |
+| Style | Temperature slider `s`, text prompt field, camera selector, toggle squash/stretch. The camera is a *name*: only one from the pushed calibration resolves on the daemon. A scene camera still stages nothing, and no longer for want of the protocol -- `CORE-6` and `DMN-14` landed `Style::view`; what is missing is this client sending it (`ADD-2`), see "The camera the addon can honestly offer" |
+| Bake | Bake result to keyframes/Actions (including deformation channels as bone scale / shape keys) with range, step and interpolation options. Implemented as one Action per layer on its own NLA track, plus a confidence channel; see "The bake". Keys are **reduced** when the daemon advertises `bake_reduce`: the addon asks for a reduction and keys the key set the daemon's `reduce` resolved to, with confidence left dense. **Bone scale now lands**: a channel declared onto a bone keys that bone's three `scale` components, with the value `mocap-rig`'s own `bone_scales` defines -- see "The deformation-channel declaration". |
+| Debug | Toggles for the Physical Body, the fused skeleton and the confidence overlay. **Two of the three draw** (`ui/overlay.py`): the fused skeleton from `Event::Frame`'s own joints and the confidence from the pose stream's per-joint values. The **Physical Body draws nothing and cannot**: no stream carries a simulated body, which the panel says rather than leaving a dead toggle (`ADD-2`) |
 
 ## Data mapping
 - Coordinate conversion Y-up ↔ Z-up and unit handling in one place in the addon.
 - Rotations applied in the armature's rotation mode (quaternion preferred).
-- Deformation channels mapped to custom properties / shape keys declared during character setup.
+- Deformation channels mapped to bone scale, shape keys or custom properties, **declared during
+  character setup** (the Deformation channels panel). The rows are the channels the stream has
+  carried, not a list held here; see "The deformation-channel declaration".
 
 ## Packaging and install
 `tools/build_extension.py` builds the extension zip: plain CPython and the standard library, the
@@ -81,7 +83,7 @@ Rigify-generated rigs have control bones on top of deform bones. Whether the bak
 ## Rig baseline and deformation
 Baseline is the Rigify human meta-rig as loaded by **Blender 5.2.2 LTS** (see the decision
 below; `crates/mocap-rig/SPEC.md` and `canonical_rig.toml` still say 5.2.3 and are `RIG-7`'s to
-correct). On bake, the Canonical Rig's effectors map to the IK controls of a Rigify-generated rig; deformation layer channels are written as bone scale, shape keys (including the deformation shapes) and, in Blender only, optional lattice/curve drivers. Of those targets the bake writes **shape keys** today, falling back to a `mocap_<name>` custom property; bone scale and the drivers need the channel declaration `ADD-2` collects. Animators can refine all of it with the usual Rigify tools.
+correct). On bake, the Canonical Rig's effectors map to the IK controls of a Rigify-generated rig; deformation layer channels are written as bone scale, shape keys (including the deformation shapes) and, in Blender only, optional lattice/curve drivers. Of those targets the bake writes **shape keys**, a `mocap_<name>` custom property, and now **bone scale** -- whichever the channel declaration names (see "The deformation-channel declaration"). The lattice/curve drivers are still not written, and the custom property is the hook a user drives one from. Animators can refine all of it with the usual Rigify tools.
 
 ## Role per mode
 **Transfer** is the primary Blender workflow: results arrive as animation priors -- layered Actions, keyframe-reduced against the daemon's own `reduce` where the daemon offers one (`ADD-3`; the confidence channel stays dense, for the reason in "The bake"). **Live** output targets a game engine; Blender can attach as a preview client but is not the delivery target.
@@ -103,9 +105,10 @@ Blender, and that is where everything verified lives.
 | `rigmap.py` | Canonical-joint name matching for an arbitrary armature, with the conformance report the UI edits: tolerant of case, separators, side spelling, zero padding and a small explicit synonym table, and refusing to guess a numbered spine segment. See "Character setup, measured". |
 | `calibration.py` | Reads the capture system's calibration file into the `Calibration` `PushCalibration` carries, validates its shape field by field, and reports which cameras can actually stage. It never estimates anything. |
 | `daemon.py` | Launching the daemon as a subprocess: bounded waits, readiness as the *socket* rather than the process, and every failure a message. See "Launching the daemon". |
-| `runtime.py` | The process-wide connection state and the event dispatch the modal timer drives: the bake writer handed over when `Event::JobFinished` arrives, `Event::BakeKeys` handed to the bake in flight when it names this job, the session and job ids adopted from `Reply::SessionCreated`/`JobStarted`, the daemon's `Err` kept verbatim, and the handle of a daemon the addon itself started. |
-| `ui/` | The eleven panels of the feature table plus the Conformance child panel, their nineteen operators, the scene properties and the addon preferences. Declarative; `bpy` is imported only from `register()`. |
-| `ui/bake.py` | The bake writer: one Action per layer on its own NLA track, Faceit shape-key keyframes, deformation channels and the confidence channel. See "The bake" below. |
+| `runtime.py` | The process-wide connection state and the event dispatch the modal timer drives: the bake writer handed over when `Event::JobFinished` arrives, `Event::BakeKeys` handed to the bake in flight when it names this job, the session and job ids adopted from `Reply::SessionCreated`/`JobStarted`, the daemon's `Err` kept verbatim, the last `Event::Frame` and the last frame's `confidence` for the overlays, which deformation channels have been seen, and the handle of a daemon the addon itself started. `ClientLike` is the client surface it uses, as a structural `Protocol`, so a test's stand-in client is a `Runtime.client` a type checker accepts. |
+| `ui/` | The eleven panels of the feature table plus the Conformance and Deformation channels child panels, their twenty operators, the scene properties and the addon preferences. Declarative; `bpy` is imported only from `register()`. |
+| `ui/bake.py` | The bake writer: one Action per layer on its own NLA track, Faceit shape-key keyframes, deformation channels -- shape key, custom property or bone scale, as declared -- and the confidence channel. See "The bake" below. |
+| `ui/overlay.py` | The two debug overlays that can draw, and the one that cannot: the fused skeleton from `Event::Frame`, the confidence from the pose stream, and the Physical Body, which no stream carries. The geometry is plain Python and the GPU is touched only inside the draw handler. See "The debug overlays". |
 
 ### Classifying a refusal
 The handshake branches on `Refused`'s `RefusalKind`, not on its wording: an `IncompatibleVersion`
@@ -288,7 +291,8 @@ joining them needs a real daemon inside the Blender session, which is `ADD-1`'s 
 ### The UI, and what a headless run cannot see
 `tests/test_headless_ui.py` is the other half of the headless coverage: it registers the addon in
 `blender -b` and, against the same in-process mock daemon, runs **every operator** and calls
-**every panel's `draw`**.
+**every panel's `draw`**. It also drives the two parts of `ADD-2` that landed -- the
+deformation-channel declaration and the overlays' handlers -- each in its own section above.
 
 Every operator, both ways round. Each one is run with nothing connected and has to refuse with a
 message -- Blender turns an operator's `{'ERROR'}` report into a `RuntimeError` when it is called
@@ -317,7 +321,7 @@ some state, so no operator is UI nobody can reach.
 | --- | --- | --- |
 | `MOCAP_OT_stream`'s `RUNNING_MODAL` path and `modal` | A modal operator needs `window_manager.event_timer_add(window=...)` and a window to deliver events; `blender -b` has neither. Its `invoke` refusal and its `cancel` *are* called directly. | The timer body is `runtime.drain(apply_pose=...)`, which both headless sessions drive on the main thread exactly as the timer would. |
 | Blender's layout engine | Laying out a region needs a window and a GPU. The recording layout above flattens `row`/`column`/`box`. | Nothing. What a `draw` asks for is asserted; whether Blender arranges it legibly is not. |
-| The debug overlays | A viewport overlay is a GPU draw handler. The toggles are drawn; nothing draws from them. | Nothing -- they are not implemented (`ADD-2`). |
+| `GPUBatch.draw` for the two overlays | A draw needs a region and a view matrix. The handlers, the shader and the batch *are* built here, after the session's own `gpu.init()`; this one call is not made. | Everything above it: see "The debug overlays". |
 | The addon preferences | `context.preferences.addons` has no entry for a checkout registered by calling `register()`. | `tests/test_packaging.py`, which installs the built zip and reads the preference through the real addon entry. |
 
 Two defects in `runtime.py` were found by running the operators and are fixed. `Reply::SessionCreated`
@@ -355,11 +359,161 @@ Rigify rig should be driven through is still `ADD-6`'s open question and this it
 place to answer it. The UI session asserts the difference: with the map on, a rotation lands on
 `mixamorig:LeftArm` by name while the bone at that joint's *index* stays at rest.
 
-Still absent: **proportion fit**. It needs the Canonical Rig's rest *measurements*: the joint
-names and groups are askable now (`ADD-8`, "Asking the daemon for the rig"), but
-`RigDescription` carries no geometry, so there is still nothing to fit against; and the
-**deformation-channel declaration**
-that would let a channel drive bone scale rather than a shape key or a custom property.
+**Proportion fit is blocked, not unwritten**, and the blocker was read out of the code rather
+than inherited from the prose. Fitting the Canonical Rig to a character is a comparison between
+two sets of rest measurements, and the addon can make only one of them:
+
+- the **character's** side is measurable here -- `armature.data.bones` carries every bone's head,
+  tail and length, in the scene's own units;
+- the **rig's** side is not available at all. `protocol::RigDescription` is `skeleton_id`,
+  `Vec<RigJoint>` and `face_set`, and `RigJoint` is `{ name, group }`
+  (`crates/mocap-core/src/protocol.rs`): there is no position, no length and no parent index in
+  the reply, and `protocol.rig_description` decodes exactly those three fields because that is
+  all there is. The addon ships **no rig data** either -- `tools/build_extension.py` packages
+  `mocap_blender/*.py` and the manifest, and nothing else -- so there is no local copy of
+  `canonical_rig.toml`'s geometry to fit against, by design: `ADD-8` deleted the last mirror of
+  rig data in this addon and `rigmap.CANONICAL_NAMES` survived only because names are not
+  geometry.
+- the addon cannot *send* a fit either. Proportions travel as `TargetCharacter.proportions`
+  (`{scale, group}`, `CORE-10`) on `SessionOptions::target`, and `protocol.session_options`
+  has no `target` field at all, so there is no route for the answer even once something can
+  compute it.
+
+So a fit written today would have to invent the rig's rest measurements, which is the one thing
+this addon does not do. **Shipping a copy of `rest_pose.toml` in the extension was considered and
+rejected**: a session may drive a character of its own (`CORE-10`) and the Canonical Rig itself
+describes as 55 joints *or* 53 (`RIG-5`), so a shipped 55-joint rest pose would be wrong for
+exactly the characters a proportion fit exists for, and it would re-create the mirror `ADD-8`
+removed. What this needs is rest geometry in the reply -- a position (and ideally a parent) per
+`RigJoint`, which is additive and `#[serde(default)]`-able -- or another route that carries it.
+That is a `mocap-core` protocol addition and is `ADD-2`'s remaining dependency; `mocap-core`'s
+own README already records the same conclusion from the other side ("What still does not
+happen", `CORE-8`/`CORE-11`).
+
+What is no longer absent is the **deformation-channel declaration**, which was the other half of
+this paragraph; it is the next section.
+
+### The deformation-channel declaration
+The "Data mapping" line above puts the mapping of deformation channels onto shape keys and
+custom properties in **character setup**, and `ADD-2` asked for the one target
+that mapping could not reach: **bone scale**. The Deformation channels panel (a child of
+Character setup, like Conformance) is it, and the shape of it follows from what the addon knows:
+
+- **The rows are the channels that have arrived.** `mocap.declare_channels` fills one row per
+  name in `runtime.channels_seen`, which the dispatch accumulates from `PoseFrame.pose.channels`.
+  There is no list of channels held here, because the canonical list *is* rig data
+  (`canonical_rig.toml`'s `[[channel]]` tables) and `Reply::Rig` does not carry it -- so the
+  operator **refuses** with "no deformation channel has arrived yet" rather than offering rows
+  for channels this daemon may never send. Running it twice adds only what is new: a declaration
+  is work, and a second take must not undo it.
+- **`auto` is the default, and it is the old behaviour named.** A row starts at `auto`, which
+  resolves exactly as it did before the declaration existed -- a shape key of the channel's own
+  name where the character has one (the SPEC's "deformation shapes"), a `mocap_<name>` custom
+  property on the armature otherwise. `properties.channel_targets` leaves `auto` rows out, so a
+  character that declares nothing behaves exactly as it did before this panel existed. A *half-filled* row (a bone scale with no
+  bone, a mode this build does not know) is read as incomplete and falls back the same way,
+  which is one rule in `bake.resolve_channel` rather than two filters.
+- **The scale is `mocap-rig`'s, not a new one.** `bake.channel_scale` mirrors
+  `mocap_rig::deformation::bone_scales`' two scaling kinds: `axial` is `1 + v` along the bone and
+  `1 / sqrt(1 + v)` across it, so `sx * sy * sz == 1` exactly, and `limb` is `1 + v` along the
+  bone and nothing across it. The other two `ChannelKind`s are not scales there either --
+  `SpineCurve` folds into rotations before a pose leaves the daemon, `Shape` is a morph target --
+  so the declaration offers the two that are. Two channels on one bone **multiply**, as that
+  function's per-joint accumulator does, and a bone whose channels are all absent is written back
+  to `(1, 1, 1)`, because `bone_scales` starts each frame from rest and a squash that froze on a
+  character would be worse than none.
+- **No roll convention was needed, and that is why.** Both kinds are isotropic across the bone,
+  so which of the daemon's cross-section axes is Blender's X never arises; a channel that scaled
+  X and Z differently would need one, and `mocap-rig` defines none.
+- **The clamp is not mirrored.** `bone_scales` clamps a value to the channel's own `min`/`max`
+  from the rig file, which is rig data the addon does not carry. The one bound it applies itself
+  is that a bone is not collapsed or mirrored: a value at or below -1 leaves the bone at rest
+  rather than writing an infinite or negative scale.
+- **The bake keys what the declaration named.** A declared scale keys the bone's three `scale`
+  components in the `deformation` layer, read back off bpy like every other curve, so the
+  conversion still has one home. The reduced key set names *channels*, so a bone driven by two
+  channels is keyed on the frames **any** of them is keyed on -- the union, because the
+  alternative drops a key a channel asked for. A declared channel that never arrives gets no
+  curve at all: a flat 1.0 curve would claim a measurement nobody made.
+
+**What this is not.** It is the *local* declaration: what a channel drives on **this**
+character. Declaring channel **support** to the daemon -- a target's channel list and ranges,
+which `mocap_rig::deformation::ChannelSupport` compares and `mocap-retarget`'s conformance
+report reads -- is a different thing and is still impossible here, because channels and
+proportions travel on `SessionOptions::target` (`CORE-10`) and `protocol.session_options` has no
+`target` field. `crates/mocap-rig/SPEC.md` and `crates/mocap-retarget/SPEC.md` say "the addon
+cannot declare channel support at all (`ADD-2`)", and that sentence is still true; this section
+is not it.
+
+Measured in the headless UI session, on the Mixamo rig: two channels arrive (`squash`, which the
+character has a shape key for, and `stretch_torso`, which it does not), `declare_channels`
+produces two `auto` rows, `stretch_torso` is pointed at `mixamorig:Spine` as `axial`, and the
+applied frame scales that bone to `bone_scales`' own value with `sx * sy * sz = 1` while the
+`mocap_stretch_torso` custom property it used to land on is **not** written -- the property is
+deleted first, so "it went to the bone instead" is a measurement. The bake then leaves three
+`pose.bones["mixamorig:Spine"].scale` curves and the `squash` shape key's, and no
+`["mocap_stretch_torso"]` curve.
+
+### The debug overlays
+Three toggles, and after `ADD-2` **two of them draw**. The difference is not a preference:
+
+| Toggle | What it draws | Where the data comes from |
+| --- | --- | --- |
+| Fused skeleton | The Perception Stream's own fused joints, as world-space points | `Event::Frame` -> `subjects[].body.joints`, which the dispatch now keeps as `runtime.frame`. It was being dropped on the floor: nothing handled `Event::Frame` at all. |
+| Confidence | The driven bones' heads, coloured along a red-to-green ramp | `PoseFrame.confidence`, kept as `runtime.confidence`. It reached the applier and nowhere else. |
+| Physical Body | **Nothing, and it cannot.** | No stream carries a simulated body: `StreamKind` is `Frames`, `Poses`, `Engine`, `Governor`, and `BodyState` appears nowhere in `crates/mocap-core/src/protocol.rs`. |
+
+**The Physical Body toggle stays, and says so.** The Features table above asks for it, so
+removing it would lose the requirement; drawing the solved character instead and calling it the Physical Body
+would be an invention. So the Debug panel draws the reason -- "the Physical Body is not on the
+wire: no stream carries it" -- next to the toggle, and the overlay module's `KINDS` does not
+contain it, which is what the session asserts.
+
+**Points, not segments.** A skeleton is lines only if something says which joint is whose parent,
+and nothing the addon receives does: `RigDescription` carries names and groups, a perception
+observation carries a `skeleton_id` whose topology lives in `mocap_core::topology`, and the addon
+mirrors neither (`ADD-8`). The confidence overlay *does* have the armature's hierarchy and still
+draws points, so that the two are read the same way.
+
+**An image-space observation is counted, not projected.** `Space::Image` positions are
+`[u, v, depth]` in a camera's pixels, which is not viewport geometry; projecting one needs
+intrinsics, and this addon estimates nothing about cameras. The Debug panel reports the count, so
+an overlay that draws nothing because every observation was 2D says why.
+
+**The fused skeleton has to be asked for**, and that is the one place a toggle sends a message:
+`Event::Frame` reaches a subscriber only, so switching it on sends `Subscribe` naming
+`Poses` *and* `Frames`. Both, because `Session::subscribe` **replaces** the connection's
+subscriber rather than adding to it, so asking for `Frames` alone would stop the poses the
+character is driven from. Nothing is unsubscribed when the overlay goes off, for the same reason.
+
+**What is covered, measured on the pinned Blender (5.2.3 LTS, `blender -b`).** The split between
+what a headless run can see and what it cannot is sharper here than the old "an overlay is a GPU
+draw handler, which no headless test could exercise" suggested:
+
+- `bpy.types.SpaceView3D.draw_handler_add` / `draw_handler_remove` **work with no window**, so
+  which handler each toggle installs, that switching one off leaves the other, and that
+  `unregister()` leaves none behind are asserted against the real `SpaceView3D`;
+- `gpu.shader.from_builtin` and `gpu_extras.batch.batch_for_shader` **work after `gpu.init()`**
+  (without it: `SystemError: GPU functions for drawing requires the gpu module to be
+  initialized`), so the session compiles the shader and builds the batch too. The addon never
+  calls `gpu.init()` -- a Blender with a window has one already -- so that call is the test's,
+  and a Blender that cannot give a GPU context prints `OVERLAY-GPU-SKIPPED <reason>` instead of
+  failing;
+- `GPUBatch.draw` is the uncovered remainder, and it is **one call**: it needs a region and a view
+  matrix. The two guards above it (overlay off, nothing to draw) are called in the session.
+
+**One gap, stated rather than hidden**: the handlers are synced from the toggles' own `update`
+callback and from nothing else, so a toggle saved *on* in a .blend installs no handler until it
+is touched. The fix is a `bpy.app.handlers.load_post` handler, and it is not taken here because
+asserting it needs a file load inside the headless session, which would destroy the scene that
+session builds.
+
+The geometry is therefore kept out of the GPU path on purpose -- `fused_points`,
+`confidence_colour` and `point_geometry` are plain functions over plain dicts, asserted in
+`tests/test_overlay.py` outside Blender -- and the bones the confidence overlay colours come from
+`properties.bone_names`, the same answer the applier and the bake writer use, so the overlay
+cannot disagree with them about which bone a joint is.
+
 
 ### Launching the daemon
 The addon can start a daemon itself: the executable's path lives in the **addon preferences**
@@ -533,9 +687,17 @@ Two honest limits are in the UI rather than implied:
 - a Blender **scene camera is not a capture camera** (`CORE-6`). It has no `camera_id` in any
   calibration and no frames behind it. The Style panel therefore offers a *calibration camera
   name*, which wins, and keeps the scene-camera pointer with the caveat drawn next to it: its
-  name is sent, the daemon will not resolve it, and nothing is invented for it. When `CORE-6`
-  carries geometry alongside the name, the scene camera becomes sendable; until then this is the
-  whole of what the UI can offer.
+  name is sent, the daemon will not resolve it, and nothing is invented for it.
+
+**`CORE-6` has since landed, and so has the daemon half.** `Style` carries
+`Option<CameraView { position, target, focal_length_mm, sensor_width_mm }>` and `DMN-14` makes
+the daemon prefer the message's geometry over the calibration lookup, so a client that sends
+geometry is staged for. This addon still sends none: `protocol.style` has no `view` argument, so
+the scene-camera pointer's position, look-at and lens are read by nothing.
+`crates/mocap-daemon/SPEC.md`'s `DMN-6` row assigns that client half to **`ADD-2`**, which is why
+it is named in `ADD-2`'s row below rather than implied by this paragraph: it is implementable
+now -- the conversion is `convert`'s and the lens is on `camera.data` -- and it was left out of
+this round on scope, not because anything blocks it.
 
 Camera *sources* are still a plain text field, and there are no preview thumbnails: both need the
 capture system's listing, which is not defined yet (`ADD-5`).
@@ -597,14 +759,16 @@ against the Rust default separately in `tests/test_clip.py`.
   refusal and its `cancel` are exercised; its timer body is `runtime.drain`, which both headless
   sessions drive on the main thread. Blender's layout engine is in the same position -- a
   `draw`'s *decisions* are asserted against real RNA, its arrangement is not drawn anywhere.
-- The **debug overlays** do not exist: the Debug panel's three toggles are drawn and read by
-  nothing. An overlay is a GPU draw handler, which no headless test could exercise either.
-- **Proportion fit** is absent, and so is the **deformation-channel declaration** that would let
-  a channel drive bone scale instead of a shape key or a custom property. `DescribeRig` has
-  landed (`ADD-8`, "Asking the daemon for the rig"), so the joint names and groups are now
-  askable -- but a proportion fit needs the Canonical Rig's rest *measurements*, which
-  `RigDescription` does not carry, so what it still has nothing to fit against is the geometry.
-  That remainder is `ADD-2`'s.
+- The **Physical Body overlay** draws nothing, and no amount of work in this addon would change
+  that: no protocol stream carries a simulated body (see "The debug overlays"). The other two
+  overlays draw. What stays uncovered is `GPUBatch.draw`, one call that needs a region.
+- The **scene camera's geometry** is still not sent, although `CORE-6` and `DMN-14` landed both
+  halves of the protocol for it: `protocol.style` has no `view`, so a scene camera stages nothing
+  in the product. It is `ADD-2`'s, it is not blocked, and it was not done this round.
+- **Proportion fit** is absent and **blocked**: `RigDescription` is names and groups, the addon
+  ships no rig geometry, and `SessionOptions::target` -- where proportions would travel -- has no
+  builder here either. The evidence is in "Character setup, measured"; it needs a `mocap-core`
+  addition, not effort here, and it is what is left of `ADD-2`.
 - Which bones a bake keys is still `ADD-6`'s question. The bone map makes a non-baseline rig
   drivable *by name*, but it is off by default and the applier's index zip is still the baseline
   path, because this item is not the place to decide that.
@@ -618,10 +782,11 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
 | `ADD-1` | **The headless session's remaining reach.** It runs and asserts applied poses *and* baked keyframes (see "What has landed"), but the SPEC's "Testing" line asks for a *daemon* replaying a *recorded Take*. `ADD-7` put the real `mocap serve` under the launch path and the handshake, so what is left is the **replay**: the session still replays a fixture through the in-process mock. The take is no longer the whole blocker -- `mocap rollout --clip walk` writes a real one, and `ADD-3` baked it through a real `mocap serve` outside Blender, so the daemon's own bake job is covered; what a rollout take is not is a *recorded* one, and what is still missing is a real daemon inside the Blender session, with expectations that cannot be computed from a fixture. | The session drives `mocap serve` replaying a `.take` and asserts the baked keyframes against it. | a `.take` the session can state expectations for | P2 |
-| `ADD-2` | **What is left of the UI.** Every operator runs and every panel's `draw` is asserted against real RNA (see "The UI, and what a headless run cannot see"), and a non-baseline rig is mapped through the UI with its conformance report. What is *not* there: **proportion fit**, the **deformation-channel declaration** bone scale needs, and the **debug overlays** (the toggles are drawn and drive nothing). `MOCAP_OT_stream`'s modal path and Blender's layout engine stay unexercisable for want of a window and a GPU. | Proportion fit fits the Canonical Rig to the character and is asserted on a non-baseline rig; a declared channel drives bone scale; the overlays draw. | `DescribeRig` (proportion fit) | P3 |
+| `ADD-2` | **What is left of the UI is blocked on the protocol, in two places.** Two of the three things this row carried have landed: the **deformation-channel declaration** is collected in character setup and a declared channel drives *and* keys bone scale with `mocap_rig::deformation::bone_scales`' own values, inventing no clamp for the range the addon cannot see; and the **overlays** draw -- the fused skeleton from `Event::Frame` and the confidence from the pose stream, with handlers, shader and batch all asserted inside `blender -b` (see "The deformation-channel declaration" and "The debug overlays"). What remains is not effort. **Proportion fit** cannot be written here: `protocol::RigDescription` is `skeleton_id`, `{name, group}` per joint and `face_set` -- **no geometry** -- the extension ships no rig data, and `protocol.session_options` has no `target`, so there is no route for a fit even once something can compute one. Shipping a copy of `rest_pose.toml` was considered and rejected in writing: a session's character may be 53 joints or its own (`CORE-10`, `RIG-5`), so a shipped 55-joint rest would be wrong for exactly the characters a fit exists for, and it would re-create the mirror `ADD-8` deleted. The **Physical Body overlay** cannot draw for the same class of reason: no stream carries a simulated body (`StreamKind` is `Frames|Poses|Engine|Governor`), so the toggle stays and the panel draws the reason. The one ordinary remainder is `GPUBatch.draw` itself -- a single call needing a region and a view matrix -- with both guards above it exercised. | `Reply::Rig` carries rest geometry (`CORE-12`) and the addon fits it to the character's own measured bones, asserted on a non-baseline rig; a stream carries a simulated body and the third overlay draws it. | `CORE-12`; a body-state stream | P4 |
+| `ADD-11` | **The scene camera is still sent as a name.** `CORE-6` landed the field and `DMN-14` the daemon's preference for it, so `Style::view` is sendable **today** -- `crates/mocap-daemon/SPEC.md`'s `DMN-6` row assigns this client half to the addon, and `protocol.style` simply has no `view` argument. Split out of `ADD-2` because that row is blocked on two protocol additions and this is blocked on nothing: a blocked row must not hide implementable work. Not to be confused with the channel *list* a target declares (`mocap-rig`, `mocap-retarget` both cite `ADD-2` for that), which still needs `SessionOptions::target`. | The Style panel converts its scene camera's position, look-at and lens into `Style::view` and sends it; a session staged by it differs from one staged by the calibration, asserted against the real daemon. | `CORE-6`, `DMN-14` (both landed) | P3 |
 | `ADD-3` | **One reduced bake, asserted in two halves that do not meet.** The reduction itself has landed: `mocap-core` carries `Command::Bake { reduce }` and `Event::BakeKeys` (`CORE-7`), the daemon honours them with `mocap_retarget::clip::reduce` and advertises `bake_reduce`, and this addon asks for a reduction whenever the handshake allows and keys only the key set it is answered with (see "The bake"). What is **not** asserted anywhere is both at once: the Blender session honours a key set the *test* wrote, because its mock has no retargeter, and the end-to-end test proves `reduce`'s own key set over a real socket with no Blender in it. So "the keys an animator gets are `reduce`'s own output" is an inference across two tests rather than one measurement. Also still dense by decision: the confidence channel, which no key set covers. | One run asserts both: a real `mocap serve` reduces a real `.take` and real Blender keys exactly that key set -- which is the same missing piece as `ADD-1`, a real daemon inside the session. | `ADD-1` | P3 |
 | `ADD-6` | **Which bones are keyed** — Rigify control bones, the underlying deform bones, or both. The applier and the bake writer now agree on a bone *list*, which the character setup's map can supply by name, but the default is still the meta-rig bone at the joint's index and nothing decides which bones of a Rigify rig mocap *should* drive. | Decided (recommendation: deform bones as the contract, with an optional pass onto the FK controls so animators can refine) and asserted in the bake test. | decision | P2 |
-| `ADD-10` | **The bone map follows the canonical name list in the UI.** `ADD-9` landed the module half: `rigmap.map_bones(names, rig=...)` matches against whichever joint list it is handed, so a 53-joint session's map has 53 entries at that rig's indices and the armature's toe bones are reported *unused* rather than mapped onto the joints that moved up. What did **not** change is the UI: the Map bones operator, the Conformance panel and `_bone_names` all call `map_bones` with no `rig`, so a connected session's own rig is still not what the panel, the applier or the bake writer index by. The blocker is a **fixture**, and it was measured rather than guessed: the wiring was written, run and reverted, because `tests/test_headless_ui.py` describes a deliberately artificial **4-joint** rig and the one long Blender session connects to it *before* character setup, so the wiring correctly produced `2/4 joints mapped` and failed the session's `len(rows) == len(rigmap.CANONICAL_NAMES)`. Making it pass means rewriting that session around a plausible character rig -- which would also have to re-express `ADD-2`'s non-baseline-rig conformance coverage and the proof that the applier follows the map rather than an index zip, and which decides what the bake writer indexes by. That last part is `ADD-6`'s question, so this waits on a decision rather than on effort. | The UI passes `runtime.rig` when a session has described one, with the headless session's described rig a plausible character rig rather than 4 diagnostic joints, and the applier and bake assertions expressed in that rig's indices. | `ADD-6`, `ADD-2` | P4 |
+| `ADD-10` | **The bone map follows the canonical name list in the UI.** `ADD-9` landed the module half: `rigmap.map_bones(names, rig=...)` matches against whichever joint list it is handed, so a 53-joint session's map has 53 entries at that rig's indices and the armature's toe bones are reported *unused* rather than mapped onto the joints that moved up. What did **not** change is the UI: the Map bones operator, the Conformance panel and `_bone_names` all call `map_bones` with no `rig`, so a connected session's own rig is still not what the panel, the applier or the bake writer index by. The blocker is a **fixture**, and it was measured rather than guessed: the wiring was written, run and reverted, because `tests/test_headless_ui.py` describes a deliberately artificial **4-joint** rig and the one long Blender session connects to it *before* character setup, so the wiring correctly produced `2/4 joints mapped` and failed the session's `len(rows) == len(rigmap.CANONICAL_NAMES)`. Making it pass means rewriting that session around a plausible character rig -- which would also have to re-express `ADD-2`'s non-baseline-rig conformance coverage and the proof that the applier follows the map rather than an index zip, and which decides what the bake writer indexes by. That last part is `ADD-6`'s question, so this waits on a decision rather than on effort. The coverage it would have to re-express now exists -- `ADD-2`'s channel declaration and conformance assertions have landed -- so this no longer waits on `ADD-2`, which is itself blocked on two protocol additions. | The UI passes `runtime.rig` when a session has described one, with the headless session's described rig a plausible character rig rather than 4 diagnostic joints, and the applier and bake assertions expressed in that rig's indices. | `ADD-6` | P4 |
 | `ADD-5` | **Camera sources.** Launching a daemon and pushing a calibration have landed (see "Launching the daemon" and "The camera the addon can honestly offer"), but the *source* list is still a plain text field with no thumbnails, because the external capture system has no listing to read. A scene camera also still cannot stage, which is `CORE-6`. | Camera sources are listed and previewed from the capture system's own enumeration. | capture system, `CORE-6` | P4 |
 
 ## Decided: the minimum Blender version (DEC-10)

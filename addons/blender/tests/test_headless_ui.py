@@ -145,7 +145,8 @@ import mocap_blender
 from mocap_blender import calibration as calibration_mod
 from mocap_blender import clip, convert, faceit, protocol, rigmap
 from mocap_blender.runtime import runtime
-from mocap_blender.ui import operators, panels, properties
+from mocap_blender.ui import bake as bake_mod
+from mocap_blender.ui import operators, overlay, panels, properties
 from mock_daemon import MockDaemon
 
 with open(os.environ["MOCAP_FIXTURE"]) as f:
@@ -158,6 +159,14 @@ OLDER_CAPABILITIES = fixture["older_capabilities"]
 CALIBRATION_PATH = os.environ["MOCAP_CALIBRATION"]
 TAKE = os.environ["MOCAP_TAKE"]
 JOB = 11
+
+#: A pose frame carrying two deformation channels: one the character has a shape key for and
+#: one it does not, which is both branches of the undeclared default.
+CHANNEL_FRAME = {
+    "frame_index": 0,
+    "pose": {"rotations": [], "face": [], "channels": {"squash": 0.4, "stretch_torso": 0.25}},
+    "confidence": [],
+}
 
 #: Every icon Blender knows, so a typo in an `icon=` argument cannot pass.
 ICONS = set(bpy.types.UILayout.bl_rna.functions["label"].parameters["icon"].enum_items.keys())
@@ -331,6 +340,9 @@ face.name = "face"
 face.shape_key_add(name="Basis")
 for name in faceit.ARKIT52_NAMES:
     face.shape_key_add(name=name)
+# A deformation *shape*: the SPEC's own name for a channel that is a morph target. It is what
+# makes the undeclared default reachable for one channel and not the other.
+face.shape_key_add(name="squash")
 
 bpy.ops.mesh.primitive_cube_add()
 bare = bpy.context.object  # a mesh with no shape keys, for check_character's refusal
@@ -610,6 +622,225 @@ try:
         list(rig.pose.bones["mixamorig:Hips"].location)
     )
 
+    # -- the deformation-channel declaration (`ADD-2`) -----------------------------------
+    # There is no channel list to offer until a channel has arrived: the canonical one is rig
+    # data and `Reply::Rig` carries names and groups, not channels (`ADD-8`).
+    refuses(
+        bpy.ops.mocap.declare_channels,
+        "no deformation channel has arrived yet",
+        "declare_channels with nothing seen",
+    )
+    assert len(settings.deform_channels) == 0
+    empty_panel = draw_all("no channel seen yet")["MOCAP_PT_channels"]
+    assert "No deformation channel has arrived yet" in empty_panel.labels, empty_panel.labels
+
+    # The daemon sends one pose carrying two channels, through the real dispatch.
+    daemon.event({"Pose": {"source": 4, "frame": CHANNEL_FRAME}})
+    pump(lambda: runtime.channels_seen)
+    assert runtime.channels_seen == ("squash", "stretch_torso"), runtime.channels_seen
+    assert bpy.ops.mocap.declare_channels() == {"FINISHED"}
+    declared = {entry.channel: entry.target for entry in settings.deform_channels}
+    assert declared == {"squash": "auto", "stretch_torso": "auto"}, declared
+    # `auto` is the default spelled out, not a declaration, so nothing is declared yet.
+    assert properties.channel_targets(settings) == {}, properties.channel_targets(settings)
+    # Declaring twice adds nothing: a declaration is work, and a second take must not undo it.
+    assert bpy.ops.mocap.declare_channels() == {"FINISHED"}
+    assert len(settings.deform_channels) == 2, len(settings.deform_channels)
+
+    # One channel is pointed at bone scale -- the target that *only* a declaration can reach,
+    # because nothing else knows which bone of this armature a channel means.
+    for entry in settings.deform_channels:
+        if entry.channel == "stretch_torso":
+            entry.target = bake_mod.KIND_SCALE
+            entry.bone = "mixamorig:Spine"
+            entry.mode = bake_mod.MODE_AXIAL
+    assert properties.channel_targets(settings) == {
+        "stretch_torso": bake_mod.ChannelTarget(
+            bake_mod.KIND_SCALE, "mixamorig:Spine", bake_mod.MODE_AXIAL
+        )
+    }, properties.channel_targets(settings)
+    channels_panel = draw_all("a declared bone-scale channel")["MOCAP_PT_channels"]
+    assert "stretch_torso" in channels_panel.labels, channels_panel.labels
+    drawn_props = {name for _data, name in channels_panel.props}
+    assert {"target", "bone", "mode"} <= drawn_props, drawn_props
+    # A row that names a shape key draws the shape-key search instead of the bone and the mode.
+    # Checked on its own and put back, because `squash` is the undeclared default's branch.
+    squash_row = next(e for e in settings.deform_channels if e.channel == "squash")
+    squash_row.target = bake_mod.KIND_KEY
+    key_props = {
+        name
+        for _data, name in draw_all("a declared shape-key channel")["MOCAP_PT_channels"].props
+    }
+    assert "shape_key" in key_props, key_props
+    squash_row.target = "auto"
+
+    # Applying the frame now scales that bone, and the value is `mocap-rig`'s: volume-preserving
+    # along the bone's own Y. The custom property it used to land on is deleted first, so "it
+    # went to the bone instead" is a measurement and not an assumption.
+    if "mocap_stretch_torso" in rig.keys():
+        del rig["mocap_stretch_torso"]
+    operators._make_pose_applier(bpy.context)(4, CHANNEL_FRAME)
+    want = bake_mod.channel_scale(bake_mod.MODE_AXIAL, 0.25)
+    got = rig.pose.bones["mixamorig:Spine"].scale
+    for axis in range(3):
+        assert abs(got[axis] - want[axis]) < 1e-6, (axis, list(got), list(want))
+    assert abs(got[0] * got[1] * got[2] - 1.0) < 1e-6, list(got)
+    assert "mocap_stretch_torso" not in rig.keys(), "the declaration was ignored"
+    # The undeclared channel still goes where it always did: a shape key of its own name.
+    assert abs(face.data.shape_keys.key_blocks["squash"].value - 0.4) < 1e-6
+
+    # A channel that stops has to let its bone go, or a squash freezes on the character.
+    operators._make_pose_applier(bpy.context)(4, {"frame_index": 1, "pose": {"channels": {}}})
+    assert list(rig.pose.bones["mixamorig:Spine"].scale) == [1.0, 1.0, 1.0], list(
+        rig.pose.bones["mixamorig:Spine"].scale
+    )
+
+    # -- and the bake keys the declared target --------------------------------------------
+    # Driven by hand, because this daemon streams no poses for a bake job; what a daemon's own
+    # bake leaves on a rig is `test_headless_blender.py`'s.
+    channel_writer = bake_mod.BakeWriter(
+        rig,
+        face,
+        name="mocap-channels",
+        bones=operators._bone_names(settings),
+        groups=runtime.groups,
+        channels=properties.channel_targets(settings),
+        confidence=False,
+    )
+    # Applied first, then keyed: the writer reads its values back off bpy, which is how there
+    # is still one home for the conversion -- so a frame that was never applied has nothing to
+    # key, exactly as `apply_pose` orders the two.
+    operators._make_pose_applier(bpy.context)(4, CHANNEL_FRAME)
+    assert channel_writer.key(CHANNEL_FRAME) is True
+    channel_writer.finish()
+    action = channel_writer.actions[clip.DEFORMATION]
+    curves = {}
+    strip = action.layers[0].strips[0]
+    for slot in action.slots:
+        bag = strip.channelbag(slot)
+        if bag is None:
+            continue
+        for fcurve in bag.fcurves:
+            curves[(fcurve.data_path, fcurve.array_index)] = fcurve
+    scale_path = 'pose.bones["mixamorig:Spine"].scale'
+    for axis in range(3):
+        assert (scale_path, axis) in curves, sorted(curves)
+        keyed = curves[(scale_path, axis)].keyframe_points[0].co[1]
+        assert abs(keyed - want[axis]) < 1e-6, (axis, keyed, want[axis])
+    assert ('key_blocks["squash"].value', 0) in curves, sorted(curves)
+    assert not any(path.startswith('["mocap_stretch_torso"]') for path, _ in curves), sorted(
+        curves
+    )
+
+    # -- the debug overlays (`ADD-2`) -----------------------------------------------------
+    # The handlers go on the real `SpaceView3D`: `draw_handler_add` works with no window
+    # (measured on 5.2.3), so which handlers a toggle installs is assertable here.
+    assert not overlay.enabled(overlay.FUSED) and not overlay.enabled(overlay.CONFIDENCE)
+    # The guard runs with the toggle off and with no data, which are the two branches of the
+    # handler body that do not reach the GPU. `batch.draw` itself needs a region and a view
+    # matrix, so it is never called here -- see `ui/overlay.py`.
+    overlay.draw(overlay.FUSED)
+    settings.show_fused_skeleton = True
+    assert overlay.enabled(overlay.FUSED), "the toggle installed no draw handler"
+    overlay.draw(overlay.FUSED)  # still nothing to draw: no perception frame has arrived
+    # The fused skeleton is the one overlay whose data has to be asked for.
+    pump(lambda: sent("Subscribe"))
+    streams = protocol.variant_payload(sent("Subscribe")[0])["streams"]
+    assert set(streams) == set(overlay.OVERLAY_STREAMS), streams
+    assert protocol.StreamKind.POSES in streams, "Subscribe replaces the subscription"
+
+    daemon.event(
+        {
+            "Frame": {
+                "session": 4,
+                "frame": {
+                    "session_id": "s",
+                    "frame_index": 0,
+                    "timestamp": 0.0,
+                    "quality": 1.0,
+                    "subjects": [
+                        {
+                            "track_id": 1,
+                            "body": {
+                                "skeleton_id": "canonical55",
+                                "space": "world",
+                                "joints": [
+                                    {
+                                        "joint_id": 0,
+                                        "position": [0.0, 1.0, 2.0],
+                                        "rotation": None,
+                                        "confidence": 1.0,
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                },
+            }
+        }
+    )
+    pump(lambda: runtime.frame is not None)
+    points, colours = overlay.fused_geometry(settings)
+    assert points == [
+        convert.position_to_blender(
+            (0.0, 1.0, 2.0), bpy.context.scene.unit_settings.scale_length
+        )
+    ], points
+    assert colours == [overlay.FUSED_COLOUR], colours
+
+    # The confidence overlay reads the pose stream's own per-joint confidence, and resolves
+    # bones through `properties.bone_names` -- the applier's answer, not a second one.
+    settings.show_confidence = True
+    assert overlay.enabled(overlay.CONFIDENCE)
+    assert overlay.confidence_geometry(settings) == ([], []), "no confidence has arrived yet"
+    daemon.event(
+        {
+            "Pose": {
+                "source": 4,
+                "frame": {"frame_index": 2, "pose": {"rotations": []}, "confidence": [0.0, 1.0]},
+            }
+        }
+    )
+    pump(lambda: runtime.confidence == (0.0, 1.0))
+    positions, colours = overlay.confidence_geometry(settings)
+    mapped = [name for name in operators._bone_names(settings)[:2] if name]
+    assert len(positions) == len(mapped) == 2, (positions, mapped)
+    for index, name in enumerate(mapped):
+        head = rig.matrix_world @ rig.pose.bones[name].head
+        for axis in range(3):
+            assert abs(positions[index][axis] - head[axis]) < 1e-6, (name, axis)
+    assert colours == [overlay.LOW_CONFIDENCE, overlay.HIGH_CONFIDENCE], colours
+    debug_panel = draw_all("the overlays on")["MOCAP_PT_debug"]
+    assert "fused skeleton: 1 fused joint(s)" in debug_panel.labels, debug_panel.labels
+
+    # The shader and the batch, which `gpu.init()` makes reachable in `-b` (measured). The
+    # addon never calls `init` itself; a Blender that cannot give one is a printed reason.
+    try:
+        import gpu
+
+        gpu.init()
+        shader, batch = overlay.batch_for(*overlay.fused_geometry(settings))
+        assert shader is not None and batch is not None
+        print("OVERLAY-GPU-OK")
+    except Exception as exc:  # no GPU here: a reason, not a failure
+        print(f"OVERLAY-GPU-SKIPPED {type(exc).__name__}: {exc}")
+
+    # Switching an overlay off takes its handler away again.
+    settings.show_fused_skeleton = False
+    assert not overlay.enabled(overlay.FUSED)
+    assert overlay.enabled(overlay.CONFIDENCE), "the other overlay was taken down too"
+
+    # The Physical Body is the toggle with no stream behind it: `StreamKind` is Frames, Poses,
+    # Engine and Governor, and none of them is a body state. It installs no handler, and the
+    # panel says the reason rather than leaving a control that quietly does nothing.
+    settings.show_physical_body = True
+    assert overlay.PHYSICAL not in overlay.KINDS
+    assert set(overlay.HANDLERS) == {overlay.CONFIDENCE}, sorted(overlay.HANDLERS)
+    physical_panel = draw_all("the physical body toggle on")["MOCAP_PT_debug"]
+    assert "the Physical Body is not on the wire: no stream carries it" in (
+        physical_panel.labels
+    ), physical_panel.labels
+
     # -- the Bake panel's own button, which no test had pressed before --------------------
     settings.bake_start = 0
     settings.bake_end = 0
@@ -714,6 +945,10 @@ finally:
     daemon.stop()
     mocap_blender.unregister()
 
+# A viewport draw handler outlives `unregister_class`, so one left behind would call into
+# unregistered code on the next redraw.
+assert overlay.HANDLERS == {}, sorted(overlay.HANDLERS)
+
 # Every registered operator is drawn by some panel in some state, or it is UI nobody can reach.
 registered = {cls.bl_idname for cls in operators.CLASSES}
 assert registered - DRAWN == set(), sorted(registered - DRAWN)
@@ -799,6 +1034,15 @@ class HeadlessUI(unittest.TestCase):
             f"the UI session failed:\n{result.stdout[-6000:]}\n{result.stderr[-6000:]}",
         )
         self.assertIn("UI-OK", result.stdout, result.stderr[-4000:])
+        # The overlays' GPU half: the shader and the batch are built in `-b` after `gpu.init()`
+        # (measured on 5.2.3), and a Blender that cannot give a GPU context reports the reason
+        # instead of failing. `GPUBatch.draw` is not called either way -- it needs a region.
+        gpu_lines = [
+            line for line in result.stdout.splitlines() if line.startswith("OVERLAY-GPU-")
+        ]
+        self.assertEqual(len(gpu_lines), 1, result.stdout[-2000:])
+        if gpu_lines[0].startswith("OVERLAY-GPU-SKIPPED"):
+            sys.stderr.write(f"\n{gpu_lines[0]}\n")
 
 
 class WhatIsNotCovered(unittest.TestCase):
