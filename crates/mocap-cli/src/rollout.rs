@@ -541,6 +541,7 @@ mod tests {
             target: dir.foreign_target(),
             out: out.clone(),
             style: 0.0,
+            target_opts: Default::default(),
         })
         .expect("bake the exported rollout");
         assert_eq!(baked.dropped, 0, "Transfer must not drop");
@@ -687,6 +688,7 @@ mod tests {
             target: dir.foreign_target(),
             out: out.clone(),
             style: 0.0,
+            target_opts: Default::default(),
         })
         .expect("bake");
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -91,12 +91,34 @@ report's. An imported rig also carries no baseline names and no deformation chan
 Measured on the Mixamo-renamed fixture of that same export (`mocap-cli`'s `foreign_bvh`): 55 bones
 arrive, all 55 are driven, nothing required or optional is missing and the character conforms.
 
+**The guess is exposed, because an override has to be reportable** (`CLI-10`). `rest_height(bvh,
+z_up)` is the skeleton's rest extent along the file's up axis in the file's own units — the one
+definition of that height, which `conventions` guesses from — and `guess_unit_scale(bvh, z_up)`
+is the guess itself. Both are public so that `mocap bake --target-unit-scale` can say which
+figure it replaced and what height it left the character at.
+
+**The guess cannot fail, which decides the override question.** `guess_unit` is three buckets
+over the height — under 4 is metres, under 100 is inches, otherwise centimetres — and every
+positive height falls in one. So there is no *failed* guess for an explicit `unit_scale` to fill
+in only when needed: an explicit scale necessarily overrides one that succeeded, which is what
+this crate already did (`units_are_guessed_from_the_skeleton_height_and_can_be_overridden`: an
+explicit scale wins, right or wrong) and what
+`the_unit_guess_and_the_height_it_is_taken_from_are_exposed` now pins, measured at 1.0, 0.01 and
+0.0254 m/unit for the same source at x1, x100 and x(1/0.0254). Nothing here refuses an override
+that disagrees with the guess: a 30 cm figurine and a 4 m creature are both legitimate, and the
+caller reports the disagreement instead ([mocap-cli](../mocap-cli/SPEC.md)).
+
+**The up axis has no guess at all**, and that is deliberate. `conventions` takes `z_up` as a
+declaration. Inferring it was rejected: `conventions` is shared with the motion import, so a
+guess would change every take's reading as well as every character's, and the obvious heuristic
+— the longest extent — is wrong for exactly the files that need the option. Measured: read along
+the wrong axis, the canonical source's "height" is its *depth*, under 1 unit, and the unit guess
+dutifully follows it to 1.0 m/unit. A wrong axis is therefore a wrong unit too, which is why
+both options are supplied together.
+
 ### What is still absent here
 
 - **A glTF skin importer**, and with it the bone roll and the three tails above. Write-only today.
-- **Z-up and non-metre sources through `--target`**: `ArmatureOptions` carries `z_up` and
-  `unit_scale` and the motion import's tests cover both, but `--target` names a file and no flags,
-  so it imports with the defaults (Y-up, guessed units).
 - **A declared deformation layer or face set**, which no file format in this crate carries.
 
 ## glTF

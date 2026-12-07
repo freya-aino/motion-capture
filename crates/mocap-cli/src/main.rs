@@ -80,6 +80,23 @@ impl ModeArg {
     }
 }
 
+/// The up axis of an armature `--target` file (`CLI-10`).
+///
+/// An enum and not a `--target-z-up` flag: the axis is a *fact about the file*, and naming it
+/// reads as a statement where a bare switch reads as an opt-in. Both still default to Y, which
+/// is what most BVH is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum UpAxisArg {
+    Y,
+    Z,
+}
+
+impl UpAxisArg {
+    fn z_up(self) -> bool {
+        self == UpAxisArg::Z
+    }
+}
+
 /// Mirrors [`mocap_train::export::Precision`]; kept separate so the CLI owns its own value
 /// parsing, as it does for the mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -194,7 +211,7 @@ enum Command {
     Bake {
         /// Take to bake.
         take: PathBuf,
-        /// Target character description (a rig TOML).
+        /// Target character: a `.toml` description or a `.bvh` armature.
         #[arg(long)]
         target: PathBuf,
         /// Destination `.glb`.
@@ -204,6 +221,14 @@ enum Command {
         /// unstyled path.
         #[arg(long, default_value_t = 0.0)]
         style: f32,
+        /// Up axis of a `.bvh` armature target. A BVH file declares none, so this is the only
+        /// statement of it; most BVH is Y-up.
+        #[arg(long, value_enum, default_value_t = UpAxisArg::Y)]
+        target_up: UpAxisArg,
+        /// Metres per unit of a `.bvh` armature target. Omitted, the units are guessed from the
+        /// skeleton's height; given, the guess is overridden and the bake reports both.
+        #[arg(long)]
+        target_unit_scale: Option<f32>,
     },
     /// Export an RL rollout as a Take, so it can be baked and looked at.
     Rollout {
@@ -353,11 +378,17 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             target,
             out,
             style,
+            target_up,
+            target_unit_scale,
         } => Ok(bake::bake(&bake::BakeOptions {
             take,
             target,
             out,
             style,
+            target_opts: target::ImportFlags {
+                z_up: target_up.z_up(),
+                unit_scale: target_unit_scale,
+            },
         })?),
         Command::Rollout {
             out,
@@ -848,6 +879,8 @@ mod tests {
                 target,
                 out,
                 style,
+                target_up,
+                target_unit_scale,
             } => {
                 assert_eq!(take, PathBuf::from("i.take"));
                 assert_eq!(target, PathBuf::from("rig.toml"));
@@ -855,6 +888,10 @@ mod tests {
                 // `s = 0` is physical realism and the regression baseline, so it is the
                 // default: styling is always asked for.
                 assert_eq!(style, 0.0);
+                // The importer options default to what `mocap-io` defaults to: Y-up, and a
+                // unit scale guessed from the skeleton's height (`CLI-10`).
+                assert_eq!(target_up, UpAxisArg::Y);
+                assert_eq!(target_unit_scale, None);
             }
             _ => panic!("expected bake"),
         }
@@ -869,6 +906,65 @@ mod tests {
         match cli.command {
             Command::Bake { style, .. } => assert_eq!(style, 0.5),
             _ => panic!("expected bake"),
+        }
+    }
+
+    /// The importer options behind `--target` (`CLI-10`): parsed, and reaching the options
+    /// `mocap_io::bvh::ArmatureOptions` carries.
+    #[test]
+    fn bake_takes_the_armature_importer_options() {
+        let cli = Cli::try_parse_from([
+            "mocap",
+            "bake",
+            "i.take",
+            "--target",
+            "rig.bvh",
+            "--out",
+            "o.glb",
+            "--target-up",
+            "z",
+            "--target-unit-scale",
+            "0.01",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Bake {
+                target_up,
+                target_unit_scale,
+                ..
+            } => {
+                assert_eq!(target_up, UpAxisArg::Z);
+                assert!(target_up.z_up());
+                assert_eq!(target_unit_scale, Some(0.01));
+            }
+            _ => panic!("expected bake"),
+        }
+    }
+
+    /// Importer options on a `.toml` description are a bad request and are refused by name:
+    /// a described character imports no file, so dropping them silently is how a Z-up flag
+    /// goes unnoticed (`CLI-10`). Refused before a daemon or a file exists, which is why this
+    /// names a target that does not.
+    #[test]
+    fn a_bake_passing_importer_options_to_a_description_is_refused() {
+        let cli = Cli::try_parse_from([
+            "mocap",
+            "bake",
+            "i.take",
+            "--target",
+            "rig.toml",
+            "--out",
+            "o.glb",
+            "--target-up",
+            "z",
+        ])
+        .unwrap();
+        match dispatch(cli.command) {
+            Err(Failure::Error(e)) => {
+                assert!(e.to_string().contains("--target-up"), "{e}");
+                assert!(e.to_string().contains("rig.toml"), "{e}");
+            }
+            other => panic!("expected a refusal, got {}", describe(&other)),
         }
     }
 

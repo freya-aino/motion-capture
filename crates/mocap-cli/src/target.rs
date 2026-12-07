@@ -11,6 +11,10 @@
 //! refusals are unchanged and still come from the places that own them — a schema this build
 //! does not read, a bone the canonical rig does not have, and a character that does not conform,
 //! whose message *is* `mocap-retarget`'s conformance report.
+//!
+//! **Importer options** (`CLI-10`) are the armature half's: an armature file is *imported*, and
+//! `mocap_io::bvh::ArmatureOptions` carries two facts a BVH file cannot state about itself. See
+//! [`ImportFlags`].
 
 use mocap_retarget::TargetRig;
 use mocap_rig::Rig;
@@ -20,6 +24,131 @@ pub use mocap_core::protocol::TargetCharacter as TargetDesc;
 pub use mocap_retarget::target::build;
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// Importer options behind `--target` (`CLI-10`).
+///
+/// **Flags, and not a sidecar or the file.** A BVH `HIERARCHY` block states an `OFFSET` in
+/// unnamed units and declares no up axis, so *the file cannot answer either question* — there
+/// is no field to read and nothing to sniff, and the number alone names no unit: a 170-unit
+/// skeleton is a centimetre human or a 170 m one. A sidecar file was rejected: it would be a third
+/// `--target` artefact, with its own schema and its own refusals, that can sit beside the wrong
+/// armature or disagree with it and that nothing makes a user write, to carry two scalars. The
+/// `.toml` description could carry them, but it is
+/// [`mocap_core::protocol::TargetCharacter`] — a protocol type a client sends over the socket,
+/// owned by `mocap-core` — and on that path there is no file to import, so they would be dead
+/// keys on a shared type. Flags are in `--help`, are in the shell history of the run that
+/// produced the `.glb`, and are reported back on every bake.
+///
+/// **An explicit `unit_scale` overrides a guess that succeeded, and is reported for doing so.**
+/// `mocap_io::bvh` guesses metres-per-unit from the skeleton's height, and that guess is
+/// **total**: three buckets over every positive height, with no failure case for an option to
+/// fill in only when the guess gave up. So "override only a failed guess" was not available —
+/// not rejected on taste, simply absent — and the override is `mocap-io`'s existing behaviour
+/// (`units_are_guessed_from_the_skeleton_height_and_can_be_overridden`: an explicit scale wins,
+/// right or wrong).
+///
+/// What keeps that from being a confidently wrong answer is not a refusal but the report: a
+/// bake prints the guess, the scale used, whether the flag overrode the guess, and the height
+/// the character ends up at, so `--target-unit-scale 1.0` on a centimetre file reads as a 170 m
+/// human on the run's own output. **Refusing a disagreement was rejected**: a 30 cm
+/// figurine and a 4 m creature are both legitimate characters, and a three-bucket heuristic is
+/// not entitled to overrule an explicit statement about either.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ImportFlags {
+    /// `--target-up z`: the armature file is Z-up. **Not a guess being overridden** — nothing
+    /// in `mocap-io` infers an up axis, so this is the only statement of the fact. Inferring it
+    /// was rejected: `conventions` is shared with the motion import, so a guess would change
+    /// every take as well, and the obvious heuristic (the longest extent) is wrong for exactly
+    /// the characters that need the flag — one lying down, or T-posed wider than tall.
+    pub z_up: bool,
+    /// `--target-unit-scale`: metres per file unit. `None` takes `mocap-io`'s height guess.
+    pub unit_scale: Option<f32>,
+}
+
+impl ImportFlags {
+    /// Refused before anything is read, because both refusals are about the request's shape.
+    ///
+    /// A non-positive or non-finite scale is not a unit. Importer options on a **described**
+    /// character are refused by name rather than ignored: a `.toml` target imports no file, so
+    /// a user who passed them has misunderstood which format they are using, and silently
+    /// dropping them is how a Z-up flag goes unnoticed.
+    pub fn check(&self, path: &Path) -> Result<(), String> {
+        if let Some(s) = self.unit_scale
+            && (!s.is_finite() || s <= 0.0)
+        {
+            return Err(format!(
+                "--target-unit-scale must be a positive number of metres per file unit, got {s}"
+            ));
+        }
+        if *self == ImportFlags::default() {
+            return Ok(());
+        }
+        if extension(path).as_deref() != Some("bvh") {
+            return Err(format!(
+                "--target-up and --target-unit-scale are importer options for a .bvh armature; \
+                 {} is a character description, which states its own proportions",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A loaded `--target`: the character, and the conventions it was imported under if it was
+/// imported at all.
+#[derive(Clone, Debug)]
+pub struct Loaded {
+    pub target: TargetRig,
+    /// `None` for a `.toml` description, which is not imported from a file.
+    pub conventions: Option<Conventions>,
+}
+
+/// The conventions an armature was read under, as the bake reports them (`CLI-10`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Conventions {
+    pub z_up: bool,
+    /// Metres per file unit actually used.
+    pub unit_scale: f32,
+    /// What `mocap-io` would have guessed from the skeleton's height.
+    pub guess: f32,
+    /// Whether `unit_scale` came from the flag rather than from the guess.
+    pub explicit: bool,
+    /// The imported skeleton's height in metres: `unit_scale` applied, and the one figure a
+    /// human can sanity-check a unit against.
+    pub height: f32,
+}
+
+impl Conventions {
+    /// Whether an explicit scale disagreed with the guess, which is the case worth naming.
+    pub fn overrode_the_guess(&self) -> bool {
+        self.explicit && self.unit_scale != self.guess
+    }
+
+    /// One line for the bake's report.
+    pub fn describe(&self) -> String {
+        let axis = if self.z_up { "Z-up" } else { "Y-up" };
+        let unit = if self.overrode_the_guess() {
+            format!(
+                "{} m/unit (--target-unit-scale, overriding the guess {})",
+                self.unit_scale, self.guess
+            )
+        } else if self.explicit {
+            format!(
+                "{} m/unit (--target-unit-scale, the guess agrees)",
+                self.unit_scale
+            )
+        } else {
+            format!(
+                "{} m/unit (guessed from the skeleton's height)",
+                self.unit_scale
+            )
+        };
+        format!(
+            "{axis}, {unit}; the imported skeleton is {:.3} m tall",
+            self.height
+        )
+    }
+}
 
 /// Reads a target and sets up the character it describes.
 ///
@@ -33,18 +162,19 @@ type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 /// are not confusable to a *reader* but a BVH file handed to a TOML parser fails on line 1 with
 /// a message about TOML, and an unknown extension is refused by name instead of being guessed
 /// at.
-pub fn load(path: &Path) -> Fallible<TargetRig> {
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("bvh") => armature(path),
+pub fn load(path: &Path, flags: &ImportFlags) -> Fallible<Loaded> {
+    flags.check(path)?;
+    match extension(path).as_deref() {
+        Some("bvh") => armature(path, flags),
         Some("toml") | None => {
             let text =
                 std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let desc: TargetDesc =
                 toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok(build(&desc)?)
+            Ok(Loaded {
+                target: build(&desc)?,
+                conventions: None,
+            })
         }
         Some(other) => Err(format!(
             "{}: a target is a .toml character description or a .bvh armature, not a .{other}",
@@ -54,6 +184,12 @@ pub fn load(path: &Path) -> Fallible<TargetRig> {
     }
 }
 
+/// The `--target` file's extension, lowercased.
+fn extension(path: &Path) -> Option<String> {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+}
+
 /// Reads a BVH armature as the target character.
 ///
 /// The character's name is the file stem, since an armature file carries no name of its own.
@@ -61,7 +197,7 @@ pub fn load(path: &Path) -> Fallible<TargetRig> {
 /// verdict on it is the conformance report's, exactly as for a described character: an imported
 /// armature gets no easier a ride than a described one, and a BVH skeleton missing a required
 /// bone is refused with the same report.
-fn armature(path: &Path) -> Fallible<TargetRig> {
+fn armature(path: &Path, flags: &ImportFlags) -> Fallible<Loaded> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bvh = mocap_io::bvh::Bvh::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let canonical = Rig::canonical();
@@ -69,18 +205,33 @@ fn armature(path: &Path) -> Fallible<TargetRig> {
         name: path
             .file_stem()
             .map_or_else(|| "armature".to_string(), |s| s.to_string_lossy().into()),
-        ..Default::default()
+        unit_scale: flags.unit_scale,
+        z_up: flags.z_up,
     };
+    // Read before importing, so the report can say what the flag overrode.
+    let guess = mocap_io::bvh::guess_unit_scale(&bvh, flags.z_up);
+    let raw_height = mocap_io::bvh::rest_height(&bvh, flags.z_up);
+    let unit_scale = flags.unit_scale.unwrap_or(guess);
     let a = mocap_io::bvh::armature(&canonical, &bvh, &opts)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let rig = Rig::from_armature(&a).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(TargetRig::automapped(&canonical, rig)?)
+    Ok(Loaded {
+        target: TargetRig::automapped(&canonical, rig)?,
+        conventions: Some(Conventions {
+            z_up: flags.z_up,
+            unit_scale,
+            guess,
+            explicit: flags.unit_scale.is_some(),
+            height: raw_height * unit_scale,
+        }),
+    })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use mocap_retarget::target::SCHEMA;
+    use std::path::PathBuf;
 
     /// A deliberately **foreign** character as a `--target` file: Mixamo naming so nothing
     /// matches by canonical name, a different chain count both ways (no `upper_chest`, an extra
@@ -217,7 +368,21 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).expect("tmp dir");
         let path = dir.join("foreign_rig.bvh");
         std::fs::write(&path, foreign_bvh()).expect("write");
-        let t = load(&path).expect("the armature conforms");
+        let l = load(&path, &ImportFlags::default()).expect("the armature conforms");
+        let t = &l.target;
+
+        // Imported with the defaults, which are now *reported* defaults (`CLI-10`): the file
+        // was exported from the canonical rest pose in metres, so the guess is 1.0 m/unit, the
+        // scale used is the guess, and no flag overrode it.
+        let c = l.conventions.expect("an armature reports its conventions");
+        assert!(!c.z_up);
+        assert!(!c.explicit);
+        assert!(!c.overrode_the_guess());
+        assert_eq!(c.unit_scale, 1.0);
+        assert_eq!(c.guess, 1.0);
+        // A canonical skeleton is 1.6-1.8 m tall, which is the figure a unit is checked against.
+        assert!((1.5..2.0).contains(&c.height), "{} m", c.height);
+        assert!(c.describe().contains("Y-up"), "{}", c.describe());
 
         // The file stem is the character's name: an armature file carries none.
         assert_eq!(t.rig.name, "foreign_rig");
@@ -241,11 +406,209 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The same armature written **Z-up and in centimetres**, which is what the importer
+    /// options exist for (`CLI-10`).
+    ///
+    /// Only the `OFFSET`s change, since `--target` reads the `HIERARCHY` block. `mocap-io`
+    /// converts Z-up to Y-up by rotating -90 deg about X, i.e. `(x, y, z) -> (x, z, -y)`, so
+    /// the file is built with that rotation's inverse, `(x, y, z) -> (x, -z, y)`, and then
+    /// scaled by 100.
+    fn foreign_bvh_z_up_centimetres() -> String {
+        foreign_bvh()
+            .lines()
+            .map(|l| {
+                let t = l.trim_start();
+                let Some(rest) = t.strip_prefix("OFFSET ") else {
+                    return l.to_string();
+                };
+                let v: Vec<f32> = rest
+                    .split_whitespace()
+                    .map(|n| n.parse().expect("a BVH offset is a number"))
+                    .collect();
+                assert_eq!(v.len(), 3, "{l}");
+                let indent = &l[..l.len() - t.len()];
+                format!(
+                    "{indent}OFFSET {} {} {}",
+                    100.0 * v[0],
+                    -100.0 * v[2],
+                    100.0 * v[1]
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    /// The rest-pose bone heads of a loaded character, and its height, in metres.
+    fn rest_heads(t: &TargetRig) -> (Vec<[f32; 3]>, f32) {
+        let w = mocap_rig::fk(&t.rig, &mocap_rig::rest_pose(&t.rig));
+        let (lo, hi) = w
+            .heads
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), p| {
+                (a.min(p[1]), b.max(p[1]))
+            });
+        (w.heads.clone(), hi - lo)
+    }
+
+    fn write_fixture(tag: &str, name: &str, text: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mocap-cli-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("write");
+        path
+    }
+
+    /// **The measurement `CLI-10` is about.** A Z-up, centimetre armature imported with the
+    /// defaults is a different character from the same armature imported correctly, and until
+    /// `--target` reached `ArmatureOptions` nothing could say so.
+    ///
+    /// Measured on the Mixamo-renamed canonical export, rewritten Z-up and x100:
+    ///
+    /// - With `--target-up z` (units guessed) every one of the 55 bone heads lands within
+    ///   **1e-4 m** of the plain Y-up metre import, and the height agrees to 1e-4 m. The guess
+    ///   gets the centimetres on its own, because the skeleton is ~170 units tall read along
+    ///   the right axis.
+    /// - With the **defaults** the heights differ by more than **0.5 m**: read along Y, a Z-up
+    ///   skeleton's extent is its depth, so both the axis and the unit guess are wrong.
+    /// - `--target-unit-scale 0.01` with `--target-up z` reproduces the guess exactly and the
+    ///   report says the guess agreed; it is an override only when it disagrees.
+    #[test]
+    fn a_z_up_non_metre_armature_imports_correctly_only_when_the_flags_say_so() {
+        let plain = write_fixture("armature-y", "foreign_rig.bvh", &foreign_bvh());
+        let zcm = write_fixture(
+            "armature-z",
+            "foreign_rig.bvh",
+            &foreign_bvh_z_up_centimetres(),
+        );
+
+        let want = load(&plain, &ImportFlags::default()).expect("the Y-up metre armature");
+        let (want_heads, want_height) = rest_heads(&want.target);
+
+        let flags = ImportFlags {
+            z_up: true,
+            unit_scale: None,
+        };
+        let got = load(&zcm, &flags).expect("the Z-up centimetre armature");
+        let c = got
+            .conventions
+            .expect("an armature reports its conventions");
+        assert!(c.z_up);
+        assert_eq!(c.guess, 0.01, "~170 units tall is centimetres");
+        assert_eq!(c.unit_scale, 0.01);
+        assert!(!c.explicit);
+        let (got_heads, got_height) = rest_heads(&got.target);
+        assert_eq!(got.target.rig.len(), want.target.rig.len());
+        assert!(
+            (got_height - want_height).abs() < 1e-4,
+            "{got_height} vs {want_height}"
+        );
+        for (i, (a, b)) in got_heads.iter().zip(&want_heads).enumerate() {
+            for k in 0..3 {
+                assert!(
+                    (a[k] - b[k]).abs() < 1e-4,
+                    "bone {i} axis {k}: {} vs {}",
+                    a[k],
+                    b[k]
+                );
+            }
+        }
+
+        // The same file with the defaults: a different character, which is the bug.
+        let defaulted = load(&zcm, &ImportFlags::default()).expect("it still imports");
+        let (_, wrong_height) = rest_heads(&defaulted.target);
+        assert!(
+            (wrong_height - want_height).abs() > 0.5,
+            "the defaults should not land on the right character: {wrong_height} vs {want_height}"
+        );
+
+        // An explicit scale that agrees with the guess is not an override, and says so.
+        let explicit = load(
+            &zcm,
+            &ImportFlags {
+                z_up: true,
+                unit_scale: Some(0.01),
+            },
+        )
+        .expect("explicit centimetres");
+        let c = explicit.conventions.expect("conventions");
+        assert!(c.explicit);
+        assert!(!c.overrode_the_guess());
+        assert!(
+            c.describe().contains("the guess agrees"),
+            "{}",
+            c.describe()
+        );
+
+        // And one that disagrees is followed, and named as an override, with the height it
+        // leaves the character at so that a wrong answer is visible rather than confident.
+        let wrong = load(
+            &zcm,
+            &ImportFlags {
+                z_up: true,
+                unit_scale: Some(1.0),
+            },
+        )
+        .expect("an explicit scale wins, right or wrong");
+        let c = wrong.conventions.expect("conventions");
+        assert!(c.overrode_the_guess());
+        assert!(c.height > 100.0, "{} m", c.height);
+        let d = c.describe();
+        assert!(d.contains("overriding the guess 0.01"), "{d}");
+        assert!(d.contains("Z-up"), "{d}");
+
+        let _ = std::fs::remove_dir_all(plain.parent().expect("dir"));
+        let _ = std::fs::remove_dir_all(zcm.parent().expect("dir"));
+    }
+
+    /// The importer options are refused rather than ignored where they cannot apply, and a
+    /// scale that is not a unit is refused before anything is read (`CLI-10`).
+    #[test]
+    fn importer_options_are_refused_where_they_cannot_apply() {
+        // A described character imports no file, so the flags are a misunderstanding of which
+        // format is in use and are named rather than dropped.
+        let desc = Path::new("rig.toml");
+        for flags in [
+            ImportFlags {
+                z_up: true,
+                unit_scale: None,
+            },
+            ImportFlags {
+                z_up: false,
+                unit_scale: Some(0.01),
+            },
+        ] {
+            let e = flags.check(desc).expect_err("not an armature");
+            assert!(e.contains("--target-up"), "{e}");
+            assert!(e.contains("--target-unit-scale"), "{e}");
+            assert!(e.contains("rig.toml"), "{e}");
+        }
+        // The defaults are not "options passed", so a plain description is accepted.
+        assert_eq!(ImportFlags::default().check(desc), Ok(()));
+
+        // A scale that is not a positive, finite number of metres is not a unit. Checked on a
+        // path that does not exist, because the refusal precedes reading anything.
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let flags = ImportFlags {
+                z_up: false,
+                unit_scale: Some(bad),
+            };
+            let e = flags
+                .check(Path::new("/nonexistent/rig.bvh"))
+                .expect_err("{bad}");
+            assert!(e.contains("--target-unit-scale"), "{bad}: {e}");
+        }
+    }
+
     /// A `--target` this build cannot read is refused by name, and the refusal names both
     /// formats rather than leaving the user to guess which one the flag wanted.
     #[test]
     fn a_target_must_be_a_description_or_an_armature() {
-        let err = load(Path::new("/nonexistent/character.fbx")).expect_err("not a target");
+        let err = load(
+            Path::new("/nonexistent/character.fbx"),
+            &ImportFlags::default(),
+        )
+        .expect_err("not a target");
         assert!(err.to_string().contains(".toml"), "{err}");
         assert!(err.to_string().contains(".bvh"), "{err}");
         assert!(err.to_string().contains("character.fbx"), "{err}");
@@ -255,7 +618,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).expect("tmp dir");
         let path = dir.join("broken.bvh");
         std::fs::write(&path, "schema = 1\n").expect("write");
-        let err = load(&path).expect_err("not a BVH");
+        let err = load(&path, &ImportFlags::default()).expect_err("not a BVH");
         assert!(err.to_string().contains("broken.bvh"), "{err}");
         assert!(err.to_string().contains("HIERARCHY"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -282,7 +645,11 @@ pub(crate) mod tests {
     /// The file path is part of the refusal, which is this function's own contract.
     #[test]
     fn a_missing_or_unreadable_target_file_names_the_path() {
-        let err = load(Path::new("/nonexistent/target.toml")).expect_err("no such file");
+        let err = load(
+            Path::new("/nonexistent/target.toml"),
+            &ImportFlags::default(),
+        )
+        .expect_err("no such file");
         assert!(
             err.to_string().contains("/nonexistent/target.toml"),
             "{err}"
@@ -292,7 +659,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).expect("tmp dir");
         let path = dir.join("broken.toml");
         std::fs::write(&path, "schema = 1\nname = ").expect("write");
-        let err = load(&path).expect_err("not TOML");
+        let err = load(&path, &ImportFlags::default()).expect_err("not TOML");
         assert!(err.to_string().contains("broken.toml"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }

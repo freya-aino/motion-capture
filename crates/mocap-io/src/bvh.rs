@@ -458,6 +458,33 @@ fn guess_unit(height: f32) -> f32 {
     }
 }
 
+/// The skeleton's rest extent along the file's up axis, in the file's own units.
+///
+/// The one definition of that height: [`conventions`] guesses the unit from it, and
+/// [`guess_unit_scale`] exposes the same guess so that a caller supplying an explicit
+/// `unit_scale` can report what it is overriding (`CLI-10`).
+pub fn rest_height(bvh: &Bvh, z_up: bool) -> f32 {
+    let rest = bvh.world(None);
+    let ups = rest.iter().map(|(_, p)| if z_up { p[2] } else { p[1] });
+    let (lo, hi) = ups.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), y| {
+        (a.min(y), b.max(y))
+    });
+    hi - lo
+}
+
+/// Metres per BVH unit as [`import`] and [`armature`] guess it when `unit_scale` is `None`.
+///
+/// **The guess is total**: every positive height falls in one of three buckets — under 4 is
+/// metres, under 100 is inches, otherwise centimetres — so there is no "the guess failed" case
+/// for an explicit option to fill in, and an explicit `unit_scale` necessarily overrides a
+/// guess that *succeeded*. Exposed so that a caller can say which figure it is overriding and
+/// what height that leaves the character; nothing here refuses the override, because a 30 cm
+/// figurine and a 4 m creature are both legitimate and a three-bucket heuristic is not entitled
+/// to overrule the user about either.
+pub fn guess_unit_scale(bvh: &Bvh, z_up: bool) -> f32 {
+    guess_unit(rest_height(bvh, z_up))
+}
+
 /// The source's axis change `C` and metres-per-unit, from its rest pose.
 ///
 /// Shared by [`import`] and [`armature`] rather than written twice: a take and a character
@@ -471,14 +498,7 @@ fn conventions(
     z_up: bool,
 ) -> (Quat, f32) {
     let rest = bvh.world(None);
-    let height = {
-        let ys = rest.iter().map(|(_, p)| if z_up { p[2] } else { p[1] });
-        let (lo, hi) = ys.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), y| {
-            (a.min(y), b.max(y))
-        });
-        hi - lo
-    };
-    let unit = unit_scale.unwrap_or_else(|| guess_unit(height));
+    let unit = unit_scale.unwrap_or_else(|| guess_unit(rest_height(bvh, z_up)));
     // Axis conversion C: Z-up -> Y-up, then turn the character so its left is +X.
     let mut conv = if z_up {
         Quat::from_axis_angle([1.0, 0.0, 0.0], -std::f32::consts::FRAC_PI_2)
@@ -1448,6 +1468,46 @@ Frame Time: 0.04
                 );
             }
         }
+    }
+
+    /// The guess and the height it is taken from are **exposed**, so a caller supplying an
+    /// explicit `unit_scale` can report what it overrode (`CLI-10`).
+    ///
+    /// Measured on the canonical-proportioned source: ~1.7 units tall in metres guesses 1.0,
+    /// the same source x100 is ~170 units and guesses 0.01, and x(1/0.0254) is ~67 and guesses
+    /// 0.0254. `rest_height` is read along the file's up axis, so a Z-up source read as Y-up
+    /// reports its *depth* instead -- which is exactly why `z_up` is an argument here and not
+    /// something the file could answer.
+    #[test]
+    fn the_unit_guess_and_the_height_it_is_taken_from_are_exposed() {
+        let rig = Rig::canonical();
+        let base = nodes_from_pose(&rig, &foreign_rest(&rig, 0x1111));
+        let motion = source_motion(&base, 2, 0x2222);
+        for (factor, want) in [(1.0, 1.0), (100.0, 0.01), (1.0 / 0.0254, 0.0254)] {
+            let (n, m) = transform_source(&base, &motion, Quat::IDENTITY, factor);
+            let bvh = Bvh::parse(&write_bvh(&n, &m, 1.0 / 50.0)).expect("parses");
+            let h = rest_height(&bvh, false);
+            assert_eq!(guess_unit_scale(&bvh, false), want, "x{factor}: {h} units");
+            // The guess is the one the import applies when no scale is given.
+            let imp = imported(&rig, &n, &m, &ImportOptions::default());
+            assert_eq!(imp.unit_scale, guess_unit_scale(&bvh, false));
+            // The height in metres is the figure a unit is sanity-checked against.
+            assert!(
+                (1.5..2.0).contains(&(h * want)),
+                "x{factor}: {} m",
+                h * want
+            );
+        }
+
+        // Read along the wrong axis, the height is the character's depth and the guess follows
+        // it: there is no "the guess failed" case, only a guess from the wrong number.
+        let bvh = Bvh::parse(&write_bvh(&base, &motion, 1.0 / 50.0)).expect("parses");
+        let across = rest_height(&bvh, true);
+        assert!(
+            across < 1.0,
+            "a standing character is not 1 m deep: {across}"
+        );
+        assert_eq!(guess_unit_scale(&bvh, true), 1.0);
     }
 
     /// Units are guessed from the skeleton height -- metres, centimetres or inches -- and an

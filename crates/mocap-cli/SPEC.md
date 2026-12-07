@@ -23,7 +23,8 @@ All subcommands are declared from the start, so each one lands by filling in a h
 
 ## Baking a Take onto a character
 
-`mocap bake <take> --target <rig.toml|rig.bvh> --out <out.glb> [--style <s>]` runs the whole slice of the [integration plan](../../docs/integration-plan.md) on one input: Take import, canonical solve, style, physics alignment, post-processing, retarget-out, glTF. `--style` is the temperature and defaults to **0**, which is physical realism and the regression baseline; styling is always asked for.
+`mocap bake <take> --target <rig.toml|rig.bvh> --out <out.glb> [--style <s>] [--target-up <y|z>]
+[--target-unit-scale <m>]` runs the whole slice of the [integration plan](../../docs/integration-plan.md) on one input: Take import, canonical solve, style, physics alignment, post-processing, retarget-out, glTF. `--style` is the temperature and defaults to **0**, which is physical realism and the regression baseline; styling is always asked for.
 
 **The daemon supplies the first three stages.** A Take *is* a source, so `bake` starts a daemon in-process on a loopback port of the kernel's choosing, exactly as `replay` and `bench` do, creates a Transfer session on the Take and reads the pose stream; `--style` reaches the style stack over the protocol (`SetStyle`), which the daemon rejects outside `[0, 1]` and this crate refuses before a daemon exists. Which stages that session runs is `DaemonConfig::stages`' business and nothing here assumes it — the shipped factory builds pass-through extraction, the canonical solve behind the procedural style stack **wrapped in `DMN-11`'s post-processing pass**, an identity retarget and the engine resampler — the post pass is the omission that left this crate's `unstyled` bake fixture stale and cost a bitwise comparison ([mocap-daemon](../mocap-daemon/SPEC.md)'s `default_stages`, which styles since `DMN-7`). That the session a client gets really styles is *observed* rather than assumed: a bake at `s = 1` differs from one through an explicitly unstyled mapper, asserted at the command level.
 
@@ -55,11 +56,60 @@ pelvis = "mixamorig:Hips"
 [mapping]                                   # optional; empty means automap
 ```
 
+**Importer options behind `--target`** (`CLI-10`). An armature file is *imported*, and
+`mocap_io::bvh::ArmatureOptions` carries two facts a BVH file cannot state about itself:
+`--target-up y|z` (default `y`) and `--target-unit-scale <metres per file unit>` (default: the
+height guess). Until these landed, `--target` named a file and nothing else, so a Z-up or
+non-metre armature imported with the defaults and nothing could say otherwise.
+
+**Flags, not a sidecar, and not the file.** A BVH `HIERARCHY` block states an `OFFSET` in
+*unnamed* units and declares no up axis, so the file has no field to read and nothing to sniff,
+and the number alone names no unit: a 170-unit skeleton is a centimetre human or a 170 m one. A
+sidecar was rejected — a third `--target` artefact with its own schema and its own refusals,
+which can sit beside the wrong armature or contradict it, and which nothing makes a user write,
+to carry two scalars. The `.toml` description could carry them, but it is
+`mocap_core::protocol::TargetCharacter`, a protocol type a client sends over the socket and
+owned by [mocap-core](../mocap-core/SPEC.md), and on that path there is no file to import: they
+would be dead keys on a shared type. Flags are in `--help`, are in the shell history of the run
+that produced the `.glb`, and come back on every bake's report.
+
+**The explicit scale overrides a guess that succeeded — and is reported for it.** `mocap-io`'s
+unit guess is *total*: three buckets over the skeleton's height with no failure case, so
+"override only a failed guess" was not an option on offer, it was absent
+([mocap-io](../mocap-io/SPEC.md#armature-import)). The override is that crate's existing
+behaviour. What keeps it from being a confidently wrong answer is not a refusal but the report:
+every armature bake prints the up axis, the scale used, **the guess it replaced when the two
+disagree**, and the imported skeleton's **height in metres**, which is the one figure a human can
+check a unit against — `--target-unit-scale 1.0` on a centimetre file reads as a 170 m human on
+the run's own output. Refusing a disagreement was rejected: a 30 cm figurine and a 4 m
+creature are both legitimate characters, and a three-bucket heuristic is not entitled to overrule
+an explicit statement about either. The up axis is not an override of anything — nothing infers
+one — so it is simply the only statement of the fact; it is an enum rather than a
+`--target-z-up` switch because the axis is a property of the file, and naming it reads as a
+statement where a bare flag reads as an opt-in.
+
+**Measured** (`a_z_up_non_metre_armature_imports_correctly_only_when_the_flags_say_so`), on the
+Mixamo-renamed canonical export rewritten Z-up and x100. With `--target-up z` and the units
+guessed, all **55** bone heads land within **1e-4 m** of the plain Y-up metre import and the
+height agrees to 1e-4 m — the guess finds the centimetres on its own, because read along the
+right axis the skeleton is ~170 units tall. With the **defaults** the heights differ by over
+**0.5 m**: read along Y, a Z-up skeleton's extent is its depth, so the axis is wrong and the unit
+guess that follows from it is wrong too. An explicit `0.01` reproduces the guess exactly and the
+report says the guess agreed; an explicit `1.0` is followed, named as an override, and leaves a
+character over 100 m tall on the report.
+
+**Both options are refused on a `.toml` target**, by name, before anything is read: a described
+character imports no file, so passing them is a misunderstanding of which format is in use, and
+dropping them silently is how a Z-up flag goes unnoticed. A `--target-unit-scale` that is not a
+positive, finite number of metres is refused the same way.
+
 The wart this section used to carry — the glTF writer binding its placeholder mesh to whichever bone sat at the *canonical* `head` index — is gone: `IO-5` resolves the bind against the rig being written and `RET-10` made a target rig's name index live, which also exposed the wrong-bone channel write it had been masking ([mocap-io](../mocap-io/SPEC.md#gltf), [mocap-rig](../mocap-rig/SPEC.md)).
 
-**What it reports.** Frames in, out and dropped; the track baked and how many the stream carried; frames written; the target's name with how many of its bones the retarget drives; the keyframes the reduction *would* keep per layer against the dense sample count (measured, not applied — the `.glb` carries every frame and the layer split is the Blender addon's); and, on every run, what the bake does not prove.
+**What it reports.** Frames in, out and dropped; the conventions an armature target was imported
+under, with the unit guess an explicit scale replaced and the height it left the character at
+(above); the track baked and how many the stream carried; frames written; the target's name with how many of its bones the retarget drives; the keyframes the reduction *would* keep per layer against the dense sample count (measured, not applied — the `.glb` carries every frame and the layer split is the Blender addon's); and, on every run, what the bake does not prove.
 
-**What is refused.** Exit `1`, because the request is wrong: a `--style` outside `[0, 1]`; a target this build cannot read — an unknown schema, an unknown key, a bone that is not there or a non-positive proportion in a description; an unparsable hierarchy, a bone with no length or a second root in an armature; an extension that is neither; and a **non-conformant target**, whose message is [mocap-retarget](../mocap-retarget/SPEC.md)'s own conformance report rather than a paraphrase of it. Nothing is written in any of those cases. There is no exit `3` case: every prerequisite a bake needs landed with P1, so there is nothing to declare unavailable.
+**What is refused.** Exit `1`, because the request is wrong: a `--style` outside `[0, 1]`; a target this build cannot read — an unknown schema, an unknown key, a bone that is not there or a non-positive proportion in a description; an unparsable hierarchy, a bone with no length or a second root in an armature; an extension that is neither; an importer option on a character description, or a non-positive `--target-unit-scale`; and a **non-conformant target**, whose message is [mocap-retarget](../mocap-retarget/SPEC.md)'s own conformance report rather than a paraphrase of it. Nothing is written in any of those cases. There is no exit `3` case: every prerequisite a bake needs landed with P1, so there is nothing to declare unavailable.
 
 **Measured determinism.** Two bakes of one Take are **byte-identical `.glb` files**, asserted. `--style 0` is byte-identical to the same chain with the style stage taken out and nothing else changed, asserted end to end at the command level rather than per crate — which is where this workspace's hardest contract has to hold, since [mocap-style](../mocap-style/SPEC.md) and [mocap-daemon](../mocap-daemon/SPEC.md) assert it per operator and per stage. The written file is checked against `mocap-io`'s own structural rules (aligned chunks, views inside the buffer, a skin over `root` and every bone, every channel targeting a node that exists, one time per frame), and against a **real consumer**: Blender imports the bake and rebuilds the target character's bones and animation, skipping cleanly when Blender is absent (`MOCAP_BLENDER`, as [mocap-io](../mocap-io/SPEC.md)'s `blender_gltf.rs` does).
 

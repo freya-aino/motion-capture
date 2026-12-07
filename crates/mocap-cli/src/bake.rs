@@ -42,7 +42,7 @@ use mocap_core::protocol::{
 use mocap_daemon::DaemonConfig;
 use mocap_physics::{Action, Body, BodyState, KinematicBackend, PhysicsBackend};
 use mocap_retarget::clip::{Clip, Layer, ReduceOptions, reduce};
-use mocap_retarget::{NoResidual, Pipeline, RetargetOut, TargetRig};
+use mocap_retarget::{NoResidual, Pipeline, RetargetOut};
 use mocap_rig::Rig;
 use mocap_rl::ActionLayout;
 use std::collections::BTreeMap;
@@ -65,11 +65,15 @@ pub struct BakeOptions {
     pub out: PathBuf,
     /// Style temperature. `0` is physical realism and is bitwise the unstyled path.
     pub style: f32,
+    /// Importer options for an armature `--target` (`CLI-10`); see [`crate::target::ImportFlags`].
+    pub target_opts: crate::target::ImportFlags,
 }
 
 impl BakeOptions {
-    /// The one thing worth refusing before a daemon exists. The daemon enforces the same range
-    /// on `SetStyle`; checking it here means a bad request costs nothing and reads better.
+    /// The things worth refusing before a daemon exists. The daemon enforces the same range on
+    /// `SetStyle`; checking it here means a bad request costs nothing and reads better. The
+    /// importer options are checked here for the same reason, and because both of their
+    /// refusals are about the request's shape rather than about a file's contents (`CLI-10`).
     pub fn check(&self) -> Result<(), String> {
         if !(0.0..=1.0).contains(&self.style) {
             return Err(format!(
@@ -77,6 +81,7 @@ impl BakeOptions {
                 self.style
             ));
         }
+        self.target_opts.check(&self.target)?;
         Ok(())
     }
 }
@@ -106,6 +111,10 @@ pub struct Baked {
     pub dense: usize,
     /// The style temperature the session ran at.
     pub style: f32,
+    /// The conventions an armature `--target` was imported under, reported so that an explicit
+    /// `--target-unit-scale` overriding a correct guess is visible on the run rather than
+    /// silent (`CLI-10`). `None` for a `.toml` description, which imports no file.
+    pub target_conventions: Option<crate::target::Conventions>,
 }
 
 impl Baked {
@@ -126,6 +135,12 @@ pub fn bake(opts: &BakeOptions) -> Fallible<()> {
         r.driven,
         r.target_bones
     );
+    // Every bake says which conventions an armature came in under, including the guess an
+    // explicit `--target-unit-scale` replaced: an override of a *correct* guess is a wrong
+    // answer held confidently, and the only thing that stops that is saying it out loud.
+    if let Some(c) = &r.target_conventions {
+        println!("target  imported as {}", c.describe());
+    }
     println!(
         "stages  take import, canonical solve, style (s = {}), physics alignment, \
          post-processing, retarget-out, glTF",
@@ -177,7 +192,7 @@ pub fn run_bake_with(
     configure: impl FnOnce(&mut DaemonConfig),
 ) -> Fallible<Baked> {
     opts.check()?;
-    let target = crate::target::load(&opts.target)?;
+    let target = crate::target::load(&opts.target, &opts.target_opts)?;
     let mut a = Attached::in_process_with("mocap bake", configure)?;
     let solved = solve(&mut a.client, opts);
     a.close();
@@ -263,10 +278,14 @@ fn solve(c: &mut mocap_daemon::Client, opts: &BakeOptions) -> Fallible<(Session,
 /// Everything downstream of the daemon: alignment, post-processing, retarget-out, glTF.
 fn finish(
     opts: &BakeOptions,
-    target: TargetRig,
+    target: crate::target::Loaded,
     session: Session,
     poses: Vec<PoseFrame>,
 ) -> Fallible<Baked> {
+    let crate::target::Loaded {
+        target,
+        conventions: target_conventions,
+    } = target;
     if poses.is_empty() {
         return Err(format!(
             "{}: the pipeline produced no poses (does the take carry world-space body \
@@ -336,6 +355,7 @@ fn finish(
         keys,
         dense: reduced.curves().count() * out.len(),
         style: opts.style,
+        target_conventions,
     })
 }
 
@@ -456,6 +476,7 @@ pub(crate) mod tests {
             target: target.to_path_buf(),
             out: out.to_path_buf(),
             style,
+            target_opts: crate::target::ImportFlags::default(),
         }
     }
 
@@ -493,6 +514,8 @@ pub(crate) mod tests {
         assert_eq!(r.dropped, 0, "Transfer must not drop");
         assert_eq!(r.baked, 12, "every frame of the track reaches the file");
         assert_eq!(r.tracks, vec![1]);
+        // A description imports no file, so there are no conventions to report (`CLI-10`).
+        assert_eq!(r.target_conventions, None);
         assert_eq!(r.target, "foreign");
         // The foreign character has bones nothing drives (the inserted twist) and the
         // canonical rig has bones it does not have, which is what "not the identity case"
@@ -566,6 +589,14 @@ pub(crate) mod tests {
         assert_eq!(r.target, "imported", "the file stem names the character");
         assert_eq!(r.target_bones, Rig::canonical().len());
         assert_eq!(r.driven, r.target_bones, "the armature carries all 55");
+        // Every armature bake reports the conventions it was imported under (`CLI-10`): the
+        // fixture is a Y-up metre export, so the guess is 1.0 and no flag overrode it.
+        let c = r
+            .target_conventions
+            .expect("an armature bake reports its conventions");
+        assert!(!c.z_up && !c.explicit && !c.overrode_the_guess());
+        assert_eq!(c.unit_scale, 1.0);
+        assert!((1.5..2.0).contains(&c.height), "{} m", c.height);
 
         let bytes = std::fs::read(&out).expect("the glb exists");
         let (doc, _) = mocap_io::gltf::read_glb(&bytes).expect("a glb mocap-io can read");
