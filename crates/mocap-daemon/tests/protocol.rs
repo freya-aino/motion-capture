@@ -1090,6 +1090,30 @@ fn describe_rig_is_advertised_and_answered_over_the_socket() {
             .iter()
             .all(|j| j.group != mocap_core::protocol::JointGroup::Other)
     );
+    // `CORE-12`: the rest geometry, joint for joint, against the rig the daemon actually holds.
+    assert!(description.has_rest_geometry());
+    for (i, j) in description.joints.iter().enumerate() {
+        let rest = j.rest.expect("geometry per joint");
+        assert_eq!(rest.head, rig.joints[i].rest_head, "{}", j.name);
+        assert_eq!(rest.parent, rig.joints[i].parent, "{}", j.name);
+        assert!(
+            (rest.length() - rig.joints[i].length).abs() < 1e-6,
+            "{}: {} vs {}",
+            j.name,
+            rest.length(),
+            rig.joints[i].length
+        );
+        assert!(
+            rest.parent.is_none_or(|p| p < i),
+            "{}: a parent index is inside the described list and precedes its child",
+            j.name
+        );
+    }
+    assert_eq!(
+        description.joints[0].rest.unwrap().parent,
+        None,
+        "the root names no parent"
+    );
     // An unknown skeleton is an error, not the canonical rig under another name.
     assert!(
         c.request(Command::DescribeRig {
@@ -1098,6 +1122,103 @@ fn describe_rig_is_advertised_and_answered_over_the_socket() {
         })
         .is_err()
     );
+    d.shutdown();
+}
+
+/// `CORE-12`'s point, done: a client computes a **proportion fit** from two `Reply::Rig`
+/// descriptions and nothing else — no copy of the Canonical Rig, no rest-pose file, no bone
+/// name it knew in advance.
+///
+/// The character is the canonical rig with its leg group at `1.25` and every bone renamed. The
+/// fit is the ratio of the summed leg-chain lengths, read from the two descriptions' geometry,
+/// and it recovers 1.25 — which is the measurement `ADD-2` could not take at all, because the
+/// reply carried names and groups and no geometry. The renaming is part of the test: a fit that
+/// needed the canonical names would be a mirror of the rig, which is what this item refuses.
+#[test]
+fn a_client_fits_proportions_from_two_rig_descriptions_and_nothing_else() {
+    let d = start(|_| {});
+    let mut c = connect(&d);
+
+    // Leg-chain length from a description alone: the `leg` group's bones, measured head to tail.
+    let leg_chain = |rig: &mocap_core::protocol::RigDescription| -> f32 {
+        rig.joints
+            .iter()
+            .filter(|j| j.group == JointGroup::Leg)
+            .map(|j| j.rest.expect("geometry per joint").length())
+            .sum()
+    };
+
+    let Reply::Rig(canonical) = c
+        .request(Command::DescribeRig {
+            skeleton_id: mocap_core::topology::CANONICAL_BODY.into(),
+            session: None,
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+
+    let character = TargetCharacter {
+        proportions: TargetProportions {
+            scale: 1.0,
+            group: [(JointGroup::Leg, 1.25)].into_iter().collect(),
+        },
+        names: [
+            ("thigh_l".to_string(), "UpperLeg.L".to_string()),
+            ("shin_l".to_string(), "LowerLeg.L".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        ..TargetCharacter::new("longshanks")
+    };
+    let Reply::SessionCreated { session } = c
+        .request(Command::CreateSession(SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: None,
+            target: Some(character),
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Reply::Rig(theirs) = c
+        .request(Command::DescribeRig {
+            skeleton_id: "longshanks".into(),
+            session: Some(session),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+
+    assert!(canonical.has_rest_geometry() && theirs.has_rest_geometry());
+    let (ours, their_legs) = (leg_chain(&canonical), leg_chain(&theirs));
+    assert!(ours > 0.0, "the canonical leg chain has a length");
+    let fit = their_legs / ours;
+    assert!(
+        (fit - 1.25).abs() < 1e-4,
+        "the fit the geometry makes possible: {fit} (legs {their_legs} m against {ours} m)"
+    );
+
+    // And the chain is walkable by index rather than by name, which is why `parent` travels:
+    // the character renamed both leg bones and the fit above never read a name.
+    let shin = theirs
+        .joints
+        .iter()
+        .position(|j| j.name == "LowerLeg.L")
+        .expect("the renamed shin");
+    let parent = theirs.joints[shin].rest.unwrap().parent.expect("a parent");
+    assert_eq!(theirs.joints[parent].name, "UpperLeg.L");
+    assert_eq!(theirs.joints[parent].group, JointGroup::Leg);
+    // Head to tail, the two bones meet: the knee is one point, so a chain length is a sum.
+    let (thigh, shin) = (
+        theirs.joints[parent].rest.unwrap(),
+        theirs.joints[shin].rest.unwrap(),
+    );
+    let gap = mocap_core::math::length(mocap_core::math::sub(shin.head, thigh.tail));
+    assert!(gap < 1e-5, "the knee is one point, {gap} m apart");
     d.shutdown();
 }
 
@@ -1188,6 +1309,34 @@ fn a_client_that_supplied_a_character_reads_back_its_joints_and_groups() {
         "a foot each and no toes"
     );
     assert_eq!(described.face_set.as_deref(), Some("arkit52"));
+    // `CORE-12` on the 53-joint profile: the geometry is as long as the list, and every parent
+    // index is an index into *this* list. An absent bone is not a hole — the character's rig
+    // reparented the toes' children before the description was built — so the ankles are the
+    // last of the foot chain and nothing points past the end.
+    assert!(described.has_rest_geometry());
+    for (i, j) in described.joints.iter().enumerate() {
+        let rest = j.rest.expect("geometry per joint");
+        assert!(
+            rest.parent.is_none_or(|p| p < i),
+            "{}: parent {:?} is not inside the 53",
+            j.name,
+            rest.parent
+        );
+        assert!(rest.length() > 0.0 || j.name.contains("toe"), "{}", j.name);
+    }
+    assert_eq!(
+        described.joints[0].rest.unwrap().parent,
+        None,
+        "the root names no parent"
+    );
+    // The measurement a fit is for: the character is the canonical rig renamed, so its hip
+    // height is the canonical rig's and the geometry is in metres, not in some rig unit.
+    let canonical = Rig::canonical();
+    assert!(
+        (described.joints[0].rest.unwrap().head[1] - canonical.joints[0].rest_head[1]).abs() < 1e-6,
+        "{:?}",
+        described.joints[0].rest
+    );
 
     // A session that named no character describes the daemon's rig, by either spelling, so the
     // field changes whose skeleton is described and nothing else.

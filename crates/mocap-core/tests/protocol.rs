@@ -14,9 +14,10 @@ use mocap_core::mode::Mode;
 use mocap_core::pose::{Contact, Pose, PoseFrame};
 use mocap_core::protocol::{
     CameraView, ClientMessage, Command, DaemonStatus, Event, GovernorStatus, JobOutcome,
-    JointGroup, PROTOCOL_VERSION, RefusalKind, Reply, RigDescription, RigJoint, ServerMessage,
-    SessionId, SessionInfo, SessionOptions, SessionState, SourceSpec, StreamKind, Style,
-    TARGET_SCHEMA, TakeSummary, TargetCharacter, TargetInsert, TargetProportions, capability,
+    JointGroup, PROTOCOL_VERSION, RefusalKind, Reply, RestBone, RigDescription, RigJoint,
+    ServerMessage, SessionId, SessionInfo, SessionOptions, SessionState, SourceSpec, StreamKind,
+    Style, TARGET_SCHEMA, TakeSummary, TargetCharacter, TargetInsert, TargetProportions,
+    capability,
 };
 use mocap_core::stream::{Frame, Subject, Transform, compatible};
 use mocap_core::wire::{decode, encode};
@@ -212,14 +213,29 @@ fn rig_description() -> RigDescription {
             RigJoint {
                 name: "pelvis".into(),
                 group: JointGroup::Torso,
+                rest: Some(RestBone {
+                    head: [0.0, 1.0, 0.0],
+                    tail: [0.0, 1.1, 0.0],
+                    parent: None,
+                }),
             },
             RigJoint {
                 name: "jaw".into(),
                 group: JointGroup::Face,
+                rest: Some(RestBone {
+                    head: [0.0, 1.6, 0.02],
+                    tail: [0.0, 1.55, 0.09],
+                    parent: Some(0),
+                }),
             },
             RigJoint {
                 name: "thumb_1_l".into(),
                 group: JointGroup::Finger,
+                rest: Some(RestBone {
+                    head: [0.18, 1.1, 0.03],
+                    tail: [0.2, 1.08, 0.05],
+                    parent: Some(0),
+                }),
             },
         ],
         face_set: Some("arkit52".into()),
@@ -1215,10 +1231,18 @@ fn the_bake_key_set_names_a_curve_of_every_kind() {
 /// the Canonical Rig describes as 55 joints or 53, and nothing in the type says which.
 #[test]
 fn a_rig_description_does_not_assume_a_bone_count() {
-    let full: Vec<RigJoint> = (0..55)
+    let full: Vec<RigJoint> = (0usize..55)
         .map(|i| RigJoint {
             name: format!("bone_{i}"),
             group: JointGroup::Torso,
+            // `CORE-12`: the geometry is as long as the rig is too, and a parent index is an
+            // index into *this* list — which is why dropping two bones is not a truncation a
+            // client can patch up afterwards.
+            rest: Some(RestBone {
+                head: [0.0, 0.1 * i as f32, 0.0],
+                tail: [0.0, 0.1 * i as f32 + 0.08, 0.0],
+                parent: i.checked_sub(1),
+            }),
         })
         .collect();
     let toeless: Vec<RigJoint> = full[..53].to_vec();
@@ -1231,6 +1255,15 @@ fn a_rig_description_does_not_assume_a_bone_count() {
         };
         round_trip(&Reply::Rig(d.clone()));
         assert_eq!(d.joints.len(), n);
+        assert!(d.has_rest_geometry());
+        for (i, j) in d.joints.iter().enumerate() {
+            let rest = j.rest.expect("geometry per joint");
+            assert_eq!(rest.parent, i.checked_sub(1));
+            assert!(
+                rest.parent.is_none_or(|p| p < i),
+                "a parent index is inside the described list and precedes its child"
+            );
+        }
     }
     // A rig with no face at all is a description too, not an error.
     let faceless = RigDescription {
@@ -1238,10 +1271,163 @@ fn a_rig_description_does_not_assume_a_bone_count() {
         joints: vec![RigJoint {
             name: "root".into(),
             group: JointGroup::Torso,
+            rest: None,
         }],
         face_set: None,
     };
     round_trip(&Reply::Rig(faceless));
+}
+
+// --------------------------------------------------------------------------------------------
+// `CORE-12`: the described rig's rest geometry
+// --------------------------------------------------------------------------------------------
+
+/// What a proportion fit actually needs, and the derivation it must not have to write itself.
+///
+/// A fit compares the character's measured bones against the described rig's: a length per bone
+/// and a span between two heads. So `head`/`tail` are carried and the length is *derived here*,
+/// once — a client that recomputed it from neighbouring heads would be wrong wherever the chain
+/// has a gap, which this test pins with a detached child whose head is not its parent's tail.
+#[test]
+fn a_rest_bone_derives_its_length_and_a_gap_in_the_chain_is_not_a_length() {
+    let pelvis = RestBone {
+        head: [0.0, 1.0, 0.0],
+        tail: [0.0, 1.1, 0.0],
+        parent: None,
+    };
+    let thigh = RestBone {
+        head: [0.09, 0.98, 0.0],
+        tail: [0.09, 0.53, 0.0],
+        parent: Some(0),
+    };
+    assert!((pelvis.length() - 0.1).abs() < 1e-6, "{}", pelvis.length());
+    assert!((thigh.length() - 0.45).abs() < 1e-6, "{}", thigh.length());
+    // The thigh's head is 12 cm from the pelvis's tail: the gap is real, so a length read off
+    // the two heads (0.1204 m) is neither bone's length.
+    let between = mocap_core::math::length(mocap_core::math::sub(thigh.head, pelvis.head));
+    assert!(
+        (between - thigh.length()).abs() > 0.3,
+        "a span between heads is not a bone length ({between})"
+    );
+    assert_eq!(pelvis.parent, None, "the root names no parent");
+
+    // And the question a client asks before fitting at all.
+    let d = rig_description();
+    assert!(d.has_rest_geometry());
+    assert!(
+        !RigDescription::default().has_rest_geometry(),
+        "an empty description has no geometry to fit to"
+    );
+    let partial = RigDescription {
+        joints: vec![
+            d.joints[0].clone(),
+            RigJoint {
+                rest: None,
+                ..d.joints[1].clone()
+            },
+        ],
+        ..d
+    };
+    assert!(
+        !partial.has_rest_geometry(),
+        "all or nothing: one joint without geometry is a description no fit can use"
+    );
+}
+
+/// The additive half of the rule: a client that predates the geometry skips it and still reads
+/// every joint's name and group, so `CORE-12` is a **minor** bump and not a break.
+#[test]
+fn rest_geometry_is_ignorable_by_a_peer_that_does_not_know_it() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct EarlierJoint {
+        name: String,
+        group: JointGroup,
+    }
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct EarlierRig {
+        skeleton_id: String,
+        joints: Vec<EarlierJoint>,
+        face_set: Option<String>,
+    }
+
+    let bytes = encode(&rig_description()).unwrap();
+    assert_eq!(
+        decode::<EarlierRig>(&bytes).unwrap(),
+        EarlierRig {
+            skeleton_id: "canonical55".into(),
+            joints: vec![
+                EarlierJoint {
+                    name: "pelvis".into(),
+                    group: JointGroup::Torso,
+                },
+                EarlierJoint {
+                    name: "jaw".into(),
+                    group: JointGroup::Face,
+                },
+                EarlierJoint {
+                    name: "thumb_1_l".into(),
+                    group: JointGroup::Finger,
+                },
+            ],
+            face_set: Some("arkit52".into()),
+        },
+        "an older client skips the geometry and keeps the joint list it came for"
+    );
+
+    // And inside the reply it actually travels in.
+    #[derive(Debug, PartialEq, Deserialize)]
+    enum EarlierReply {
+        Rig(EarlierRig),
+    }
+    let EarlierReply::Rig(rig) =
+        decode::<EarlierReply>(&encode(&Reply::Rig(rig_description())).unwrap()).unwrap();
+    assert_eq!(rig.joints.len(), 3);
+    assert_eq!(rig.joints[2].name, "thumb_1_l");
+}
+
+/// The other direction: an older daemon's answer carries no `rest`, and that decodes as "no
+/// geometry" rather than failing the description or fabricating a rig at the origin.
+#[test]
+fn a_rig_description_from_a_peer_predating_the_rest_geometry_decodes_with_none() {
+    #[derive(Serialize)]
+    struct EarlierJoint {
+        name: &'static str,
+        group: &'static str,
+    }
+    #[derive(Serialize)]
+    struct EarlierRig {
+        skeleton_id: &'static str,
+        joints: Vec<EarlierJoint>,
+        face_set: Option<String>,
+    }
+
+    let bytes = encode(&EarlierRig {
+        skeleton_id: "canonical55",
+        joints: vec![
+            EarlierJoint {
+                name: "pelvis",
+                group: "torso",
+            },
+            EarlierJoint {
+                name: "jaw",
+                group: "face",
+            },
+        ],
+        face_set: Some("arkit52".into()),
+    })
+    .unwrap();
+    let got: RigDescription = decode(&bytes).unwrap();
+    assert_eq!(got.joints.len(), 2);
+    assert_eq!(got.joints[0].name, "pelvis");
+    assert_eq!(got.joints[0].group, JointGroup::Torso);
+    assert!(
+        got.joints.iter().all(|j| j.rest.is_none()),
+        "no geometry, not geometry at the origin"
+    );
+    assert!(
+        !got.has_rest_geometry(),
+        "a client asks this and declines to fit, rather than fitting to zeros"
+    );
 }
 
 fn joint_group_variant(g: &JointGroup) -> &'static str {

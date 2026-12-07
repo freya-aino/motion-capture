@@ -9,10 +9,11 @@ use crate::jobs::{Job, JobKind};
 use crate::pipeline::{StageFactory, default_stages};
 use crate::queue::{Policy, Queue};
 use crate::session::{Outbox, Session, SessionEnv};
+use mocap_core::math::add;
 use mocap_core::mode::LiveBudget;
 use mocap_core::protocol::{
     ClientMessage, Command, DaemonStatus, JointGroup, PROTOCOL_VERSION, RefusalKind, Reply,
-    RigDescription, RigJoint, ServerMessage, SessionId,
+    RestBone, RigDescription, RigJoint, ServerMessage, SessionId,
 };
 use mocap_core::stream::compatible;
 use mocap_core::wire;
@@ -661,6 +662,14 @@ fn handle(
 /// **The length is not a constant.** `RIG-5`'s toe-less profile drops `toe_l`/`toe_r`, so this
 /// answers 55 joints or 53 for the same `skeleton_id`; `rig.joints` is the answer and nothing
 /// here names a count.
+///
+/// **The rest geometry is joined here** (`CORE-12`), for the same reason the group conversion is:
+/// `mocap-core` names no workspace crate, so it can declare `RestBone`'s shape but cannot reach
+/// `mocap_rig::rig::Joint`'s rest pose. The head is the rig's own `rest_head`, the tail is
+/// `rest_head + rest_rotation * (0, length, 0)` — the one place that derivation is written for
+/// the protocol, matching `WorldPose::tail` — and the parent index is the rig's, which already
+/// indexes the joint list being described. A profile's absent bone is therefore not a hole: the
+/// rig reparented its children to the nearest kept ancestor before this ever sees it.
 fn describe_rig(rig: &Rig, skeleton_id: &str) -> Result<RigDescription, String> {
     if skeleton_id != mocap_core::topology::CANONICAL_BODY && skeleton_id != rig.name {
         return Err(format!(
@@ -678,6 +687,17 @@ fn describe_rig(rig: &Rig, skeleton_id: &str) -> Result<RigDescription, String> 
             .map(|j| RigJoint {
                 name: j.name.clone(),
                 group: joint_group(j.group),
+                // `CORE-12`: the rest geometry, which `mocap-core` cannot reach on its own —
+                // it names no workspace crate, so the join of the protocol's shape and
+                // `mocap-rig`'s rest pose is the daemon's job, exactly as `JointGroup`'s is.
+                // `j.parent` already indexes *this* rig's joint list, including a profile's
+                // compacted one (`Rig::with_profile` reparents to the nearest kept ancestor),
+                // so no renumbering happens here.
+                rest: Some(RestBone {
+                    head: j.rest_head,
+                    tail: add(j.rest_head, j.rest_rotation.rotate([0.0, j.length, 0.0])),
+                    parent: j.parent,
+                }),
             })
             .collect(),
         // A rig with no face is `None` rather than an empty name — a description, not an error.
@@ -1392,7 +1412,8 @@ mod tests {
     }
 
     /// The character as a client describes it: the canonical bone list at `scale` under its own
-    /// name. A description and not an armature — nothing in the workspace imports one (`IO-6`).
+    /// name. A description and not an armature: `IO-6` imports one, but `SessionOptions::target`
+    /// carries a diff, so no armature reaches a session.
     fn character(name: &str, scale: f32) -> mocap_core::protocol::TargetCharacter {
         mocap_core::protocol::TargetCharacter {
             proportions: mocap_core::protocol::TargetProportions {

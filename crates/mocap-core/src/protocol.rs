@@ -204,9 +204,11 @@ pub const TARGET_SCHEMA: u32 = 1;
 
 /// The output character a session drives, as a **diff against the Canonical Rig**.
 ///
-/// Why a diff and not an armature: **nothing in the workspace imports an armature** (`IO-6`) —
-/// `mocap_rig`'s loader accepts only the canonical bone list, in order — so the only character
-/// that can be named today is one described by how it differs from the Canonical Rig: the bones
+/// Why a diff and not an armature: **nothing carries an armature over the socket.** `IO-6` has
+/// since made one importable — `mocap_rig::Rig::from_armature` builds a rig from a BVH hierarchy
+/// and `mocap bake --target` accepts it — but that route is the CLI's, and adding a path or an
+/// inline armature to this field is a protocol addition nobody has made. So the only character
+/// that can be named over the socket is one described by how it differs from the Canonical Rig: the bones
 /// it does not have, the extra ones it has, its proportions and its names. That is a real bound
 /// on what a session can be handed, and it is stated rather than hidden: a character whose
 /// differences this format cannot express cannot be driven yet.
@@ -574,6 +576,46 @@ impl<'de> Deserialize<'de> for JointGroup {
     }
 }
 
+/// Where one bone sits in the described rig's **rest** pose, in this crate's conventions:
+/// right-handed, Y-up, metres, rig space — the skeleton's own object space, with the root
+/// wherever the rig's rest pose puts it (`CORE-12`).
+///
+/// **Head *and* tail, not head and length.** They are the same information plus the bone's
+/// direction, and they are exactly what the fitting side already measures: a Blender
+/// `armature.data.bones[i]` carries `head`, `tail` and `length` in the armature's own space, so
+/// a client compares like with like and reconstructs nothing. [`RestBone::length`] derives the
+/// scalar once, here, for the same reason [`CameraView::horizontal_fov`] is derived here: every
+/// consumer wants it and two derivations are two chances to disagree. Head alone would not do —
+/// a bone's tail is *not* its child's head wherever the chain has a gap (the pelvis-to-thigh
+/// step, a detached finger root), so a length read off neighbouring heads is wrong exactly where
+/// the rig is interesting.
+///
+/// **`parent` is an index into the same `joints` list**, not a name and not an index into some
+/// canonical 55. A client cannot recover the chains from names: `CORE-10` lets a session's
+/// character rename every bone, and `RIG-5`'s profiles renumber what is left. So the index is
+/// the describing side's answer about its own list, and `None` is the root rather than "unknown".
+///
+/// **No rest rotation.** A proportion fit needs spans and lengths, which `head`/`tail` give; an
+/// orientation would be the input to a *retarget* rather than a fit, and carrying a quaternion
+/// nobody reads is the field this item refuses to add. If a consumer ever needs the rest frame,
+/// that is another additive field with its own reason.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RestBone {
+    /// The bone's head (its origin) in rig space at rest, metres.
+    pub head: Vec3,
+    /// The bone's tail (its far end) in rig space at rest, metres.
+    pub tail: Vec3,
+    /// Index into [`RigDescription::joints`] of this bone's parent, or `None` for the root.
+    pub parent: Option<usize>,
+}
+
+impl RestBone {
+    /// Bone length in metres: the distance from [`RestBone::head`] to [`RestBone::tail`].
+    pub fn length(&self) -> f32 {
+        crate::math::length(crate::math::sub(self.tail, self.head))
+    }
+}
+
 /// One joint of a described skeleton.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RigJoint {
@@ -581,6 +623,15 @@ pub struct RigJoint {
     pub name: String,
     /// Which part of the body it belongs to.
     pub group: JointGroup,
+    /// Where the bone sits in the rig's rest pose, or `None` from a daemon that predates the
+    /// field (`CORE-12`). Additive and `#[serde(default)]`, so an older client skips it and an
+    /// older daemon's answer still decodes.
+    ///
+    /// A daemon either describes the geometry of every joint or of none — see
+    /// [`RigDescription::has_rest_geometry`], which is the one question a client needing a fit
+    /// asks before trying.
+    #[serde(default)]
+    pub rest: Option<RestBone>,
 }
 
 /// The session's skeleton: the joint names in `PoseFrame.pose.rotations` order, each joint's
@@ -590,6 +641,10 @@ pub struct RigJoint {
 /// profile drops `toe_l`/`toe_r`, so the Canonical Rig describes as 55 joints or 53 — and a
 /// client that hard-codes either number is wrong for the other. `joints` is the answer; its
 /// length is whatever the session's rig carries.
+///
+/// Each joint also carries its rest geometry where the describing side has it
+/// ([`RigJoint::rest`], `CORE-12`), which is what makes a proportion fit possible without a
+/// client shipping a copy of the rig it is being told about.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RigDescription {
     /// The skeleton this describes, as `PoseFrame.skeleton_id` spells it.
@@ -599,6 +654,20 @@ pub struct RigDescription {
     /// The face set `pose.face` is ordered by (e.g. `arkit52`), or `None` for a rig with no face.
     #[serde(default)]
     pub face_set: Option<String>,
+}
+
+impl RigDescription {
+    /// Whether this description carries rest geometry a fit can use: a non-empty joint list,
+    /// every joint of which has a [`RigJoint::rest`].
+    ///
+    /// Asked once, here, rather than in each consumer, because "can I fit a character to this?"
+    /// is the same question for all of them and a per-joint `Option` invites each to answer it
+    /// differently. An all-or-nothing answer is also what the describing side promises: a daemon
+    /// reads its rest pose from the rig it is describing, so it has every joint's geometry or it
+    /// predates the field and has none.
+    pub fn has_rest_geometry(&self) -> bool {
+        !self.joints.is_empty() && self.joints.iter().all(|j| j.rest.is_some())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
