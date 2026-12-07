@@ -54,6 +54,7 @@ fn batch(n: usize, seed: u64) -> Batch {
         ids: (0..n).map(|i| i.to_string()).collect(),
         images: images(n, seed),
         boxes: TensorF32::new(vec![n, 3, 4], boxes).unwrap(),
+        keypoints: None,
     }
 }
 
@@ -182,6 +183,7 @@ impl Dataset for Synthetic {
             id: i.to_string(),
             image: TensorF32::new(vec![3, SIZE, SIZE], images(1, i as u64).into_data())?,
             boxes: TensorF32::new(vec![3, 4], [b.to_vec(), vec![0.0; 8]].concat())?,
+            keypoints: None,
         })
     }
 }
@@ -266,6 +268,7 @@ fn rect_batch() -> Batch {
         ids: (0..4).map(|i| i.to_string()).collect(),
         images: TensorF32::new(vec![4, 3, SIZE, SIZE], img).unwrap(),
         boxes: TensorF32::new(vec![4, 3, 4], tgt).unwrap(),
+        keypoints: None,
     }
 }
 

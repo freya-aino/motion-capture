@@ -48,9 +48,13 @@ pub fn device(kind: DeviceKind) -> Device {
     }
 }
 
+// `burn::tensor::DeviceKind` is Burn's adapter selector and has nothing to do with the
+// [`DeviceKind`] above: `DefaultDevice` lets wgpu's own heuristics pick the adapter. The
+// constructor is lazy, so a machine with no driver fails at first use rather than here —
+// [`crate::smoke`] is what answers whether there is one.
 #[cfg(feature = "wgpu")]
 fn gpu_device() -> Device {
-    Device::wgpu()
+    Device::wgpu(burn::tensor::DeviceKind::DefaultDevice)
 }
 
 #[cfg(not(feature = "wgpu"))]

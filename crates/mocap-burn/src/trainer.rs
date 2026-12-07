@@ -12,6 +12,7 @@
 //! * Shapes stay static (masking instead of boolean indexing), which suits GPU backends.
 
 use crate::convert::{from_burn, to_burn};
+use crate::fold::FoldedWeights;
 use crate::iou::iou_loss;
 use crate::model::{BackboneSpec, BoxParam, Detector};
 use crate::sam;
@@ -33,6 +34,10 @@ const MIN_SIDE: f32 = 1e-4;
 pub enum BurnError {
     #[error("state error: {0}")]
     State(String),
+    /// A teacher's output does not fit this student. Refusing is `distill`'s decision, not an
+    /// oversight; see [`crate::distill`].
+    #[error("distillation: {0}")]
+    Distill(#[from] crate::distill::Mismatch),
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +55,12 @@ pub struct TrainerConfig {
     pub momentum: f64,
     pub weight_decay: f64,
     pub seed: u64,
+    /// Scale of the soft-target term inside the teacher's share of a distillation loss
+    /// ([`crate::distill`]); 0 trains on hard targets and feature matching alone.
+    pub soft_target_scale: f32,
+    /// Scale of the feature-matching term, which is added at `teacher_share * this` beside the
+    /// convex hard/soft mix; 0 turns feature matching off and ignores the teacher's maps.
+    pub feature_match_scale: f32,
 }
 
 impl TrainerConfig {
@@ -66,16 +77,18 @@ impl TrainerConfig {
             momentum: 0.9,
             weight_decay: 5e-4,
             seed: 0,
+            soft_target_scale: 1.0,
+            feature_match_scale: 1.0,
         }
     }
 }
 
 pub struct BurnTrainer {
-    model: Option<Detector>,
-    optim: ModuleOptimizer,
+    pub(crate) model: Option<Detector>,
+    pub(crate) optim: ModuleOptimizer,
     /// Autodiff-enabled device used for training steps.
-    device: Device,
-    cfg: TrainerConfig,
+    pub(crate) device: Device,
+    pub(crate) cfg: TrainerConfig,
 }
 
 /// Positive width and height. Stricter than the legacy `|area| > eps`, which also accepted
@@ -181,6 +194,36 @@ impl BurnTrainer {
     /// step leaves no perturbation behind and that BatchNorm statistics really move.
     pub fn detector(&self) -> &Detector {
         self.model()
+    }
+
+    /// The inference-weight artefact: re-parameterised, inference-only parameters, which
+    /// `mocap-train`'s export envelope carries as its opaque payload.
+    ///
+    /// Folds `valid()` for the same reason [`BurnTrainer::save_state`] records it: on an
+    /// autodiff device BatchNorm running statistics are only materialised there, and folding
+    /// reads those statistics. Folding the training module instead bakes the values from
+    /// before the last forward pass, silently and with no error to catch — which is what
+    /// `folding_the_training_module_bakes_different_numbers` in `tests/fold.rs` pins.
+    pub fn export_weights(&self) -> FoldedWeights {
+        FoldedWeights::fold(&self.model().valid())
+    }
+
+    /// This trainer's contribution as a *teacher*: the final-stage boxes [`Self::predict`]
+    /// returns, plus the backbone's three feature maps for feature matching.
+    ///
+    /// Eval mode (`valid()`), for the reason [`Self::save_state`] records it: a teacher is
+    /// evaluated and never trained, so its BatchNorm statistics must not move while it teaches.
+    /// [`Teacher`](mocap_train::distill::Teacher) is implemented on top of this.
+    pub fn teach_batch(&self, images: &TensorF32) -> mocap_train::distill::TeacherOutput {
+        let device = self.device.clone().inner();
+        let (preds, maps) = self
+            .model()
+            .valid()
+            .forward_with_features(to_burn(images, &device));
+        mocap_train::distill::TeacherOutput {
+            boxes: from_burn(preds[3].clone()),
+            features: maps.into_iter().map(from_burn).collect(),
+        }
     }
 
     fn forward_eval(&self, images: &TensorF32) -> [Tensor<3>; 4] {

@@ -1,6 +1,6 @@
 # mocap-burn
 
-Status: implemented on CPU, unvalidated · Owner: freya · Last revised: 2026-12-05
+Status: implemented on CPU, unvalidated · Owner: freya · Last revised: 2026-12-07
 
 ## Stack
 - **Burn 0.22** as the tensor/autodiff/NN framework. Burn 0.22 uses a runtime-dispatched API: `Tensor<D>` and modules carry no backend type parameter, and the backend is chosen by the `Device` (`Device::flex()`, `Device::wgpu(..)`, `.autodiff()`).
@@ -16,7 +16,7 @@ so the shared parts moved there and `tools/check_deps.py` enforces that only `mo
 `autodiff()` are called), `convert`, the generic `blocks` (`ConvBlock`, `BottleneckBlock`, `C2f`,
 `Sppf`, `AttentionBlock`, `constant_table`), `sam`, `optim`, `mlp`, `norm`, `policy`, `ppo` and
 `checkpoint`. `mocap-burn` keeps what names a `mocap-vision` or `mocap-train` type: `backbone`,
-`convnext`, `head`, `iou`, `model`, `trainer`, and a `layers` holding `PyramidTransformer` and
+`convnext`, `distill`, `head`, `iou`, `model`, `trainer`, and a `layers` holding `PyramidTransformer` and
 `LlLmAttention`. `layers` re-exports the moved blocks and `lib.rs` re-exports
 `mocap_nn::{convert, sam}`, so the paths this spec used before still resolve.
 
@@ -24,15 +24,15 @@ Everything outside the two Burn crates is framework-free:
 - `mocap-data`: primitive data model (`TensorF32` = shape + flat `Vec<f32>`, `ImageBuf`, `BBox`, `Sample`/`Example`/`Batch`), the `Dataset` and `ObjectStore` traits, WIDER Face reader, preprocessing, seeded augmentation, deterministic splits and loader.
 - `mocap-train`: the `TrainBackend` trait (`train_step`, `eval_step`, `predict`, `save_state`, `load_state`), cosine LR schedule, checkpoint envelope with resume, the `fit` loop, detection metrics and a scalar **reference implementation** of the IoU-family losses used as an oracle.
 - `mocap-vision`: architecture configs with eager shape validation and constant tables (positional encodings).
-- `mocap-burn`: layers, head, backbone, tensor-side losses and `BurnTrainer: TrainBackend`.
+- `mocap-burn`: layers, head, backbone, tensor-side losses (including the distillation losses) and `BurnTrainer: TrainBackend`/`DistillBackend`.
 
 Switching framework means writing one new crate that implements `TrainBackend` and passes the same oracle tests; no dataset, loader, loop or checkpoint code changes. State crossing the seam is opaque bytes plus plain tensors.
 
 
 ## Vendor-agnostic validation
-CI/test matrix: CPU `flex` (always), Vulkan (software or hardware runner), and manually run Metal/DX12. Each model has a numerical test comparing outputs to the CPU backend within a tolerance. Status (M1): the `wgpu` feature compiles; no GPU run has been done yet. M1 contains a **performance gate**: face detector training throughput on wgpu must be within an agreed factor of the PyTorch baseline, otherwise revisit the stack decision.
+CI/test matrix: CPU `flex` (always), Vulkan (software or hardware runner), and manually run Metal/DX12. Each model has a numerical test comparing outputs to the CPU backend within a tolerance. Status (M1): **the `wgpu` feature did not compile at all** until `NN-2` found it — `backend::gpu_device` called `Device::wgpu()` with no argument against Burn 0.22's adapter-selector signature, so this sentence was stale and nobody had built it. Fixed in `mocap-nn`; no GPU run has still been done. M1 contains a **performance gate**: face detector training throughput on wgpu must be within an agreed factor of the PyTorch baseline, otherwise revisit the stack decision.
 
-**Blocked, not skipped:** the development machine has Intel integrated graphics with no Vulkan ICD installed, so the `wgpu` backend cannot be instantiated at all. The throughput gate, the cross-backend numeric agreement test and the VRAM footprint report therefore have no CPU-only stand-in and are waiting on a machine with a working driver — as is the deformable-attention op spike, which is a GPU question. Everything asserted today runs on `flex`.
+**Blocked, not skipped:** the development machine has Intel integrated graphics the Vulkan **loader** is missing (`libvulkan.so.1` absent, and `libEGL.so.1` too, so the GL path fails identically) — the Intel ICD manifests and Mesa driver libs *are* present and a render node exists, so the earlier "no Vulkan ICD" wording was wrong; measured by `NN-2`'s smoke check, which reports 0 adapters over `Backends(VULKAN | GL)`, so the `wgpu` backend cannot be instantiated at all. The throughput gate, the cross-backend numeric agreement test and the VRAM footprint report therefore have no CPU-only stand-in and are waiting on a machine with a working driver — as is the deformable-attention op spike, which is a GPU question. Everything asserted today runs on `flex`.
 
 ## Backbones
 Strategy: reuse best-practice pretrained backbones rather than training from scratch.
@@ -73,6 +73,83 @@ shared network that lives on the extraction side.
 ## Inference
 Same model code, no autodiff. Weights loaded from a Burn record/safetensors file. Optional quantisation (f16/int8) evaluated per model. Inference engine batches across subjects/cameras.
 
+### Re-parameterisation and the inference artefact (`fold`)
+`BurnTrainer::export_weights() -> FoldedWeights` (`mocap_burn::fold`) is the entry point; the
+payload it serialises is what `mocap-train`'s export envelope carries opaquely. All of it is CPU
+work and all of it is asserted on `flex` (`tests/fold.rs`).
+
+**What folds.** One pattern, the classic one: the biasless convolution followed by BatchNorm
+inside `ConvBlock`, which every convolutional block in the crate is built from. With
+`s = gamma / sqrt(var + eps)` the pair becomes one convolution `W' = W * s` with bias
+`b' = beta - mean * s`. In the face detector that is **47 pairs** — the backbone's stages and the
+head's memory encoders and predictor — leaving 47 weights and 47 biases. (`Detection`, the
+YOLOv8-style head the detector does not use, folds the same way.) The three trailing BatchNorms of
+`YoloBackbone` sit after a SiLU rather than after a convolution, so they cannot be absorbed into
+one; they collapse to a per-channel affine (6 tensors), which is all a BatchNorm is at inference.
+
+**What does not fold, and why.** No multi-branch block here collapses into a single plain
+convolution. `BottleneckBlock`, `C2f` and `Sppf` are multi-branch, but SiLU sits on every branch
+and `C2f`/`Sppf` concatenate rather than sum, so there is no linear algebra to do: the RepVGG-style
+parallel 3x3 + 1x1 + identity *sum* that re-parameterisation usually means does not exist in this
+crate yet — it would arrive with the re-parameterised Live student the `Backbones` section plans.
+`ConvNextV2` has no BatchNorm at all (LayerNorm and GRN normalise per sample, from the
+activations, so nothing about them is constant at export) and is carried verbatim end to end,
+which `nothing_in_convnext_folds` pins. The attention blocks end in LayerNorm for the same
+reason. 124 of the detector's 371 tensors are carried verbatim.
+
+**`FoldedWeights`.** A `Vec<FoldedTensor>`, one per parameter an inference module loads:
+`path` (the module path it loads back onto, e.g. `backbone.Yolo.stage1.0.Conv.conv.weight`),
+`role` (`folded-conv`, `folded-bias`, `folded-affine`, `neutral`, `as-trained` — so the artefact
+says what folding did to each layer), `shape`, `dtype`, a dequantisation `scale`, and the values.
+Collection and loading go through Burn's own `ModuleVisitor`/`ModuleMapper`, keyed by the paths
+the `Module` derive reports, so `fold` is generic over any module and `apply` has no architecture
+knowledge: it errors rather than half-load if the artefact and the module disagree on a path or a
+shape. The folded bias travels in `bn.beta` and the BatchNorm it came from is neutralised to the
+identity (`gamma = 1`, `mean = 0`, `var = 1 - eps`, so `sqrt(var + eps)` is one) rather than
+removed, because `ConvBlock` builds its convolution with `bias = false` and lives in `mocap-nn`:
+there is no bias parameter to write to. The artefact holds one weight and one bias per folded
+layer, which is what an engine would emit as a single convolution; the extra per-channel
+constants are what lets the same bytes load back into the training module to be checked.
+
+**Framing.** `mocap_nn::checkpoint`'s `pack`/`unpack`, two sections, no second format invented:
+a text manifest then the payload. Line one is `folded-weights <version> <tensor count>`; every
+line after it is `<role> <dtype> <scale> <shape,comma,separated> <path>`, path last because it is
+the only field that could grow a separator. The manifest is text for the reason `mocap-train`'s
+export header is — an artefact outlives the build that wrote it. The payload is the tensors back
+to back in manifest order, little-endian in the stored dtype. 555,639 bytes for the detector's
+133,294 f32 values. A truncated or foreign buffer is an error, not a panic.
+
+**Measured.** On a detector three steps into training, over all four refinement stages of a
+fixed input whose outputs peak at 0.978:
+
+| | worst absolute deviation from the unfolded f32 model |
+| --- | --- |
+| folded, f32 | **1.1920929e-7** — one ULP of an output of order one. Tightening the asserted bound to 1e-7 fails; it is asserted at 2e-7. |
+| folded, f16 (weights) | **2.2989511e-4** (289,051 payload bytes) |
+| folded, int8 (weights) | **8.848846e-3** (159,603 payload bytes) |
+
+The f32 artefact round-trips bit-exactly: fold, serialise, deserialise, run, and the outputs
+agree to 0.0, because an f32 payload is raw little-endian bits.
+
+**Quantisation is weight-only.** f16 rounds each value elementwise. int8 is per-tensor symmetric
+with a min/max calibration over the tensor's own values (`scale = max|w| / 127`,
+`q = round(w / scale)` clamped to `[-127, 127]`), which needs no data *because* activations stay
+f32 — there is no activation range to calibrate. Activation quantisation, which would need a
+calibration pass over a batch and would change the arithmetic the model runs in, is **not
+implemented**; `Missing work` keeps a row for it. Neither quantisation is shipped as a default:
+what is shipped is the measured deviation above.
+
+**What this did not unblock on its own, and what has since closed.** This payload alone did not
+close D11. `Export::validate` accepts a Live artefact built from it
+(`the_live_export_envelope_accepts_the_folded_payload` builds one for each of the three
+precisions), and `TRAIN-3` and `CLI-1` have since landed on the other side, so
+`mocap export --mode live` now writes a `fused` artefact at all three precisions — with `fused`
+derived from this fold rather than from the requested mode. **D11 is closed.**
+And every number above was measured on `flex`, on a detector three steps into training against
+itself: **no Live artefact has ever been run on a GPU or in an engine**, nothing here says a
+folded model is accurate, and the f16/int8 deviations are deviations from this crate's own f32
+output, not a quality result.
+
 ## Known legacy quirks found while porting
 - The sinusoidal tables of `PyramidTransformer`/`LL_LM_Attention` are built with `d_model = length` and the sinusoid running over channels (argument order swapped). Ported faithfully (`mocap_vision::posenc::pyramid_positional_table`); whether to fix it is a modelling decision.
 - The head's initial predictor uses `C2f(..., 2, ...)` where the third argument is the kernel size, so the feature map shrinks by 4 in total; the deepest map must be at least 5x5 (validated).
@@ -81,7 +158,16 @@ Same model code, no autodiff. Weights loaded from a Burn record/safetensors file
 - The `Detection` head builds the second `ConvBlock` of each branch with kernel size 1 *and* padding 1, so both outputs are two pixels larger than the input map. Ported faithfully (`Detection::output_hw`) and pinned by a test; whether to fix it is a modelling decision, like the swapped table arguments.
 - The legacy validity test (`|area| > eps`) accepts inverted boxes. The port requires positive width and height and applies an L1 pull to the target for invalid predictions. `tests/iou.rs` asserts the port's rule on both forms — including the doubly-inverted box whose *positive* area the legacy test accepted — and the mirror case that an inverted target counts as padding rather than a box.
 - On an autodiff device, BatchNorm running statistics are only materialised by `Module::valid()`. Checkpoints are therefore recorded from `valid()` (found by a failing round-trip test). The mechanism, worked out while writing `tests/checkpoint.rs`: Burn's `RunningState` holds a *pending* per-thread value from the latest forward pass beside a settled one, `into_record` reads the settled value, and only `sync` folds the pending one in — from `Module::valid()` or `Module::train()`, or when a second forward pass on the same thread pushes the previous one out. Both halves are asserted: a checkpoint carries moved statistics into a freshly seeded model exactly, and a record taken from the training module instead differs by ~3e-2 in inference. If that second test ever passes, Burn has started syncing inside `into_record` and this quirk is stale.
-- Two consequences of the same mechanism, which cost time before they were understood:
+- **Folding is the third consumer of the same mechanism**, and the sharpest: `fold` reads the
+  running statistics to compute `gamma / sqrt(var + eps)`, so folding a module whose statistics
+  are still pending bakes the values from *before* the last forward pass into the exported
+  weights — permanently, in numbers that look perfectly plausible, with nothing to catch it.
+  `export_weights` therefore folds `valid()`, exactly as `save_state` records it, and
+  `folding_the_training_module_bakes_different_numbers` asserts the failure mode rather than the
+  fix: folding `valid()` is out by 1.1920929e-7 and folding the training module by
+  **5.0934613e-2**, five orders of magnitude worse. If that test ever finds the two folds
+  agreeing, Burn has started syncing on read and the handling is stale here too.
+- Two further consequences of the same mechanism, which cost time before they were understood:
   - A `ModuleVisitor` sees the running statistics as ordinary float parameters, and SAM's *second* forward pass settles the first pass's pending values, so a whole-module snapshot appears to move by far more than rho within one step. Snapshots that are about weights filter on `is_require_grad`.
   - Deep in `PyramidTransformerHead` some gradients are around 1e-11 while the parameter is ~0.2, so `w - lr * g` is a no-op in f32. "A step moves the parameters" is therefore asserted only where the step is representable, and the count of unrepresentable ones is bounded rather than ignored.
 
@@ -92,6 +178,95 @@ Each model exists as a **Transfer** tier and one or more **Live** tiers (distill
 - Fixed input shapes, pre-allocated buffers, no allocations on the hot path; f16 and int8 evaluated per model.
 - Pass the causality test (no dependence on future frames beyond declared lookahead).
 - Distillation losses (output and feature matching against the Transfer teacher) live in `mocap-burn`; the loop is in `mocap-train`.
+
+### Distillation losses (`distill`)
+`BurnTrainer` implements `mocap_train::distill::DistillBackend`, and also `Teacher`, so either
+side of a distillation can be one of this crate's detectors. `BurnTrainer::teach_batch` is the
+teacher contribution: the final-stage boxes `predict` returns plus the backbone's three maps
+(strides 8, 16, 32), both read through `valid()` — a teacher is evaluated, never trained, so its
+BatchNorm statistics must not move while it teaches, the same reason `save_state` records
+`valid()`. The loop's rules are untouched: a teacher failure stays fatal, student failures in
+validation stay tolerated.
+
+**Soft targets reuse the detector's own pairing.** The teacher's boxes are coordinates in the
+same normalised, slot-ordered space as the hard targets, so the soft-target loss is
+`trainer::detection_loss` again with the teacher's boxes in place of the ground truth: the same
+slot-aligned pairing, the same degenerate-row masking, the same residual supervision of all four
+refinement stages. The pairing is a property of the detector's output layout, not of where a
+target came from, and a degenerate teacher box is exactly as unusable as a padding target. It
+also makes the two terms the same quantity in the same units, which is what lets them be mixed.
+One consequence, asserted: against an *identical* teacher the soft term is exactly zero only on
+the final stage (`detection_loss` over four copies of it is `0.0` and its IoU `1.0`); over the
+real four stages it is positive, because the coarser stages are pulled towards the teacher's
+final answer just as they are pulled towards a ground-truth box. **There is no temperature**:
+temperature flattens a distribution, and these soft targets are four regressed coordinates, not
+class logits. When a classification head exists (`BURN-5`) temperature belongs on its logits and
+nowhere else.
+
+**The mixing rule is convex.** `teacher_weight` is *relative*, so with `w = tw / (1 + tw)` the box
+terms are `(1 - w) * hard + w * soft_target_scale * soft`: the loss keeps the scale of a plain
+`detection_loss` whatever the weight is, so one learning rate works across weights, `tw = 0` is
+exactly a plain `train_step` (identical loss, metrics and resulting predictions, asserted against
+one) and `tw -> infinity` is soft targets alone. A negative or NaN weight reads as "no teacher"
+rather than scaling the loss by it. A side with no usable box forfeits its whole share to the
+other — a batch of pure padding still learns from the teacher, a teacher whose every box is
+degenerate still learns the hard targets — except that a share of exactly zero means *no teacher*,
+so a batch with no hard target is `None` rather than a soft-only step (both asserted). The feature
+term is auxiliary and added at `w * feature_match_scale` *beside* the convex part, so switching
+feature matching on does not quietly shrink the soft-target term. Reported `loss` is the mixed
+total; `iou` and `samples` come from the hard targets when there are any, so a distillation run's
+`train_iou` means what a plain run's does.
+
+**Feature matching is mean squared difference**, averaged within each map and then across maps so
+one large map does not dominate. **A shape mismatch is refused.** A Transfer teacher and a smaller
+Live student do not generally have matching map widths, and the three ways out — project the
+student's map with a learned 1x1, match only the maps that happen to agree, or refuse — are a
+modelling decision, so this crate makes it explicitly: a map count that is neither zero (a
+soft-target-only teacher, no feature term) nor the student's, any map whose shape differs, or
+teacher boxes whose slot layout differs from the student's predictions, is a `distill::Mismatch`
+error naming both shapes, and since a training-step failure is fatal to the loop it stops the run
+on its first batch. A projection is the right answer eventually, but it adds parameters to
+configure, initialise, train and export and there is no Live student to configure them for yet
+(`BURN-5`'s heads, `VIS-7`'s bake-off); silently matching the subset that agreed would make a
+typo in a config look like a working run. A refused step leaves the student exactly as it was,
+which is asserted by training with it afterwards. With a frozen backbone the maps are returned
+after the detach, so the feature term has no gradient path into the backbone — which is what
+freezing it means.
+
+**Measured.** Each term on its own (the other scaled to 0) at a teacher share of ~1, lr 0.02,
+thirty steps on a fixed batch of two 160x160 images, teacher ten steps into training from a
+different seed; disagreement is the mean step loss over the first and the last five steps, which
+with a single term active *is* the student's disagreement with its teacher:
+
+| term | disagreement, first five steps -> last five |
+| --- | --- |
+| soft targets (`soft_target_scale = 1`, `feature_match_scale = 0`) | **1.4473138 -> 1.0805823** |
+| feature matching (`soft_target_scale = 0`, `feature_match_scale = 1`) | **1.1549375 -> 0.8572264** |
+
+A decrease, asserted as a decrease; no absolute bar. Measuring the same disagreement through the
+*eval* path instead was tried and rejected: it reads BatchNorm **running** statistics, which over
+a few dozen passes are still converging towards the batch (the 120-pass warm-up in
+`tests/backend.rs`), and that convergence moves an eval-mode disagreement upwards by more than
+thirty distillation steps move it down — at lr 0.001 too, where the weights barely move. A number
+dominated by immature statistics would have said nothing about the losses.
+
+**The same-architecture zero gap.** `mocap-train`'s loop asserts a gap of zero for a trivial
+stub teacher; it now holds through these losses. A student is distilled for two epochs from a
+teacher that is a second `BurnTrainer` of the same architecture loaded with the student's own
+state, and the trained student measured by `gap::live_gap` against a teacher holding its own
+final state has a gap of **exactly 0.0 in every metric and agreement of exactly 1.0** in all
+four — no tolerance, no threshold, and `matched_iou = 1.0` means the boxes really matched rather
+than both sides scoring nothing.
+
+**What has never happened.** No distillation has ever run against a real teacher or real data.
+Both sides of every assertion above are this crate's own `BurnTrainer` on seeded-noise
+images carrying one fixed box, on `flex`. There is no Transfer teacher
+with converted pretrained weights (`BURN-3`'s goldens still skip) and, more to the point, the
+Live student that would need distilling **does not exist**: the re-parameterised RepViT/MobileNetV4
+class student the `Backbones` section plans is unbuilt, the heads it would carry are `BURN-5`, and
+which backbone it should be is `VIS-7`'s bake-off. Nothing here says distillation produces a
+good student; what is asserted is that the two terms move a student towards whatever teacher it
+is handed, and that an identical teacher leaves no gap.
 
 ## Tests
 Unusually for this workspace, this crate's tests live in `tests/` rather than beside the code,
@@ -104,12 +279,33 @@ because most of them need a device and a trained-for-a-few-steps model:
   parameter whose gradient is representable, and that the positional tables stay constant.
 - `iou.rs` — the family against the oracle, and the port's validity rule.
 - `sam.rs` — the two-pass step.
+- `distill.rs` — the mixing rule, that both teacher terms vanish against an identical teacher,
+  the measured decrease of each term, that a shape mismatch is refused and leaves the student
+  usable, that a teacher weight of zero is a plain training step, and the zero self-gap. Around
+  five seconds.
 - `checkpoint.rs` — the BatchNorm round trip and its failure mode.
 - `convnext.rs` — the weight loader and the parity harness (parity itself skips).
+- `fold.rs` — which blocks fold and which are copied, that a folded detector reproduces the
+  unfolded one, the byte round trip, the f16/int8 deviations, and that folding the training
+  module bakes different numbers. Around a second and a half.
 
 No proptest; fixed seeds through `mocap_data::rng::Rng`. Burn's RNG seed is global to the device,
 so every file that seeds keeps a `static SERIAL: Mutex<()>` and holds it for the duration of such
 a test.
+
+## Missing work
+
+Ordering, dependencies and gates: [integration plan](../../docs/integration-plan.md). An item is done when its acceptance
+criterion is asserted by a test, not when the code exists.
+
+| Id | What is missing | Acceptance criterion | Depends on | Phase |
+| --- | --- | --- | --- | --- |
+| `BURN-1` | **int8 activation quantisation.** Folding, `FoldedWeights` and f16/int8 **weight** quantisation landed (see `Inference`). What is left is quantising the *activations*, which is the half that needs a calibration pass over a batch and would change the arithmetic the model runs in; today an int8 artefact's activations are still f32. | A calibration pass produces per-activation ranges on a fixed batch and the int8 model's deviation from the f32 folded model is measured and recorded, as the weight-only number already is. | — | P3 |
+| `BURN-5` | **The heads M2 needs**: RTMDet-Ins-style segmentation, RTMW-style keypoint (coordinate classification) and Multi-HMR-style SMPL-X. Only the face-box detector exists. | Each head's shapes match the `mocap-vision` config that declares it and the `mocap-core` topology it claims to emit; each overfits a synthetic batch, which is the only correctness claim available without data. | — | P3/P4 |
+| `BURN-4` | **ViT support**: attention over large token counts, positional embeddings, the inference path the DINOv3 candidates need. | A ViT block runs on `flex` with shapes matching the candidate config; measurement waits on a GPU. | GPU (for measurement) | P4 |
+| `BURN-3` | **Golden-tensor parity against PyTorch.** The harness exists and skips: no PyTorch environment, no network for weights. | Goldens produced by `tools/export_timm.py` are committed as test assets and the harness stops skipping; until then it stays self-consistent and says so. | PyTorch env | P4 |
+| `BURN-6` | **Op coverage**: depthwise conv, LayerNorm, GELU, GRN, RoIAlign — and the deformable-attention spike. | Each op asserted on `flex`, then agreed across backends; the spike is a GPU question and stays one. | GPU | P4 |
+| — | **The M1 gates**: throughput against the PyTorch baseline, cross-backend numeric agreement, the VRAM report. | No CPU stand-in exists; they are the GPU track's first measurements after `NN-2`. | GPU | P4 |
 
 ## Open questions
 - Is converting through safetensors enough for all chosen backbones, or will some need ONNX import?

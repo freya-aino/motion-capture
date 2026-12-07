@@ -473,6 +473,7 @@ fn frozen_pretrained_backbone_trains_the_head() {
         ids: (0..4).map(|i| i.to_string()).collect(),
         images: TensorF32::new(vec![4, 3, size, size], img).unwrap(),
         boxes: TensorF32::new(vec![4, 2, 4], tgt).unwrap(),
+        keypoints: None,
     };
     let head = HeadConfig {
         input_dims: 320,

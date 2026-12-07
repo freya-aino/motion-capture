@@ -69,6 +69,7 @@ fn batch(n: usize, seed: u64) -> Batch {
         ids: (0..n).map(|i| i.to_string()).collect(),
         images: images(n, seed),
         boxes: TensorF32::new(vec![n, 3, 4], boxes).expect("a well formed tensor"),
+        keypoints: None,
     }
 }
 

@@ -76,6 +76,7 @@ fn rect_batch() -> Batch {
         ids: (0..4).map(|i| i.to_string()).collect(),
         images: TensorF32::new(vec![4, 3, SIZE, SIZE], img).unwrap(),
         boxes: TensorF32::new(vec![4, 3, 4], tgt).unwrap(),
+        keypoints: None,
     }
 }
 

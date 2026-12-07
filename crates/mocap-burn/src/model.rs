@@ -106,11 +106,20 @@ impl Detector {
 
     /// `images`: `[B, 3, H, W]` -> four predictions `[B, M, 4]`, coarse to fine.
     pub fn forward(&self, images: Tensor<4>) -> [Tensor<3>; 4] {
+        self.forward_with_features(images).0
+    }
+
+    /// [`Self::forward`] plus the backbone's three feature maps, which are the intermediates
+    /// distillation matches ([`crate::distill`]). The maps are returned *after* the frozen
+    /// detach, so with a frozen backbone the feature-matching term has no gradient path into
+    /// the backbone — which is what freezing it means.
+    pub fn forward_with_features(&self, images: Tensor<4>) -> ([Tensor<3>; 4], [Tensor<4>; 3]) {
         let p = self.param;
         let mut features = self.backbone.forward(images);
         if self.frozen {
             features = features.map(|f| f.detach());
         }
-        self.head.forward(features).map(|o| p.apply(o))
+        let preds = self.head.forward(features.clone()).map(|o| p.apply(o));
+        (preds, features)
     }
 }

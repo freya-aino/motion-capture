@@ -6,6 +6,8 @@
 
 pub mod backbone;
 pub mod convnext;
+pub mod distill;
+pub mod fold;
 pub mod head;
 pub mod iou;
 pub mod layers;

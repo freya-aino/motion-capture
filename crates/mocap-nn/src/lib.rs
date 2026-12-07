@@ -12,6 +12,7 @@ pub mod backend;
 pub mod blocks;
 pub mod checkpoint;
 pub mod convert;
+pub mod distill;
 pub mod error;
 pub mod mlp;
 pub mod norm;
@@ -19,6 +20,8 @@ pub mod optim;
 pub mod policy;
 pub mod ppo;
 pub mod sam;
+pub mod smoke;
+pub mod vqvae;
 
 /// Re-exported so dependants never declare their own `burn` version.
 pub use burn;
