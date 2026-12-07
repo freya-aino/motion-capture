@@ -1,11 +1,17 @@
 //! Take files: a recorded Perception Stream on disk (see SPEC.md and mocap-core SPEC
 //! "Wire and file formats").
 //!
-//! Layout: the 8-byte magic `MOCAPTAK`, a little-endian `u16` container version, then
-//! length-prefixed CBOR records ([`mocap_core::wire`]): one [`TakeHeader`], any number of
-//! [`Chunk`]s, and, when the writer finished cleanly, an [`Index`] followed by a 16-byte trailer
-//! (`u64` index offset, magic `MCTKIDX1`). The index gives random access; without it (a crashed
-//! recording) the chunks are still read sequentially. Source video is referenced, not embedded.
+//! Layout: the 8-byte magic `MOCAPTAK`, a little-endian `u16` container version, then CBOR
+//! records ([`mocap_core::wire`]): one [`TakeHeader`], any number of [`Chunk`]s, and, when the
+//! writer finished cleanly, an [`Index`] followed by a 16-byte trailer (`u64` index offset,
+//! magic `MCTKIDX1`). The index gives random access; without it (a crashed recording) the
+//! chunks are still read sequentially. Source video is referenced, not embedded.
+//!
+//! Each record is framed by a 4-byte little-endian length and, since container version 2, an
+//! 8-byte little-endian [`digest`] of the record's payload. The digest detects corruption, not
+//! tampering: it is an unkeyed FNV-1a hash, so anyone who can rewrite a payload can rewrite the
+//! digest with it. A version-1 file has no digest field and still reads, with the weaker
+//! guarantee that a flip inside a payload cannot be detected at all (see SPEC.md, "Integrity").
 
 use mocap_core::calibration::Calibration;
 use mocap_core::mode::Mode;
@@ -21,9 +27,27 @@ use std::path::{Path, PathBuf};
 
 pub const MAGIC: &[u8; 8] = b"MOCAPTAK";
 pub const INDEX_MAGIC: &[u8; 8] = b"MCTKIDX1";
-pub const CONTAINER_VERSION: u16 = 1;
+/// What the writer emits: records carry a payload digest. Version 1 (no digest) is still read.
+pub const CONTAINER_VERSION: u16 = 2;
+/// The oldest container version this reader accepts.
+pub const MIN_CONTAINER_VERSION: u16 = 1;
 /// Frames per chunk unless the header says otherwise.
 pub const DEFAULT_CHUNK_FRAMES: u32 = 64;
+
+/// FNV-1a (64-bit) over a record's payload, the same hash `mocap-train`'s `CacheKey` uses.
+///
+/// Chosen because it needs no dependency (this crate owns no hash crate and the workspace
+/// avoids new ones) and is a few lines of arithmetic, which is all a corruption check needs:
+/// it detects damaged bytes, **not** tampering, since it is unkeyed and anyone rewriting a
+/// payload can rewrite its digest too.
+pub fn digest(payload: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in payload {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TakeError {
@@ -47,6 +71,13 @@ pub enum TakeError {
     Invalid { index: u64, source: ValidationError },
     #[error("unexpected record: {0}")]
     Record(String),
+    #[error("{record}: corrupt payload (hashes to {found:#018x}, the file says {expected:#018x})")]
+    Digest {
+        /// Which record failed: `"chunk 3 (frames 9..12)"`, `"the header"`, `"the index"`.
+        record: String,
+        expected: u64,
+        found: u64,
+    },
     #[error("frame {0} is out of range")]
     OutOfRange(u64),
 }
@@ -128,6 +159,80 @@ fn io_err(path: &Path) -> impl Fn(std::io::Error) -> TakeError + '_ {
     }
 }
 
+/// Write one record: length prefix, payload digest, payload. Returns the bytes written.
+fn write_record<W: Write>(w: &mut W, record: &Record) -> Result<u64, TakeError> {
+    let body = wire::encode(record)?;
+    if body.len() > wire::MAX_MESSAGE_BYTES {
+        return Err(WireError::TooLarge(body.len()).into());
+    }
+    w.write_all(&(body.len() as u32).to_le_bytes())
+        .map_err(WireError::Io)?;
+    w.write_all(&digest(&body).to_le_bytes())
+        .map_err(WireError::Io)?;
+    w.write_all(&body).map_err(WireError::Io)?;
+    Ok(body.len() as u64 + 12)
+}
+
+/// Read one record's payload, checking its digest when the container carries one; `Ok(None)` on
+/// a clean end of stream before the length prefix. `what` names the record for the error.
+fn read_payload<R: Read>(
+    r: &mut R,
+    version: u16,
+    what: impl FnOnce() -> String,
+) -> Result<Option<Vec<u8>>, TakeError> {
+    if version < 2 {
+        // Version 1 has no digest field, so there is nothing to check (see SPEC.md).
+        return Ok(wire::read_raw(r)?);
+    }
+    let mut head = [0u8; 12];
+    let mut got = 0;
+    while got < 12 {
+        match r.read(&mut head[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => return Err(WireError::Io(std::io::ErrorKind::UnexpectedEof.into()).into()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(WireError::Io(e).into()),
+        }
+    }
+    let len = u32::from_le_bytes(head[..4].try_into().expect("4 bytes")) as usize;
+    if len > wire::MAX_MESSAGE_BYTES {
+        return Err(WireError::TooLarge(len).into());
+    }
+    let expected = u64::from_le_bytes(head[4..].try_into().expect("8 bytes"));
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).map_err(WireError::Io)?;
+    let found = digest(&body);
+    if found != expected {
+        return Err(TakeError::Digest {
+            record: what(),
+            expected,
+            found,
+        });
+    }
+    Ok(Some(body))
+}
+
+/// [`read_payload`] plus the CBOR decode.
+fn read_record<R: Read>(
+    r: &mut R,
+    version: u16,
+    what: impl FnOnce() -> String,
+) -> Result<Option<Record>, TakeError> {
+    match read_payload(r, version, what)? {
+        Some(body) => Ok(Some(wire::decode(&body)?)),
+        None => Ok(None),
+    }
+}
+
+/// How a chunk is named in a [`TakeError::Digest`].
+fn chunk_name(first_frame: u64, frames: u32, at: usize) -> String {
+    format!(
+        "chunk {at} (frames {first_frame}..{})",
+        first_frame + frames as u64
+    )
+}
+
 /// Streaming writer; frames are validated (ranges, ids, monotonic timestamps) as they arrive.
 pub struct TakeWriter {
     path: PathBuf,
@@ -148,7 +253,7 @@ impl TakeWriter {
         out.write_all(&CONTAINER_VERSION.to_le_bytes())
             .map_err(io_err(&path))?;
         let mut offset = 10;
-        offset += wire::write_message(&mut out, &Record::Header(header.clone()))? as u64;
+        offset += write_record(&mut out, &Record::Header(header.clone()))?;
         Ok(TakeWriter {
             path,
             out,
@@ -207,7 +312,7 @@ impl TakeWriter {
             first_frame: entry.first_frame,
             frames,
         };
-        self.offset += wire::write_message(&mut self.out, &Record::Chunk(chunk))? as u64;
+        self.offset += write_record(&mut self.out, &Record::Chunk(chunk))?;
         self.index.chunks.push(entry);
         // Keep what is written durable enough to survive a crash of the recorder.
         self.out.flush().map_err(io_err(&self.path))?;
@@ -218,7 +323,7 @@ impl TakeWriter {
     pub fn finish(mut self) -> Result<Index, TakeError> {
         self.flush_chunk()?;
         let index_offset = self.offset;
-        wire::write_message(&mut self.out, &Record::Index(self.index.clone()))?;
+        write_record(&mut self.out, &Record::Index(self.index.clone()))?;
         self.out
             .write_all(&index_offset.to_le_bytes())
             .map_err(io_err(&self.path))?;
@@ -235,6 +340,8 @@ pub struct TakeReader {
     path: PathBuf,
     file: BufReader<File>,
     pub header: TakeHeader,
+    /// The container version the file on disk was written with (see [`MIN_CONTAINER_VERSION`]).
+    pub container_version: u16,
     index: Index,
     /// Whether the file had a trailer index (finished cleanly).
     pub complete: bool,
@@ -271,10 +378,10 @@ impl TakeReader {
             return Err(TakeError::BadMagic);
         }
         let version = u16::from_le_bytes([magic[8], magic[9]]);
-        if version != CONTAINER_VERSION {
+        if !(MIN_CONTAINER_VERSION..=CONTAINER_VERSION).contains(&version) {
             return Err(TakeError::ContainerVersion(version));
         }
-        let header = match wire::read_message::<_, Record>(&mut file)? {
+        let header = match read_record(&mut file, version, || "the header".into())? {
             Some(Record::Header(h)) => h,
             other => return Err(TakeError::Record(format!("expected header, got {other:?}"))),
         };
@@ -284,21 +391,22 @@ impl TakeReader {
                 theirs: header.schema,
             });
         }
-        let (index, complete) = match Self::read_trailer(&mut file)? {
+        let (index, complete) = match Self::read_trailer(&mut file, version)? {
             Some(i) => (i, true),
-            None => (Self::scan(&mut file)?, false),
+            None => (Self::scan(&mut file, version)?, false),
         };
         Ok(TakeReader {
             path,
             file,
             header,
+            container_version: version,
             index,
             complete,
             validate: false,
         })
     }
 
-    fn read_trailer(file: &mut BufReader<File>) -> Result<Option<Index>, TakeError> {
+    fn read_trailer(file: &mut BufReader<File>, version: u16) -> Result<Option<Index>, TakeError> {
         let len = file.seek(SeekFrom::End(0)).map_err(WireError::Io)?;
         if len < 10 + 16 {
             return Ok(None);
@@ -311,16 +419,19 @@ impl TakeReader {
         }
         let offset = u64::from_le_bytes(t[..8].try_into().expect("8 bytes"));
         file.seek(SeekFrom::Start(offset)).map_err(WireError::Io)?;
-        match wire::read_message::<_, Record>(file)? {
+        // A corrupt index payload is an error rather than a fall back to scanning: the file
+        // says where its index is, and reading something else from that offset is a defect in
+        // the file, not a recording that never finished.
+        match read_record(file, version, || "the index".into())? {
             Some(Record::Index(i)) => Ok(Some(i)),
             _ => Ok(None),
         }
     }
 
     /// Rebuild the index from the chunks (unfinished file); a truncated last chunk is dropped.
-    fn scan(file: &mut BufReader<File>) -> Result<Index, TakeError> {
+    fn scan(file: &mut BufReader<File>, version: u16) -> Result<Index, TakeError> {
         file.seek(SeekFrom::Start(10)).map_err(WireError::Io)?;
-        let _header = wire::read_raw(file)?;
+        let _header = read_payload(file, version, || "the header".into())?;
         let mut index = Index {
             chunks: vec![],
             frames: 0,
@@ -329,7 +440,10 @@ impl TakeReader {
         };
         loop {
             let offset = file.stream_position().map_err(WireError::Io)?;
-            let rec = match wire::read_message::<_, Record>(file) {
+            // A chunk that does not decode -- or whose digest does not match -- ends the
+            // scan, exactly as a truncated one does: what is read stays a prefix of what was
+            // written, and no frame from a damaged chunk is ever returned.
+            let rec = match read_record(file, version, || format!("the chunk at byte {offset}")) {
                 Ok(Some(r)) => r,
                 Ok(None) | Err(_) => break,
             };
@@ -379,7 +493,9 @@ impl TakeReader {
         self.file
             .seek(SeekFrom::Start(e.offset))
             .map_err(io_err(&self.path))?;
-        match wire::read_message::<_, Record>(&mut self.file)? {
+        let (first_frame, frames) = (e.first_frame, e.frames);
+        let what = move || chunk_name(first_frame, frames, entry);
+        match read_record(&mut self.file, self.container_version, what)? {
             Some(Record::Chunk(c)) => Ok(c),
             other => Err(TakeError::Record(format!("expected chunk, got {other:?}"))),
         }
@@ -673,7 +789,9 @@ mod tests {
 
     /// Write a take of `frames` small frames, three per chunk, and return it and its bytes.
     fn sample_bytes(frames: u64, finish: bool) -> (Vec<Frame>, Vec<u8>) {
-        let path = tmp(&format!("source-{frames}-{finish}.take"));
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = tmp(&format!("source-{frames}-{finish}-{n}.take"));
         let mut h = header();
         h.chunk_frames = 3;
         let mut w = TakeWriter::create(&path, h).unwrap();
@@ -753,27 +871,60 @@ mod tests {
         assert_eq!(check_prefix("complete", &cut, &want), Some(10));
     }
 
-    /// Flipping any single byte never panics, never reports a frame that fails validation,
-    /// and keeps the index and the chunks consistent with each other.
-    ///
-    /// Note what is deliberately *not* claimed: the container carries no checksum, so a flip
-    /// inside a chunk's CBOR payload can decode to a well-formed but different frame. About
-    /// 6% of the flips in this sweep do (`silent` below); catching them would need a
-    /// per-chunk digest (see SPEC.md, "Integrity"). The guarantee tested here is that the
-    /// *container* never breaks: no panic, no partial frame, no index/chunk disagreement.
-    #[test]
-    fn single_byte_corruption_never_panics_and_never_yields_invalid_frames() {
-        let (want, bytes) = sample_bytes(10, true);
-        let path = tmp("corrupt.take");
+    /// Write a container-**version-1** take: the old framing, with no payload digest. Four
+    /// lines of it, so the compatibility claim is tested against bytes this crate can still
+    /// produce rather than against a committed blob that would pin an old `Frame` encoding;
+    /// keeping the old writer in-tree is also what lets the corruption sweep below re-measure
+    /// the *old* rate instead of quoting it from history.
+    fn v1_bytes(frames: u64) -> (Vec<Frame>, Vec<u8>) {
+        let mut h = header();
+        h.chunk_frames = 3;
+        let want: Vec<Frame> = (0..frames).map(frame).collect();
+        let mut out: Vec<u8> = vec![];
+        out.write_all(MAGIC).unwrap();
+        out.write_all(&1u16.to_le_bytes()).unwrap();
+        let mut offset = 10;
+        offset += wire::write_message(&mut out, &Record::Header(h.clone())).unwrap() as u64;
+        let mut index = Index {
+            chunks: vec![],
+            frames,
+            first_timestamp: want[0].timestamp,
+            last_timestamp: want.last().unwrap().timestamp,
+        };
+        for group in want.chunks(h.chunk_frames as usize) {
+            index.chunks.push(IndexEntry {
+                offset,
+                first_frame: group[0].frame_index,
+                first_timestamp: group[0].timestamp,
+                frames: group.len() as u32,
+            });
+            let chunk = Record::Chunk(Chunk {
+                first_frame: group[0].frame_index,
+                frames: group.to_vec(),
+            });
+            offset += wire::write_message(&mut out, &chunk).unwrap() as u64;
+        }
+        wire::write_message(&mut out, &Record::Index(index)).unwrap();
+        out.write_all(&offset.to_le_bytes()).unwrap();
+        out.write_all(INDEX_MAGIC).unwrap();
+        (want, out)
+    }
+
+    /// Flip one byte of `bytes` per trial and read the result back. Nothing may panic, no
+    /// frame that comes back may fail validation, and the index must keep agreeing with the
+    /// chunks. Returns how many trials returned frames that are **not** what was written
+    /// without any error at all: the silently-wrong reads.
+    fn corruption_sweep(label: &str, bytes: &[u8], want: &[Frame], trials: u32) -> u32 {
+        let path = tmp(&format!("corrupt-{label}.take"));
         let mut rng = Lcg(0xc0ffee);
         let mut silent = 0;
-        for trial in 0..600 {
+        for trial in 0..trials {
             let at = (rng.next_f32() * bytes.len() as f32) as usize % bytes.len();
             let delta = 1 + (rng.next_f32() * 254.0) as u8;
-            let mut b = bytes.clone();
+            let mut b = bytes.to_vec();
             b[at] = b[at].wrapping_add(delta);
             std::fs::write(&path, &b).unwrap();
-            let label = format!("trial {trial}: byte {at} += {delta}");
+            let trial = format!("{label} trial {trial}: byte {at} += {delta}");
             let Ok(mut r) = TakeReader::open(&path) else {
                 continue;
             };
@@ -784,36 +935,126 @@ mod tests {
             assert_eq!(
                 got.len() as u64,
                 r.frames(),
-                "{label}: index/chunk mismatch"
+                "{trial}: index/chunk mismatch"
             );
             let mut previous = None;
             for (i, f) in got.iter().enumerate() {
                 mocap_core::validate::validate_frame(f, previous)
-                    .unwrap_or_else(|e| panic!("{label}: frame {i} is invalid: {e}"));
+                    .unwrap_or_else(|e| panic!("{trial}: frame {i} is invalid: {e}"));
                 previous = Some(f.timestamp);
-                assert_eq!(&r.frame(i as u64).unwrap(), f, "{label}: frame {i}");
+                assert_eq!(&r.frame(i as u64).unwrap(), f, "{trial}: frame {i}");
             }
         }
-        // Most flips are caught by CBOR or by the length prefixes; the few that are not
-        // changed frame data without the container noticing. Pinned so that adding a digest
-        // (or regressing to accept everything) is a visible change.
+        silent
+    }
+
+    /// Flipping any single byte never panics, never reports a frame that fails validation, and
+    /// keeps the index and the chunks consistent with each other -- and, since container
+    /// version 2, never returns a well-formed frame with different numbers in it.
+    ///
+    /// Both versions are swept, because the v2 figure only means something next to the v1 one:
+    /// version 1 carried no digest, so a flip inside a chunk's CBOR payload decoded to a
+    /// different frame and nothing noticed (see SPEC.md, "Integrity").
+    #[test]
+    fn single_byte_corruption_never_panics_and_never_yields_invalid_frames() {
+        let (want, v2) = sample_bytes(10, true);
+        let (v1_want, v1) = v1_bytes(10);
+        assert_eq!(v1_want, want, "both writers must write the same frames");
+
+        let silent_v1 = corruption_sweep("v1", &v1, &want, 600);
+        let silent_v2 = corruption_sweep("v2", &v2, &want, 600);
+        // Measured 2026-12-06 with this seed: 39 of 600 flips (6.5 %) were silently wrong
+        // under version 1, and 0 of 600 are under version 2 -- the digest catches every flip
+        // that CBOR and the length prefixes let through. Pinned both ways: dropping the digest
+        // shows up here, and so does a sweep that stops reaching the chunk payloads at all.
         assert!(
-            (20..80).contains(&silent),
-            "{silent} of 600 single-byte flips changed frame data undetected"
+            (20..80).contains(&silent_v1),
+            "v1: {silent_v1} of 600 single-byte flips changed frame data undetected"
         );
+        assert_eq!(
+            silent_v2, 0,
+            "v2: {silent_v2} of 600 single-byte flips changed frame data undetected"
+        );
+
         // The magic and the container version are the one region that is always caught.
         for at in 0..10 {
-            let mut b = bytes.clone();
+            let mut b = v2.clone();
             b[at] = b[at].wrapping_add(1);
-            std::fs::write(&path, &b).unwrap();
+            let magic = tmp(&format!("corrupt-magic-{at}.take"));
+            std::fs::write(&magic, &b).unwrap();
             assert!(
                 matches!(
-                    TakeReader::open(&path),
+                    TakeReader::open(&magic),
                     Err(TakeError::BadMagic | TakeError::ContainerVersion(_))
                 ),
                 "corrupting byte {at} of the magic/version must be rejected"
             );
         }
+    }
+
+    /// A chunk whose digest does not match its payload is an error that names the chunk -- not
+    /// a decoded frame, and not a panic.
+    #[test]
+    fn a_corrupt_chunk_payload_is_named_in_the_error() {
+        let (_want, bytes) = sample_bytes(10, true);
+        let path = tmp("named.take");
+        // Byte 23 is inside the first chunk's payload: magic and version (10), then the
+        // header's 12-byte frame and its body, then the chunk's own 12-byte frame.
+        let first_chunk = 10 + 12 + u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
+        let mut b = bytes.clone();
+        b[first_chunk + 12 + 3] ^= 0x40;
+        std::fs::write(&path, &b).unwrap();
+        let mut r = TakeReader::open_unvalidated(&path).unwrap();
+        let err = r
+            .read_all()
+            .expect_err("a flipped payload byte must not decode to frames");
+        assert!(
+            matches!(&err, TakeError::Digest { record, .. } if record == "chunk 0 (frames 0..3)"),
+            "expected a digest error naming the chunk, got {err}"
+        );
+        // Validation on open reaches the same chunk, so `open` refuses the file outright.
+        assert!(matches!(
+            TakeReader::open(&path),
+            Err(TakeError::Digest { .. })
+        ));
+    }
+
+    /// A container-version-1 file still reads: the digest field it has no room for only means
+    /// its payloads cannot be checked, which is a property of the file and not a reader bug.
+    /// The writer never emits version 1.
+    #[test]
+    fn version_1_files_still_read_and_the_writer_never_writes_them() {
+        let (want, bytes) = v1_bytes(10);
+        let path = tmp("compat-v1.take");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut r = TakeReader::open(&path).unwrap();
+        assert_eq!(r.container_version, 1);
+        assert!(r.complete && r.validated());
+        assert_eq!(r.frames(), 10);
+        assert_eq!(r.read_all().unwrap(), want);
+        assert_eq!(r.frame(7).unwrap(), want[7]);
+        assert_eq!(check_prefix("v1", &path, &want), Some(10));
+
+        // A v1 recording that never finished is scanned with the old framing too.
+        let index_offset = u64::from_le_bytes(bytes[bytes.len() - 16..][..8].try_into().unwrap());
+        let crashed = tmp("compat-v1-crashed.take");
+        std::fs::write(&crashed, &bytes[..index_offset as usize]).unwrap();
+        let mut c = TakeReader::open(&crashed).unwrap();
+        assert!(!c.complete);
+        assert_eq!(c.read_all().unwrap(), want);
+
+        // And the writer's own output is version 2, never 1.
+        let (_, fresh) = sample_bytes(4, true);
+        assert_eq!(u16::from_le_bytes([fresh[8], fresh[9]]), 2);
+        assert_eq!(CONTAINER_VERSION, 2);
+        // A version this reader does not know is refused rather than guessed at.
+        let mut future = fresh.clone();
+        future[8] = 3;
+        std::fs::write(&path, &future).unwrap();
+        assert!(matches!(
+            TakeReader::open(&path),
+            Err(TakeError::ContainerVersion(3))
+        ));
     }
 
     /// A recorder that crashed leaves chunks with no index and no trailer; its frames must

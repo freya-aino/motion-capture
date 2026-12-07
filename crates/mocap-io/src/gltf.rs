@@ -7,14 +7,17 @@
 //! - a node per bone with the rest transform, and a skin over them (inverse bind matrices);
 //! - one animation: translation and rotation of `root` and `pelvis`, rotation of every bone,
 //!   and bone scale when deformation channels are present;
-//! - face weights (e.g. ARKit-52) as morph-target weights on a placeholder mesh whose targets are
-//!   named in `extras.targetNames`, the usual convention engines use to map them by name.
+//! - one placeholder mesh node carrying both `mesh` and `skin`, which is what makes the skin
+//!   reachable at all (a glTF skin is only reachable from such a node), and which carries face
+//!   weights (e.g. ARKit-52) as morph-target weights whose targets are named in
+//!   `extras.targetNames`, the usual convention engines use to map them by name.
 
 use mocap_core::math::{Quat, Rigid, Vec3};
 use mocap_core::pose::PoseFrame;
 use mocap_rig::Rig;
 use mocap_rig::deformation::bone_scales;
 use mocap_rig::kinematics::{fk, heading};
+use mocap_rig::rig::{Group, Joint};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -75,6 +78,28 @@ impl Builder {
         self.accessors.push(acc);
         self.accessors.len() - 1
     }
+
+    /// A `VEC4` accessor of unsigned bytes, which is what `JOINTS_0` must be: glTF allows
+    /// only unsigned byte or unsigned short there, and 56 joints fit in a byte.
+    fn push_joint_indices(&mut self, data: &[u8]) -> usize {
+        while !self.bin.len().is_multiple_of(4) {
+            self.bin.push(0);
+        }
+        let offset = self.bin.len();
+        self.bin.extend_from_slice(data);
+        self.views.push(json!({
+            "buffer": 0,
+            "byteOffset": offset,
+            "byteLength": data.len(),
+        }));
+        self.accessors.push(json!({
+            "bufferView": self.views.len() - 1,
+            "componentType": 5121,
+            "count": data.len() / 4,
+            "type": "VEC4",
+        }));
+        self.accessors.len() - 1
+    }
 }
 
 /// Column-major 4x4 matrix of a rigid transform.
@@ -95,6 +120,31 @@ fn root_transform(rig: &Rig, w: &mocap_rig::WorldPose) -> Rigid {
         Quat::from_axis_angle([0.0, 1.0, 0.0], h[0].atan2(h[2])),
         [p[0], 0.0, p[2]],
     )
+}
+
+/// The skin joint the placeholder mesh binds to: `root` is 0 and bone `j` is `j + 1`, the
+/// skin's joint order.
+///
+/// Resolved against the rig being *written*, never through [`Rig::idx`]: that name table is
+/// built from the canonical bone list when the rig is loaded, and a target rig derived outside
+/// `mocap-rig` (bones dropped, inserted or renamed) does not rebuild it, so `idx` would name
+/// whatever bone happens to sit at the canonical head index.
+///
+/// The canonical spelling first. A character that renamed its bones is matched by bone *group*
+/// instead -- the tail-most bone of the head group, which is the head itself, since the group
+/// runs neck then head -- and one with no head group at all binds to `root`, which every skin
+/// has. The placeholder is a 1 mm triangle, so the fallback costs a consumer nothing; what it
+/// must not do is name a bone that is not there.
+fn bind_joint(rig: &Rig) -> usize {
+    if let Some(j) = rig.joints.iter().position(|j| j.name == "head") {
+        return j + 1;
+    }
+    let in_head = |j: &Joint| j.group == Group::Head;
+    rig.joints
+        .iter()
+        .enumerate()
+        .find(|(_, j)| in_head(j) && !j.children.iter().any(|&c| in_head(&rig.joints[c])))
+        .map_or(0, |(i, _)| i + 1)
 }
 
 /// Build the `.glb` bytes for a clip of canonical poses.
@@ -217,10 +267,25 @@ pub fn clip_glb(rig: &Rig, frames: &[PoseFrame], name: &str) -> Result<Vec<u8>, 
         }
     }
 
-    // Face weights on a placeholder mesh with named, empty morph targets.
+    // The placeholder mesh. It carries `mesh` *and* `skin`, which is the only way a glTF skin
+    // is reachable: a consumer expecting a skinned mesh finds this one, and Blender binds the
+    // armature to it instead of leaving the skin unused. It is a 1 mm triangle, weighted
+    // entirely to the written rig's own head ([`bind_joint`]) -- the bone the face belongs to
+    // -- so it says nothing about the body that the bones do not already say. Face weights ride on it as morph targets when the clip
+    // has any; without them the mesh exists only as the skin's bind target.
     let face_len = frames.iter().map(|f| f.pose.face.len()).max().unwrap_or(0);
-    let mut meshes = vec![];
-    let mut scene_nodes = vec![0];
+    let tri = [0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.001, 0.0];
+    let pos = b.push_floats(&tri, "VEC3", true);
+    // Joint indices are into the skin's joint list, which is node order: `root` then bone j,
+    // and they are written as bytes -- which the 56 joints of the Canonical Rig fit in.
+    debug_assert!(n < u8::MAX as usize, "joint indices must fit in a byte");
+    let bind = bind_joint(rig) as u8;
+    let joints = b.push_joint_indices(&[bind, 0, 0, 0].repeat(3));
+    let bind_weights = b.push_floats(&[1.0, 0.0, 0.0, 0.0].repeat(3), "VEC4", false);
+    let mut primitive = json!({
+        "attributes": { "POSITION": pos, "JOINTS_0": joints, "WEIGHTS_0": bind_weights },
+    });
+    let mut mesh = json!({ "name": "placeholder" });
     if face_len > 0 {
         let names: Vec<String> = frames
             .iter()
@@ -229,29 +294,24 @@ pub fn clip_glb(rig: &Rig, frames: &[PoseFrame], name: &str) -> Result<Vec<u8>, 
             .filter(|t| t.len() == face_len)
             .map(|t| t.names.clone())
             .unwrap_or_else(|| (0..face_len).map(|i| format!("shape_{i}")).collect());
-        let tri = [0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.001, 0.0];
-        let pos = b.push_floats(&tri, "VEC3", true);
         let zero = b.push_floats(&[0.0; 9], "VEC3", true);
-        meshes.push(json!({
-            "name": "face",
-            "primitives": [{
-                "attributes": { "POSITION": pos },
-                "targets": vec![json!({ "POSITION": zero }); face_len],
-            }],
-            "weights": vec![0.0; face_len],
-            "extras": { "targetNames": names },
-        }));
-        nodes.push(json!({ "name": "face", "mesh": 0 }));
-        let face_node = nodes.len() - 1;
-        scene_nodes.push(face_node);
+        primitive["targets"] = json!(vec![json!({ "POSITION": zero }); face_len]);
+        mesh["weights"] = json!(vec![0.0; face_len]);
+        mesh["extras"] = json!({ "targetNames": names });
+    }
+    mesh["primitives"] = json!([primitive]);
+    nodes.push(json!({ "name": "placeholder", "mesh": 0, "skin": 0 }));
+    let mesh_node = nodes.len() - 1;
+    let scene_nodes = vec![0, mesh_node];
+    if face_len > 0 {
         let weights: Vec<f32> = frames
             .iter()
             .flat_map(|f| (0..face_len).map(move |i| f.pose.face.get(i).copied().unwrap_or(0.0)))
             .collect();
-        add_channel(&mut b, face_node, "weights", weights, "SCALAR");
+        add_channel(&mut b, mesh_node, "weights", weights, "SCALAR");
     }
 
-    let mut doc = json!({
+    let doc = json!({
         "asset": { "version": "2.0", "generator": "mocap-io" },
         "scene": 0,
         "scenes": [{ "nodes": scene_nodes }],
@@ -263,13 +323,11 @@ pub fn clip_glb(rig: &Rig, frames: &[PoseFrame], name: &str) -> Result<Vec<u8>, 
             "inverseBindMatrices": ibm_acc,
         }],
         "animations": [{ "name": name, "samplers": samplers, "channels": channels }],
+        "meshes": [mesh],
         "buffers": [{ "byteLength": b.bin.len() }],
         "bufferViews": b.views,
         "accessors": b.accessors,
     });
-    if !meshes.is_empty() {
-        doc["meshes"] = json!(meshes);
-    }
     Ok(glb(&doc, &b.bin))
 }
 
@@ -365,6 +423,14 @@ mod tests {
             .chunks(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect()
+    }
+
+    fn accessor_bytes(doc: &Value, bin: &[u8], a: usize) -> Vec<u8> {
+        let acc = &doc["accessors"][a];
+        let view = &doc["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
+        let off = view["byteOffset"].as_u64().unwrap() as usize;
+        let len = view["byteLength"].as_u64().unwrap() as usize;
+        bin[off..off + len].to_vec()
     }
 
     #[test]
@@ -550,7 +616,13 @@ mod tests {
             }
             // Every accessor's element count agrees with the bytes behind it.
             for (i, a) in doc["accessors"].as_array().unwrap().iter().enumerate() {
-                assert_eq!(a["componentType"], 5126, "accessor {i} is not f32");
+                // f32 everywhere but `JOINTS_0`, which glTF requires to be an unsigned
+                // integer type.
+                let size = match a["componentType"].as_u64().unwrap() {
+                    5126 => 4,
+                    5121 => 1,
+                    other => panic!("accessor {i} has component type {other}"),
+                };
                 let comps = match a["type"].as_str().unwrap() {
                     "SCALAR" => 1,
                     "VEC3" => 3,
@@ -560,7 +632,7 @@ mod tests {
                 };
                 let view = &doc["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
                 assert_eq!(
-                    a["count"].as_u64().unwrap() as usize * comps * 4,
+                    a["count"].as_u64().unwrap() as usize * comps * size,
                     view["byteLength"].as_u64().unwrap() as usize,
                     "{n} frames: accessor {i} count does not match its view"
                 );
@@ -637,6 +709,120 @@ mod tests {
         }
     }
 
+    /// The skin is reachable: exactly one node carries both `mesh` and `skin`, and that mesh's
+    /// primitive carries `JOINTS_0` and `WEIGHTS_0` accessors that are valid per the glTF spec
+    /// -- unsigned-byte joint indices into the skin's joint list, float weights summing to one
+    /// per vertex, one of each per position. With no face weights the mesh loses its morph
+    /// targets, not its binding.
+    ///
+    /// This is the structural half of the claim. That a consumer *uses* the binding is the
+    /// Blender test's to prove (see SPEC.md).
+    #[test]
+    fn the_skin_is_bound_to_a_placeholder_mesh_with_valid_joints_and_weights() {
+        let rig = Rig::canonical();
+        for (what, fr) in [
+            ("with face weights", frames(&rig, 3)),
+            ("without", plain_frames(&rig, 3)),
+        ] {
+            let (doc, bin) = read_glb(&clip_glb(&rig, &fr, "t").unwrap()).unwrap();
+            let nodes = doc["nodes"].as_array().unwrap();
+            let bound: Vec<usize> = nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| !n["skin"].is_null())
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(bound.len(), 1, "{what}: one node references the skin");
+            let node = &nodes[bound[0]];
+            assert_eq!(node["skin"].as_u64().unwrap(), 0, "{what}");
+            // A skin is only reachable from a node that carries a mesh as well.
+            let mesh = node["mesh"].as_u64().unwrap() as usize;
+            assert!(mesh < doc["meshes"].as_array().unwrap().len(), "{what}");
+            let joint_count = doc["skins"][0]["joints"].as_array().unwrap().len();
+
+            for prim in doc["meshes"][mesh]["primitives"].as_array().unwrap() {
+                let attrs = &prim["attributes"];
+                let verts = doc["accessors"][attrs["POSITION"].as_u64().unwrap() as usize]["count"]
+                    .as_u64()
+                    .unwrap() as usize;
+                let j = attrs["JOINTS_0"].as_u64().unwrap() as usize;
+                let w = attrs["WEIGHTS_0"].as_u64().unwrap() as usize;
+                // glTF allows `JOINTS_0` as unsigned byte or short only, and `WEIGHTS_0` as
+                // float or a normalised integer; neither may be normalised here.
+                assert_eq!(doc["accessors"][j]["componentType"], 5121, "{what}");
+                assert_eq!(doc["accessors"][j]["type"], "VEC4", "{what}");
+                assert!(doc["accessors"][j]["normalized"].is_null(), "{what}");
+                assert_eq!(doc["accessors"][w]["componentType"], 5126, "{what}");
+                assert_eq!(doc["accessors"][w]["type"], "VEC4", "{what}");
+                assert_eq!(
+                    doc["accessors"][j]["count"].as_u64().unwrap() as usize,
+                    verts,
+                    "{what}: one joint tuple per vertex"
+                );
+                assert_eq!(
+                    doc["accessors"][w]["count"].as_u64().unwrap() as usize,
+                    verts,
+                    "{what}: one weight tuple per vertex"
+                );
+                let indices = accessor_bytes(&doc, &bin, j);
+                let weights = accessor_floats(&doc, &bin, w);
+                let head = rig.idx("head") + 1;
+                for v in 0..verts {
+                    let sum: f32 = weights[4 * v..4 * v + 4].iter().sum();
+                    assert!((sum - 1.0).abs() < 1e-6, "{what}: vertex {v} weighs {sum}");
+                    for k in 0..4 {
+                        assert!(weights[4 * v + k] >= 0.0, "{what}: negative weight");
+                        assert!(
+                            (indices[4 * v + k] as usize) < joint_count,
+                            "{what}: joint index out of the skin's list"
+                        );
+                    }
+                    // The placeholder rides `head`, the bone the face belongs to.
+                    assert_eq!(indices[4 * v] as usize, head, "{what}");
+                    assert_eq!(weights[4 * v], 1.0, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The bind bone is resolved against the rig being written, not through `Rig::idx`.
+    ///
+    /// A target rig is derived from the canonical one outside `mocap-rig` (bones dropped,
+    /// inserted, renamed), and nothing outside that crate can rebuild the private name table
+    /// `Rig::idx` reads, so the table keeps saying the canonical index. Both halves of the
+    /// resolution are pinned here: a rig whose `head` moved, and one that renamed it away.
+    #[test]
+    fn the_placeholder_binds_to_the_written_rig_s_head_not_the_canonical_index() {
+        // The joint the placeholder is weighted to, by name.
+        let bound_bone = |rig: &Rig| -> String {
+            let (doc, bin) = read_glb(&clip_glb(rig, &frames(rig, 2), "t").unwrap()).unwrap();
+            let prim = &doc["meshes"][0]["primitives"][0];
+            let a = prim["attributes"]["JOINTS_0"].as_u64().unwrap() as usize;
+            let joint = accessor_bytes(&doc, &bin, a)[0] as usize;
+            let node = doc["skins"][0]["joints"][joint].as_u64().unwrap() as usize;
+            doc["nodes"][node]["name"].as_str().unwrap().to_string()
+        };
+
+        // A rig whose `head` sits somewhere else: the stale table still names the old index,
+        // so resolving through it would bind the bone that took the head's place.
+        let mut moved = Rig::canonical();
+        let (canonical, other) = (moved.idx("head"), moved.idx("chest"));
+        moved.joints[canonical].name = "chest".into();
+        moved.joints[other].name = "head".into();
+        assert_eq!(moved.idx("head"), canonical, "the name table is stale");
+        assert_ne!(other, canonical);
+        assert_eq!(bound_bone(&moved), "head");
+
+        // A character that renamed its bones has no `head` to find: the head group's tail-most
+        // bone is the head, whatever it is called.
+        let mut renamed = Rig::canonical();
+        renamed.joints[canonical].name = "mixamorig:Head".into();
+        assert_eq!(bound_bone(&renamed), "mixamorig:Head");
+
+        // And the canonical rig binds its own `head`, which is the common case.
+        assert_eq!(bound_bone(&Rig::canonical()), "head");
+    }
+
     /// Only the 55 deform bones and the `root` system bone leave the daemon: no IK target,
     /// pole or other system bone is in the file.
     #[test]
@@ -650,9 +836,9 @@ mod tests {
             rig.exported_names(),
             "the skeleton must be exactly `root` plus the deform bones"
         );
-        // The only other node is the face placeholder.
+        // The only other node is the skinned placeholder mesh.
         assert_eq!(names.len(), rig.len() + 2);
-        assert_eq!(names[rig.len() + 1], "face");
+        assert_eq!(names[rig.len() + 1], "placeholder");
         for s in &rig.system {
             if !s.exported {
                 assert!(
@@ -680,7 +866,8 @@ mod tests {
     }
 
     /// Morph targets are named from the frame's face set, with an indexed fallback when the
-    /// set is unknown or the wrong length, and a clip with no face weights has no mesh.
+    /// set is unknown or the wrong length, and a clip with no face weights leaves the
+    /// placeholder mesh -- which the skin binds to either way -- without any.
     #[test]
     fn morph_target_names_come_from_the_face_set_with_an_indexed_fallback() {
         let rig = Rig::canonical();
@@ -688,7 +875,7 @@ mod tests {
         let (doc, _) = read_glb(&clip_glb(&rig, &fr, "t").unwrap()).unwrap();
         let mesh = &doc["meshes"][0];
         assert_eq!(doc["meshes"].as_array().unwrap().len(), 1);
-        assert_eq!(mesh["name"], "face");
+        assert_eq!(mesh["name"], "placeholder");
         assert_eq!(
             serde_json::from_value::<Vec<String>>(mesh["extras"]["targetNames"].clone()).unwrap(),
             mocap_core::topology::ARKIT52_NAMES
@@ -716,14 +903,22 @@ mod tests {
             assert_eq!(names.len(), if set == Some("arkit52") { 51 } else { 52 });
         }
 
-        // No face weights at all: no mesh, and the scene holds only the skeleton.
+        // No face weights at all: the placeholder mesh stays, because it is what makes the
+        // skin reachable, but it carries no targets, no weights and no `extras`.
         let (doc, _) = read_glb(&clip_glb(&rig, &plain_frames(&rig, 3), "t").unwrap()).unwrap();
-        assert!(doc["meshes"].is_null(), "an empty face needs no mesh");
+        let mesh = &doc["meshes"][0];
+        assert_eq!(doc["meshes"].as_array().unwrap().len(), 1);
+        assert!(
+            mesh["primitives"][0]["targets"].is_null(),
+            "an empty face needs no morph targets"
+        );
+        assert!(mesh["weights"].is_null());
+        assert!(mesh["extras"].is_null());
         assert_eq!(
             serde_json::from_value::<Vec<usize>>(doc["scenes"][0]["nodes"].clone()).unwrap(),
-            vec![0]
+            vec![0, rig.len() + 1]
         );
-        assert_eq!(doc["nodes"].as_array().unwrap().len(), rig.len() + 1);
+        assert_eq!(doc["nodes"].as_array().unwrap().len(), rig.len() + 2);
         assert!(channels_of(&doc, "weights").is_empty());
     }
 

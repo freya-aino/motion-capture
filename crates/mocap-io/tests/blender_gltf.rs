@@ -233,6 +233,38 @@ fn blender_reproduces_the_exported_skeleton_and_animation() {
         "something else is animated too"
     );
 
+    // The placeholder's vertices as the exporter wrote them, so the skinning expectation below
+    // comes out of the file rather than being restated here.
+    let (doc, bin) = mocap_io::gltf::read_glb(&std::fs::read(&glb).unwrap()).expect("glb");
+    let node = doc["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "placeholder")
+        .expect("the placeholder node");
+    assert_eq!(
+        node["skin"].as_u64().unwrap(),
+        0,
+        "the node references the skin"
+    );
+    let mesh = node["mesh"].as_u64().unwrap() as usize;
+    let pos = doc["meshes"][mesh]["primitives"][0]["attributes"]["POSITION"]
+        .as_u64()
+        .unwrap() as usize;
+    let view = &doc["bufferViews"][doc["accessors"][pos]["bufferView"].as_u64().unwrap() as usize];
+    let off = view["byteOffset"].as_u64().unwrap() as usize;
+    let len = view["byteLength"].as_u64().unwrap() as usize;
+    let tri: Vec<Vec3> = bin[off..off + len]
+        .chunks(12)
+        .map(|v| {
+            let c = |i: usize| f32::from_le_bytes(v[4 * i..4 * i + 4].try_into().unwrap());
+            [c(0), c(1), c(2)]
+        })
+        .collect();
+    let rest = fk(&rig, &mocap_rig::rest_pose(&rig));
+    let head = rig.idx("head");
+    let mut first_vertex: Option<Vec3> = None;
+
     // The payload: every bone's world transform at every keyframe, against the project's
     // own forward kinematics. Blender is Z-up, so `mocap_core::math::blender` maps it.
     let samples = report["samples"].as_array().expect("samples");
@@ -275,15 +307,53 @@ fn blender_reproduces_the_exported_skeleton_and_animation() {
             "frame {f}: `root` must be on the ground, not at z {}",
             root[2]
         );
+
+        // The skin deforms: every vertex is weighted entirely to `head`, so glTF skinning puts
+        // it at `head_world * head_rest^-1 * v`, and that is where Blender's evaluated mesh
+        // has it. This is the deformation the unreferenced skin could not produce at all.
+        let bind = w.frame(head) * rest.frame(head).inverse();
+        let got = sample["deformed"]["placeholder.001"]
+            .as_array()
+            .unwrap_or_else(|| panic!("frame {f}: no deformed placeholder:\n{log}"));
+        assert_eq!(got.len(), tri.len(), "frame {f}");
+        // Matched by position, because the importer need not keep the vertex order.
+        for v in &tri {
+            let want = blender::position_to_blender(bind.apply(*v));
+            assert!(
+                got.iter().any(|g| distance(vec3(g), want) < 1e-4),
+                "frame {f}: no deformed vertex at {want:?}, only {:?}",
+                got.iter().map(vec3).collect::<Vec<_>>()
+            );
+        }
+        // ... and it really moves, so the comparison above has teeth: a mesh that arrived
+        // undeformed would sit still at the bind pose and fail here rather than pass.
+        match first_vertex {
+            None => first_vertex = Some(vec3(&got[0])),
+            Some(first) if f + 1 == FRAMES => {
+                let moved = distance(vec3(&got[0]), first);
+                assert!(
+                    moved > 0.1,
+                    "the skin deformed nothing: {moved} m over the clip"
+                );
+            }
+            Some(_) => {}
+        }
     }
 
     // Face weights: the placeholder mesh's morph targets arrive as shape keys named from
     // `extras.targetNames`, which is how an engine maps them.
+    //
+    // The object is `placeholder.001`, not `placeholder`: the node carries `mesh`, `skin` and
+    // an animated `weights` channel, and Blender moves the mesh instance of an *animated*
+    // skinned node to a new child of the armature, leaving the node itself behind as an empty
+    // (`move_skinned_meshes` in its importer). That is what it does with any character export
+    // whose skinned mesh has animated morph targets, so the split is the importer's normal
+    // handling of a normal document, not a defect in ours.
     let keys = report["shape_keys"].as_object().expect("shape_keys");
-    let names = &keys["face"];
+    let names = &keys["placeholder.001"];
     assert!(
         names.is_array(),
-        "the face mesh lost its shape keys: {names:?}"
+        "the placeholder mesh lost its shape keys: {names:?}"
     );
     let names: Vec<&str> = names
         .as_array()
@@ -295,7 +365,8 @@ fn blender_reproduces_the_exported_skeleton_and_animation() {
     assert_eq!(names[0], "Basis");
     assert_eq!(&names[1..], mocap_core::topology::ARKIT52_NAMES);
 
-    // The armature and the face mesh arrive under the names the exporter gave them.
+    // The armature arrives under the skin's name, and the placeholder mesh under its own
+    // (with the `.001` the split above explains).
     let mut objects: Vec<(&str, &str)> = report["objects"]
         .as_array()
         .unwrap()
@@ -304,19 +375,57 @@ fn blender_reproduces_the_exported_skeleton_and_animation() {
         .collect();
     objects.sort();
     assert!(
-        objects.contains(&("canonical", "ARMATURE")) && objects.contains(&("face", "MESH")),
-        "the skin and the face mesh must arrive under their exported names: {objects:?}"
+        objects.contains(&("canonical", "ARMATURE"))
+            && objects.contains(&("placeholder.001", "MESH"))
+            && objects.contains(&("placeholder", "EMPTY")),
+        "the skin and the placeholder mesh must arrive under their exported names: {objects:?}"
     );
-    // KNOWN GAP (SPEC.md, "Known gaps"): the document declares `skins[0]` but no node ever
-    // references it -- a glTF skin is only reachable from a node carrying both `mesh` and
-    // `skin`, and the face placeholder carries neither. Blender therefore has nothing to
-    // bind the armature to and invents a dummy mesh object of its own ("Icosphere"). The
-    // bones and the animation are unaffected, which is why this is pinned rather than
-    // asserted away: when the exporter starts binding the skin, this count drops to two.
+    // Blender binds the armature to *our* mesh: it is the armature's child, deformed by an
+    // armature modifier pointing back at it, with a vertex group per joint of the skin. While
+    // the skin went unreferenced there was no modifier and no vertex group, and Blender had
+    // nothing to deform (SPEC.md, "## glTF").
+    let meshes = report["meshes"].as_object().expect("meshes");
+    let placeholder = &meshes["placeholder.001"];
+    assert_eq!(placeholder["parent"], "canonical", "{placeholder:?}");
+    assert_eq!(
+        placeholder["armature_modifiers"].as_array().unwrap(),
+        &[Value::from("canonical")],
+        "the placeholder must be deformed by the imported armature"
+    );
+    let groups: Vec<&str> = placeholder["vertex_groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        groups.len(),
+        rig.len() + 1,
+        "a vertex group per skin joint: {groups:?}"
+    );
+    for joint in &rig.joints {
+        assert!(groups.contains(&joint.name.as_str()), "{}", joint.name);
+    }
+    assert_eq!(placeholder["vertices"], 3);
+    // Nothing a human would see: the placeholder triangle is a millimetre across.
+    for d in placeholder["dimensions"].as_array().unwrap() {
+        assert!(
+            d.as_f64().unwrap() < 2e-3,
+            "{:?}",
+            placeholder["dimensions"]
+        );
+    }
+    // Exactly what the exporter asked for, plus what the importer adds by itself: the
+    // armature, our placeholder mesh, the empty left behind by the split, and the bone display
+    // shape the importer creates for every armature in a hidden collection (an icosphere --
+    // which the SPEC used to read as an invented stand-in for the unbound skin; it is not, and
+    // it is still here now that the skin is bound).
+    let shapes = report["not_exported"].as_array().expect("not_exported");
+    assert_eq!(shapes.len(), 1, "one bone display shape: {shapes:?}");
     assert_eq!(
         objects.len(),
-        3,
-        "expected the armature, the face mesh and Blender's unbound-skin placeholder: \
-         {objects:?}"
+        3 + shapes.len(),
+        "expected the armature, the placeholder mesh, the empty the skinned-mesh split \
+         leaves behind, and Blender's bone shape: {objects:?}"
     );
 }

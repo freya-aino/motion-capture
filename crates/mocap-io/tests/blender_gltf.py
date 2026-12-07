@@ -70,8 +70,17 @@ if arms:
     report["fcurve_count"] = total
 
     samples = []
+    meshes = [o for o in scene if o.type == "MESH"]
     for f in range(frames):
         bpy.context.scene.frame_set(f)
+        # Where the skin actually put the vertices: the evaluated object has the armature
+        # modifier applied, so these are deformed positions, in world space.
+        dg = bpy.context.evaluated_depsgraph_get()
+        deformed = {}
+        for o in meshes:
+            ev = o.evaluated_get(dg)
+            m = ev.matrix_world
+            deformed[o.name] = [list(m @ v.co) for v in ev.data.vertices]
         bones = {}
         for pb in arm.pose.bones:
             m = arm.matrix_world @ pb.matrix
@@ -81,7 +90,7 @@ if arms:
                 # Blender order is (w, x, y, z); the project's is [x, y, z, w].
                 "quat": [q.x, q.y, q.z, q.w],
             }
-        samples.append({"frame": f, "bones": bones})
+        samples.append({"frame": f, "bones": bones, "deformed": deformed})
     report["samples"] = samples
 
 report["shape_keys"] = {
@@ -89,6 +98,34 @@ report["shape_keys"] = {
     for o in scene
     if o.type == "MESH"
 }
+
+# How Blender bound the skin: an armature modifier plus a vertex group per joint is what an
+# imported glTF skin becomes. `parent` is the object parent the importer sets, not the
+# deform relationship, so both are reported.
+report["meshes"] = {
+    o.name: {
+        "parent": o.parent.name if o.parent else None,
+        "armature_modifiers": [
+            m.object.name if m.object else None
+            for m in o.modifiers
+            if m.type == "ARMATURE"
+        ],
+        "vertex_groups": sorted(g.name for g in o.vertex_groups),
+        "vertices": len(o.data.vertices),
+        # Metres, so a placeholder that a human would see shows up here.
+        "dimensions": list(o.dimensions),
+    }
+    for o in scene
+    if o.type == "MESH"
+}
+# The importer adds a bone display shape (an icosphere) to a hidden collection for every
+# armature it creates, and it lands in the scene. It is Blender's own object, not ours.
+report["not_exported"] = sorted(
+    o.name
+    for c in bpy.data.collections
+    if c.name == "glTF_not_exported"
+    for o in c.objects
+)
 
 with open(out_path, "w") as fh:
     json.dump(report, fh)
