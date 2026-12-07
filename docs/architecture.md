@@ -34,10 +34,10 @@ The Python prototype now lives in `legacy/` (reference only) and the workspace i
 
 | Crate | Responsibility | May depend on |
 | --- | --- | --- |
-| `mocap-core` | Math (quaternions, dual quaternions, transforms), shared types, the Perception Stream schema and (de)serialisation, units/coordinate conventions | std libs only |
+| `mocap-core` | Math (quaternions, dual quaternions, transforms), shared types, the Perception Stream schema and (de)serialisation, units/coordinate conventions, the keypoint flip maps (`CORE-9`) | **no workspace crates** — that is the rule `tools/check_deps.py` enforces. It does carry external deps (`serde`, `toml`, `thiserror`, `ciborium`); "std only" was wrong and misled an item brief |
 | `mocap-data` | Framework-agnostic data model: primitive tensors/images/boxes, `Dataset` and `ObjectStore` traits, dataset readers, preprocessing, loader | core |
 | `mocap-io` | Take files, BVH/FBX import (via external crate or converter), glTF export | core, rig |
-| `mocap-vision` | Architecture configs/validation and constant tables; later tracking and multi-camera fusion | core, data, io |
+| `mocap-vision` | Architecture configs/validation and constant tables; multi-camera fusion (`VIS-1`) | core, data, io, **rig** (the fusion skeleton solve routes through the Canonical Rig's own IK rather than a second implementation; `rig` is neutral, so the rule holds) |
 | `mocap-train` | Framework-free training: the `TrainBackend` seam, loops, schedules, checkpoints, the loss oracle, metrics, distillation and the Live gap. Readers and augmentation are `mocap-data`'s; SAM is `mocap-nn`'s | core, data, io, vision |
 | `mocap-rig` | **Canonical Rig**: reference humanoid skeleton (55 bones, five-digit hands), FK, IK setup and solvers, rig description format. Neutral: usable by both sides | core |
 | `mocap-physics` | Physical Body definition, `PhysicsBackend` trait, kinematic backend, Rapier backend (declared, unfetchable), later GPU sim | core, rig |
@@ -77,7 +77,7 @@ All frames carry a monotonic capture timestamp in seconds (f64) from a single cl
 ## Cross-cutting concerns
 - **Config**: typed config structs loaded from TOML; no hardcoded dataset or model paths (replaces the legacy hardcoded network share).
 - **Errors/logging**: `thiserror` in libraries, `tracing` everywhere.
-- **Testing**: unit tests on the CPU backend; golden-file tests using recorded takes; GPU tests gated behind a feature/CI label. No GPU test has ever run (no Vulkan ICD on the development machine), so every number in this workspace is a CPU number.
+- **Testing**: unit tests on the CPU backend; golden-file tests using recorded takes; GPU tests gated behind a feature/CI label. No GPU test has ever run (the Vulkan **loader** is missing (`libvulkan.so.1` absent, and `libEGL.so.1` too, so the GL path fails identically) — the Intel ICD manifests and Mesa driver libs *are* present and a render node exists, so the earlier "no Vulkan ICD" wording was wrong; measured by `NN-2`'s smoke check, which reports 0 adapters over `Backends(VULKAN | GL)` on the development machine), so every number in this workspace is a CPU number.
 - **Licensing**: the repo is GPL-3.0; ported third-party code must be compatibility-checked (see open-questions.md).
 
 ## Open questions

@@ -20,6 +20,7 @@ Cross-cutting documents live here; each component's spec lives next to its code 
 | [roadmap](roadmap.md) | Milestones, legacy port table, risks |
 | [open-questions](open-questions.md) | Consolidated open questions and known defects |
 | [status](status.md) | Per-component implementation status, test counts and blockers |
+| [integration plan](integration-plan.md) | What is missing, in what order: phases, gates, the vertical slice and the blocker-gated tracks |
 
 | Component spec | Topic |
 | --- | --- |

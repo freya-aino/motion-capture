@@ -1,10 +1,12 @@
 # 08 Roadmap and Migration
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: draft · Owner: freya · Last revised: 2026-12-06
 
 ## Milestones
 Status marks: ✅ exit criteria met · 🟡 partly landed, exit criteria not met · ⬜ not started.
-Per-component detail and test counts: [status](status.md).
+Per-component detail and test counts: [status](status.md). **What to build next, in what order, and
+what each step has to prove: [integration plan](integration-plan.md)** — this document says what the
+milestones are, that one says how the gap to them gets closed.
 
 | M | Name | Scope | Exit criteria |
 | --- | --- | --- | --- |

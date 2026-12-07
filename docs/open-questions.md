@@ -1,8 +1,33 @@
 # 09 Open Questions
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: draft · Owner: freya · Last revised: 2026-12-06
 
 Consolidated list; each item links to the spec that owns it. Move answers into the owning spec and delete from here.
+
+**Most of what follows is a decision, not a bug.** The [integration plan](integration-plan.md)
+phase P0 turns the defects and the blocking questions below into eleven numbered decisions
+(`DEC-1`…`DEC-11`), each with a recommendation and the consequence of taking it, and every
+component's SPEC now carries a **Missing work** table whose items cite them. Nothing in phase P1
+can start until these are settled, because P1 re-measures against them.
+
+| Decision | Settles | Owning spec |
+| --- | --- | --- |
+| `DEC-1` | D1, the body standing inside the floor | [mocap-physics](../crates/mocap-physics/SPEC.md) (`PHY-1`) |
+| `DEC-2` | D2 — **taken and closed**: neither shapes nor limits can fix it. `PHY-2` measured the recommendation unreachable; `RIG-8` then measured that the legs were never the worst case and that no absolute gate is meaningful at any bound. | [mocap-physics](../crates/mocap-physics/SPEC.md), [mocap-rig](../crates/mocap-rig/SPEC.md) — both landed |
+| `DEC-3` | D3 — **taken, and it needed a third option**: the measured pivots do not exist in Live, so "measured else solved" would have pinned Live to the fallback. An *anchored* tier sits between them. | [mocap-rig](../crates/mocap-rig/SPEC.md) (`RIG-1`, landed) |
+| `DEC-4` | D4 — **taken and complete**: the projection landed (`RIG-2`) and the parameterisation followed (`PHY-8`). The premise was wrong — `clamp` was already a projection — and the real fix exposed a checkpoint hash that did not cover the mapping. | [mocap-rig](../crates/mocap-rig/SPEC.md), [mocap-physics](../crates/mocap-physics/SPEC.md) — both landed |
+| `DEC-5` | D5 — **taken**: one hysteresis band, and `RIG-3` found the real defect was a stateless Transfer pass plus a speed term D5 never mentioned | [mocap-core](../crates/mocap-core/SPEC.md) (`CORE-3`), [mocap-rig](../crates/mocap-rig/SPEC.md) (`RIG-3`) — both landed |
+| `DEC-6` | D8, noise-profile units | [mocap-vision](../crates/mocap-vision/SPEC.md) (`VIS-3`) |
+| `DEC-7` | the wire encoding | [mocap-core](../crates/mocap-core/SPEC.md) (`CORE-2`) |
+| `DEC-8` | refusals carrying free text only | [mocap-core](../crates/mocap-core/SPEC.md) (`CORE-1`) |
+| `DEC-9` | the process model and the async-runtime choice | [architecture](architecture.md), [mocap-daemon](../crates/mocap-daemon/SPEC.md) (`DMN-3`) |
+| `DEC-10` | the minimum supported Blender version — **taken**: 5.2.2, the version the baseline was measured on | [blender addon](../addons/blender/SPEC.md) (`ADD-1`, landed) |
+| `DEC-11` | the reference machine for a Live verdict | [modes](modes.md), [mocap-cli](../crates/mocap-cli/SPEC.md) (`CLI-2`) |
+
+D6, D7, D10, D11 and D12 were not decisions — they are work with an owner and an acceptance
+criterion: `IO-1`, `IO-2`, `PHY-3`, `BURN-1` and `DATA-2` respectively. D9 is a consequence of
+having no solver and is recorded so a `fall_rate` of zero is never read as a result; `RL-8` makes
+it report as unavailable rather than as zero.
 
 ## Known defects
 
@@ -13,18 +38,8 @@ be.
 
 | # | Defect | Where it is measured | Decision needed |
 | --- | --- | --- | --- |
-| D1 | **The physical body penetrates the floor.** The foot capsule's radius exceeds the ankle's height in `crates/mocap-physics/data/body.toml`, so a rig-grounded pose describes a body standing inside the ground plane. Measured independently twice: `mocap-retarget` reads 0.053 m at rest, and `mocap-rl` reads 6.2 cm on a clip grounded on the rig — which was charging the oracle policy about 6 cm of tracking error every frame until `clips` grounded to the collision spheres instead. Highest-confidence defect found. | [mocap-retarget](../crates/mocap-retarget/SPEC.md) (measurement notes), [mocap-rl](../crates/mocap-rl/SPEC.md) (`clips::grounded_rest`) | Shrink the foot capsule, raise the ankle, or define "grounded" as sphere-grounded everywhere and fix the two consumers. The body description is data, so it is a one-file change — but it moves every number measured against it. |
-| D2 | **A legal canonical pose is not penetration-free.** Over in-limit random poses the canonical body reads up to 0.136 m of self-penetration, all of it the two sides' thigh and shin capsules crossing when the legs cross. Nothing in the retarget causes it. | [mocap-retarget](../crates/mocap-retarget/SPEC.md) | Either the collision shapes are too fat for the limits, or the limits allow poses the shapes cannot hold. Until it is decided, stage 6 can only assert penetration is *non-increasing*, never zero, and no absolute penetration gate is meaningful. |
-| D3 | **The foot-lock release gate is effectively inverted.** Once a lock is taken, `ContactState` measures release speed on the *solved* pivots — which `locked_ankle` places, not the measurement. A 5 mm vertical bob re-solves the pinned leg, swings the heel ~3.6 cm for one frame, reads as ~1.1 m/s and breaks all four locks; a 3 cm horizontal slide in one frame, which is exactly what the gate exists to catch, breaks none. | `mocap-rig`, `canonical.rs`, `a_held_lock_releases_on_the_speed_of_the_solved_pivots_not_the_measurement` | Release should be gated on the *measured* pivots, not the solved ones. Owner call on whether the measured track is always available in Live. |
-| D4 | **`limits::compose`/`decompose` are not inverses outside the π-ball**, and some hard-limit boxes have corners past it (the shoulder's, `x ∈ [-60°, 170°]` with `z ∈ ±90°`). `Limits::clamp` composes through the same path, so for those joints it is **not a projection into the limit box**. The round trip there is wrong by radians, not milliradians. | `mocap-rig`, `limits.rs`; pinned from the consumer side in `mocap-rl` `action.rs`, `the_round_trip_at_the_full_limits_is_wrong_by_radians_on_the_shoulder`, and noted in [mocap-physics](../crates/mocap-physics/SPEC.md) | Either a swing parameterisation without the π singularity, or limit boxes that fit inside the ball. Both are breaking changes: `mocap-rl` carries rotations as quaternions in the observation specifically to route around this. |
-| D5 | **Transfer and Live disagree on when a foot is planted.** Transfer's `plan_contacts` enters contact at `release_height` (6 cm); the Live detector uses `contact_height` (3 cm). The same clip is therefore planted for different intervals in the two modes, which widens the Live-gap metric that [modes](modes.md) gates on — for a reason that has nothing to do with the model tier. | `mocap-rig`, `canonical.rs` (`CanonicalOptions`) | One threshold, or a documented reason for two. Cheap to fix, and it should be fixed before any Live-gap number is quoted. |
-| D6 | **The Take container has no checksum.** CBOR framing and the length prefixes catch most damage, but about 6 % of single-byte flips in the corruption sweep decode to a well-formed frame with different numbers in it. | [mocap-io](../crates/mocap-io/SPEC.md) | A per-chunk digest needs a field the format does not have, so it is a container-version bump. The corruption rate is pinned by a test so adding one shows up as a change. |
-| D7 | **The exported `.glb` declares a skin no node references.** A glTF skin is reachable only from a node carrying both `mesh` and `skin`, and the face placeholder carries neither, so Blender has nothing to bind and invents a placeholder mesh object of its own. Bones and animation are unaffected. | [mocap-io](../crates/mocap-io/SPEC.md) | Bind the skin to a real placeholder mesh, or drop `skins[0]` as dead weight. An engine expecting a skinned mesh will not find one either way. |
-| D8 | **Noise-profile units are inconsistent across the seam.** `mocap-vision` writes `units = "metres"`, with `bias` as a translation and `jitter_std` as a position standard deviation. `mocap-rl` parses the same file shape with `toml` directly — it may not depend on an extraction crate — and reads those numbers as **radians**, because a Motion Intent is made of rotations. The layout is shared; the unit is not, so a profile built from measured position error is not directly meaningful to the policy. | [mocap-vision](../crates/mocap-vision/SPEC.md) (format), [mocap-rl](../crates/mocap-rl/SPEC.md) (`noise`) | A rotation-unit variant of the format, owned by `mocap-vision`. Nothing is measured yet, so this is cheap to settle now and expensive once profiles exist. |
 | D9 | **No policy can fall on `KinematicBackend`.** It resolves ground contact by lifting the whole body out of the plane, so the root cannot sink however the legs fold, and nothing rotates the free base, so the root cannot tilt. Both `FallOptions` criteria are out of reach and `Evaluation::fall_rate` is structurally unreachable; a saturated policy fails on tracking error instead, every time. | [mocap-rl](../crates/mocap-rl/SPEC.md), [mocap-physics](../crates/mocap-physics/SPEC.md) | Nothing to decide — it is a consequence of having no solver. Recorded so that a `fall_rate` of zero is never read as a result. |
-| D10 | **`mocap-physics` has no self-penetration metric**; `metrics::penetration_depth` is ground-only. `mocap-retarget` defines `collision::self_penetration` locally, over the same `Shape::contact_spheres` stand-ins. | [mocap-retarget](../crates/mocap-retarget/SPEC.md) (deferred items) | Promote it into `mocap-physics::metrics`, next to the body it measures, so the retargeter and the RL reward share one definition. Proposed, not done; it is a change to another crate. |
-| D11 | **Fused Live export is blocked.** `mocap export` can only round-trip a checkpoint through the training backend, so nothing is folded and nothing is quantised; the metadata says `fused = false`, `precision = f32`. `Export::validate` refuses an unfused Live artefact and the CLI exits 3 up front rather than shipping a mislabelled one. | [mocap-cli](../crates/mocap-cli/SPEC.md), [mocap-train](../crates/mocap-train/SPEC.md) | Needs `BurnTrainer::export_weights() -> FoldedWeights` in [mocap-burn](../crates/mocap-burn/SPEC.md), which owns re-parameterisation. |
-| D12 | **No dataset reader is validated against real data.** All seven are tested only against hand-written fixtures reproducing the documented layout. **MPII** is the highest risk: the distribution is a MATLAB `.mat` struct that is not read at all, and the module parses the JSON conversion the prototype consumed, so a different conversion will not parse. **COCO-WholeBody**'s 133-point order (body 17, foot 6, face 68, left hand 21, right hand 21) is assumed, and nothing in the file states it, so a differently ordered file parses and is **silently wrong**. CelebA's column counts are validated, its column names are not. | [mocap-data](../crates/mocap-data/SPEC.md) | Nothing to decide; it is the first thing to check when a corpus arrives. The silent-wrongness case is the one to build a guard for. |
+| D12 | **No dataset reader is validated against real data.** All seven are tested only against hand-written fixtures. `DATA-2` has since built the arrival guards, and narrowed the defect: because 17, 6 and 68 are unique slice lengths, the pre-existing length check already refused every COCO-WholeBody part swap **except left/right hand**, so silent wrongness was confined to the hands and to intra-slice order — not the whole file. A declared layout plus box-containment now catches the hand swap; what remains undetectable is a permutation inside a slice, a part whose `*_valid` is clear, and a reordering that moves the boxes with the points. MPII is **decided**: the `.mat` is refused by byte signature rather than parsed, because v5 data elements are zlib-compressed and v7.3 is HDF5, and this crate has a dependency for neither — the refusal names the exact JSON conversion it expects. CelebA now validates column names and refuses the aligned landmark list by name. | [mocap-data](../crates/mocap-data/SPEC.md) | Nothing to decide. The readers are still unvalidated: the guards make a wrong file fail loudly and validate nothing. |
 
 ## Product
 - Live mode: confirm reference machine, whether the 20 % cap covers GPU and CPU, latency target and allowed lookahead. (modes) — now blocking: without a reference machine `mocap bench --mode live` can only return *undecided*.
@@ -34,25 +49,25 @@ be.
 ## Architecture
 - One daemon process or separate extraction/mapper processes by default? (architecture)
 - Async runtime vs threads + channels. (architecture)
-- Interchange wire encoding (capnp/flatbuffers vs serde-based); latents inline or side channel; calibration in or out of the stream. (mocap-core)
+- ~~Interchange wire encoding; latents inline or side channel; calibration in or out of the stream~~ — **all three decided** (`CORE-2`/`CORE-4`/`CORE-5`): CBOR, because a pure-Python client is a first-class consumer and a zero-copy schema would discard a working hand-written decoder for an unmeasured gain (reference frame **10 399 bytes**, 39 µs encode / 59 µs decode, ~0.6 % of one core at 60 fps); latents **inline** with a 256-value-per-subject budget enforced by refusing the frame, never truncating; calibration **referenced** — and the reference already existed as `camera_id`, so no new field was added. (mocap-core)
 - `ServerMessage::Refused` carries free text only, so a client can classify a refusal only by matching on its wording. A `RefusalKind` discriminant belongs beside `reason` in `mocap-core`'s protocol. (mocap-daemon, mocap-core)
 - Remote daemon support and its security implications. (blender addon)
 
 ## ML / extraction
 - Live backbone bake-off result (DINOv3 ViT-S/16 vs DINOv3 ConvNeXt vs DINOv2 vs controls); wgpu attention efficiency; licences of DINOv3, Sapiens, ViTPose and SMPL-X. (mocap-vision)
 - Appearance embedding for cross-view association: train or reuse. (mocap-vision)
-- Can Burn wgpu cover needed ops (deformable attention etc.) at acceptable speed? (mocap-burn/data/train, roadmap) — unanswerable here: no Vulkan ICD, so `wgpu` cannot be instantiated at all.
+- Can Burn wgpu cover needed ops (deformable attention etc.) at acceptable speed? (mocap-burn/data/train, roadmap) — unanswerable here: the Vulkan **loader** is missing (`libvulkan.so.1` absent, and `libEGL.so.1` too, so the GL path fails identically) — the Intel ICD manifests and Mesa driver libs *are* present and a render node exists, so the earlier "no Vulkan ICD" wording was wrong; measured by `NN-2`'s smoke check, which reports 0 adapters over `Backends(VULKAN | GL)`, so `wgpu` cannot be instantiated at all.
 - Backbone weight conversion path (safetensors vs ONNX). (mocap-burn/data/train)
 - Whether the legacy recipe localised only because of its pretrained backbone and lr 0.1. (mocap-burn)
 - Where the keypoint-flip index maps belong: per dataset in `mocap-data`, or with the topologies in `mocap-vision`. (mocap-data)
 
 ## Rig / retargeting
-- Baseline version-bump handling (pinned to Blender 5.2.3); toe-less profile; finger synergy model; non-uniform bone scale support in target engines and the Live deformation subset; channel limits and shape names. (mocap-rig)
+- ~~Baseline version-bump handling; toe-less profile; channel limits and shape names~~ — **all three landed** (`RIG-7`, `RIG-5`, `RIG-4`). The pin is **5.2.2**, not 5.2.3: the old test compared only the version *series*, which is exactly what let the third digit drift, and one claim now runs through all three shipped files exactly. Still open: the finger synergy model (`RIG-6`, data-gated) and whether target engines accept non-uniform bone scale — **no engine has been tested at all**. (mocap-rig)
 - Learned retarget residual: worth it in Live, licences of R2ET/MeshRet. (mocap-retarget)
 - Corrective shapes on targets, since twist/helper bones are excluded. (mocap-retarget)
 - Retarget-**in** from a foreign skeleton is unimplemented; only retarget-out exists, and the round trip is canonical → proportioned clone → canonical, which is two retarget-*outs*. (mocap-retarget)
 - Does the Blender writer key the Rigify-generated control rig or the underlying bones? (blender addon)
-- Minimum supported Blender version: the addon manifest pins 5.2.3 and the Blender at hand is 5.2.2, which is why the headless session test skips. (blender addon)
+- ~~Minimum supported Blender version~~ — **decided** (DEC-10, `ADD-1`): the manifest pins **5.2.2**, the version the shipped baseline was extracted from. A later item (`CLI-3`) caught an error in `ADD-1`'s reasoning: the Blender installed here is **5.2.3 LTS**, not 5.2.2, so the re-extraction ran on 5.2.3 and its byte-identical result is the **stronger** finding — the Rigify meta-rig is stable across 5.2.2 → 5.2.3, which is what `RIG-7` wanted to know. The pin stays at the extraction version so a user on 5.2.2 is not told to upgrade for a baseline their own Blender produced; the caveat is that 5.2.2 has never *hosted* the addon. A test now fails if the manifest's minimum excludes the version `rest_pose.toml` records, so raising the pin requires a re-extraction rather than a string edit. `crates/mocap-rig`'s SPEC, `canonical_rig.toml`, `mocap-retarget`'s SPEC and this repo's other 5.2.3 mentions are **`RIG-7`**'s to correct.
 
 ## Physics / RL / style
 - Single generalist policy vs skill library. (mocap-physics/rl)
@@ -71,13 +86,141 @@ be.
 
 ## Tooling / distribution
 - Daemon binary distribution for the Blender addon. (blender addon)
-- Whether to keep MLflow-compatible tracking. (mocap-burn/data/train) — `metrics.csv` is deliberately a shape an exporter could target without the question being answered.
+- ~~Whether to keep MLflow-compatible tracking~~ — **decided** (`TRAIN-4`): plain metric files only, no tracking dependency. There is nothing to query (every metric is stub output from unit tests), a tracking client is a run-time failure mode in a crate whose design is seams exercisable on a CPU with no services, and `fit` must not be able to fail because a server is down. The long shape already *is* the interchange format — one row is exactly one `log_metric(key, value, step)` — so a would-be MLflow user writes an exporter against the documented shape and cannot break a run by failing.
 - `S3Store`: endpoint, addressing style and credentials. The conformance transcript is ready for it. (mocap-data)
 - When to retire `legacy/`. (roadmap)
 
 ## Resolved by the work just landed
 Moved here rather than deleted, because other specs refer to them.
 
+- **D1 — the physical body penetrated the floor** — **fixed** (`PHY-1`). Two corrections to the
+  defect as it was written: the foot is a **box with half extents, not a capsule with a radius**,
+  and what overshot was the half extent along the ankle-to-toe bone, which the rest pose tilts
+  ~32° downwards; and the **toe** box had the same defect (9.6 mm) and had to be fixed too. The
+  rest pose now stands on the plane (1.3e-5 m clearance), the retargeter's 0.053 m reads 0, and
+  *grounded* is one function — `mocap_physics::grounding` — that `metrics::penetration_depth`,
+  the kinematic backend and `mocap-rl`'s clips all route through; `mocap-retarget` never had a
+  local definition to delete. Rig-grounding (lowest joint) still sits 14.8 mm below
+  sphere-grounding: that is the toe joint above the sole, pinned as a residual, not a defect.
+  ([mocap-physics](../crates/mocap-physics/SPEC.md))
+- **D11 — fused Live export was blocked** — **closed** (`BURN-1` → `TRAIN-3` → `CLI-1`).
+  `mocap export --mode live` writes a `fused` artefact at f32, f16 and int8; `Export::validate`
+  accepts it; `fused` is read off the fold rather than asserted from the requested mode, and the
+  written bytes are re-read and their manifest dtype compared against the header, so a header
+  claiming int8 means an int8 payload or no file. `mocap-train` needed **nothing** but one
+  visibility change — the envelope already expressed all of it. Residual, which is not the
+  defect: a Live artefact is now *produced and valid* but has still **never been executed**
+  outside this workspace's CPU backend, and int8 is weight-only (activation quantisation remains
+  as `BURN-1`'s row). ([mocap-cli](../crates/mocap-cli/SPEC.md), [mocap-burn](../crates/mocap-burn/SPEC.md))
+- **D7 — the exported `.glb` declared an unreferenced skin** — **fixed** (`IO-2`) by binding it,
+  and the defect's framing was wrong in an important way: the skin was **not dead weight**. Deleting
+  it was measured, by hand, in Blender 5.2.2 — without a skin there is no armature to build, so the
+  clip arrives as 56 parented empties and **zero bones**. The skeleton stops arriving as a skeleton.
+  A 1 mm three-vertex placeholder now carries `mesh` + `skin` + `JOINTS_0`/`WEIGHTS_0`, and Blender's
+  *evaluated* vertices (armature modifier applied) land where the exported file says to 0.1 mm on
+  every keyframe, so skinning is proven in a real consumer rather than declared. Second correction:
+  the stray "Icosphere" was never a mesh Blender invented for want of a binding — it is the bone
+  display shape the importer creates for every armature. ([mocap-io](../crates/mocap-io/SPEC.md))
+- **D6 — the Take container had no checksum** — **fixed** (`IO-1`), as a per-**record** FNV-1a
+  digest in the framing rather than the per-chunk field D6 proposed: a reader cannot know a
+  record's type before decoding it, so a chunk-only field would not have been parseable. Silent
+  corruption 39/600 → 0/600; v1 files still read. ([mocap-io](../crates/mocap-io/SPEC.md))
+- **D2 — a legal canonical pose is not penetration-free** — **settled by `RIG-8`: neither the
+  limits nor the shapes can fix it, and the legs were never the worst of it.** The measurements,
+  all asserted on both bodies: (a) 0.13422 m was a figure about a **30 % sample**; over the *whole*
+  hard box, with every joint projected onto its own box so legality is a fact, the measure reads
+  **0.17220 m** (0.19142 m on the fixture) and is carried by `upper_chest × thigh_r` — a torso box
+  against a thigh capsule at full hip flexion, not a leg crossing. (b) One named legal pose with
+  **no adduction in it at all** — spine +45°, chest +35°, hips −125°, knees +150°, a knees-to-chest
+  tuck, every component at a documented bound — reads **0.11526 m** with the legs at exactly 0.
+  That is 86 % of the figure D2 is about and neither proposed fix touches it. (c) `PHY-2`'s ±3.5°
+  narrowed in the **wrong direction**: the bound is symmetric, so it removes the *abduction* that
+  holds the legs apart — bounding adduction alone to 5° reads 0 where symmetric ±5° leaves
+  8.67 mm. (d) The inter-limb constraint was implemented and measured — a bound on the two hips'
+  summed adduction — and has the same hole: 0 over the slice, **69.70 mm** over the box, and still
+  59.85 mm with the closure bounded to zero. (e) **The rest pose is not penetration-free either**:
+  63 of 1326 link pairs overlap at rest (deepest `chest × upper_chest` at 0.29174 m; the two thighs
+  overlap 6.94 mm standing still), and excluding them is what makes a rest pose read zero.
+  **Consequence, accepted:** the shapes are soft-tissue envelopes on a body of boxes and capsules,
+  so a legal pose that folds flesh against flesh reads as penetration because the stand-ins do not
+  fold. `self_penetration` is therefore a **comparative** measure only — "no worse than", never
+  "below x" — and no absolute self-penetration gate is meaningful on this body at any bound (one
+  admitting the legal tuck would have to sit above 0.19142 m, which excludes nothing). Stage 6
+  keeps its non-increasing rule **because that is what the measure supports**, not pending an item.
+  Any progress is a shape change — a shaft-level measure, or shapes fitted to the mesh (`PHY-6`) —
+  never a limit. ([mocap-rig](../crates/mocap-rig/SPEC.md), [mocap-physics](../crates/mocap-physics/SPEC.md))
+- **D4 — the action round trip was wrong by radians at the shoulders** — **closed** (`RIG-2` the
+  projection, `PHY-8` the parameterisation), with D4's headline claim falsified along the way:
+  `Limits::clamp` *was* already a projection for all 55 shipped joints, because every shipped range
+  contains zero. The real defect was `mocap-physics`' action mapping normalising against the **raw**
+  bound, so the shoulder's corner asked for a 192.4° swing radius and a second coarser `MAX_SWING`
+  squeezed everything past 179.4° onto one arc. `PHY-8` normalises against the **attainable** set
+  instead — a radial bijection, nothing clipped: worst round trip over a 21³ grid × 51 joints fell
+  from **0.06720 to 1.73e-6** action units, and `[1,1,0]` vs `[0.95,0.95,0]`, formerly identical to
+  the last bit, are now 7.8e-2 apart. One swing constant remains in the workspace.
+  **The latent hazard it exposed is the more important half**: `Body::desc_hash` hashed only the
+  rig's name and height, so this reparameterisation would have left the hash bit-identical while
+  every action meant a different target — a stale checkpoint would have loaded **silently**, which
+  is the exact failure the hash exists to prevent. `mocap-physics` now hashes an `ACTION_SCHEMA`
+  and each actuated joint's hard bounds. No policy was ever trained against either mapping, so
+  nothing was invalidated in practice.
+  ([mocap-rig](../crates/mocap-rig/SPEC.md), [mocap-physics](../crates/mocap-physics/SPEC.md))
+- **D5 — Transfer and Live disagreed on when a foot is planted** — **fixed** (`CORE-3` the band,
+  `RIG-3` the consumer), and D5 was wrong about the defect in three ways. (1) **It is not the two
+  fields.** Both modes already read the same `CanonicalOptions`; they read different *fields* of
+  it, and deleting the fields would not have changed a single interval. The defect is that
+  `plan_contacts` applied the threshold **statelessly**, so its enter *and* release edges were both
+  the release height, while the Live detector kept per-pivot state — the fix is a forward state
+  machine. (2) **The speed half was five times larger and disagreed in the opposite direction**:
+  Transfer tested `speed < contact_speed` (0.3 m/s) on both edges while Live released at 0.6 m/s,
+  so Transfer was *stricter*. On a 0.450 m/s slide Transfer planted 4 of 9 frames against Live's 9
+  — a 5-frame disagreement, against the 1 frame the height half cost. D5 does not mention speed at
+  all. (3) The height disagreement was **one-sided and bounded**, possible only on the descending
+  edge while a pivot dwelt between 3 and 6 cm, where D5 reads as symmetric.
+  Both modes now plant over the same interval, asserted. Residual: Live's release edge sits
+  **2.0 mm** higher, because the height gate reads the solved pivots and a held lock holds the
+  solved heel 2.0 mm below the measurement — lock feedback, exactly as `RIG-1` warned, not a
+  threshold. `CanonicalOptions`' two height fields are **gone**, and a test reads the shipped half
+  of every file in the crate to assert no second contact height survives.
+  ([mocap-core](../crates/mocap-core/SPEC.md), [mocap-rig](../crates/mocap-rig/SPEC.md))
+- **D3 — the foot-lock release gate was effectively inverted** — **fixed** (`RIG-1`), and both of
+  its measurements flipped: a 3 cm horizontal slide went from 1.8e-5 m/s (all four locks held) to
+  **0.900 m/s** (all four break), and a 5 mm vertical bob from 1.075 m/s (all four break) to
+  **< 1e-9 m/s** (all four hold). Four details of D3 were wrong or missing, two of which changed
+  the fix: the same solved speed also fed lock **acquisition**, so the blind spot was never
+  release-only; **Transfer was never affected** (its `plan_contacts` runs with no locks, so nothing
+  fed back into the track it differentiates); the height gate was nowhere near releasing on the bob
+  (the solved heel rose 2.96 mm — D3's "3.6 cm heel swing" is horizontal); and, decisively, **the
+  measured pivots are not available in Live at all.** The Live topology is `canonical55`, which
+  maps every joint to `Point::Head`, so neither the heel marker nor the toe tip is ever a measured
+  target; only `coco_wholebody133` carries foot keypoints and it is declared for dataset
+  evaluation. DEC-3 taken literally ("measured pivots, else solved") would therefore have left Live
+  permanently on the fallback — the exact defect. Hence a third **anchored** tier: the measured
+  anchor joint plus the solved anchor-to-pivot offset, so only a few centimetres are the solve's.
+  `PivotSource`/`ContactReport` report which tier each pivot used and how often it fell back.
+  ([mocap-rig](../crates/mocap-rig/SPEC.md))
+- **D8 — noise-profile units inconsistent across the seam** — **closed** (`VIS-3` the format,
+  `RL-1` the consumer). The profile now declares `kind = "position" | "rotation"` with the unit
+  validated against it, `bias` for a rotation profile being a rotation vector in radians — the
+  parameterisation `Corruption::corrupt` already composed with, so the two sides agree on more than
+  layout. `mocap-rl` refuses a position profile **by name**, and refuses an **absent** `kind` too:
+  the format defines absent as position, so reading an undeclared file as radians would be the
+  defect wearing a default. The unit is pinned by arithmetic, not by the field name — a 0.1 rad
+  bias reads back as 5.7296° to 1e-6. `format_version` stays 1 because a reader predating `kind`
+  fails closed on `units = "radians"`. Still true: **no profile carries a measured number** for
+  either kind, so domain randomisation is configured, not calibrated (`VIS-6`, corpus-gated).
+  ([mocap-vision](../crates/mocap-vision/SPEC.md), [mocap-rl](../crates/mocap-rl/SPEC.md))
+- **D10 — no self-penetration metric, and a duplicated one** — **closed** (`PHY-3` promoted it,
+  `RET-6` deleted the duplicate). Agreement was measured *before* deletion, over five bodies x 41
+  poses: **bit-identical**, difference 0e0, pair sets equal including order — so the 1.5e-8 residue
+  recorded earlier came from the two crates *building* the body differently, not from the metric.
+  Two halves of D10 were wrong: the exclusion rule is *pairs overlapping in the rest pose*, not
+  adjacency; and `mocap-rl` has no self-penetration reward term, so "the retargeter and the RL
+  reward share one definition" gave the reward nothing. **The metric remains a stand-in**:
+  `Shape::contact_spheres` samples capsule ends only, so past ~15 degrees of mirrored hip adduction
+  the shafts cross while the end spheres pass and it reads *zero*. 0.13422 m is a floor, not a
+  measure, and stage 6 therefore guarantees that *the measured number* does not worsen, not that
+  the character does not interpenetrate.
 - **PD targets vs torques as the default action** — **decided: PD target**, normalised to the joint's hard limit, which makes the action space a bounded box and an out-of-limit target unrepresentable. Direct torque is not the default. ([mocap-physics](../crates/mocap-physics/SPEC.md))
 - **Where the Burn seam lives** — **decided: a neutral `mocap-nn` crate.** The mapper side needs the same framework as extraction and may not depend on an extraction crate, so the device seam, conversions, generic blocks, SAM, MLP/ActorCritic, PPO, running normalisation and checkpoint framing moved out of `mocap-burn`. `tools/check_deps.py` enforces that only `mocap-nn` and `mocap-burn` may name `burn` directly. ([mocap-nn](../crates/mocap-nn/SPEC.md), [architecture](architecture.md))
 - **The detector's output scale** — resolved by `BoxParam::CenterSize`, with an overfit test to prove localisation is reachable. What remains unproven is real-data localisation. ([mocap-burn](../crates/mocap-burn/SPEC.md), [roadmap](roadmap.md))

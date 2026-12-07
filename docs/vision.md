@@ -28,7 +28,7 @@ Both use the same Perception Stream, Physical Body and Retarget Rig. Details in 
 
 ## Subject and targets
 - **Subject**: a **humanoid** with **five-digit hands** (all fingers articulated, thumb included) and a face driven by a range of expressions defined as a [Faceit](https://faceit-doc.readthedocs.io/en/latest/) rig (shape keys; ARKit-52 baseline, Faceit extras such as tongue, visemes and FACS later).
-- **Baseline for all characters**: Blender's bundled humanoid rig (Rigify human meta-rig, **Blender LTS 5.2.3**) combined with the Faceit face rig; rest pose is the meta-rig pose as loaded (an A-pose); **no twist or helper bones**, because game engines do not accept them.
+- **Baseline for all characters**: Blender's bundled humanoid rig (Rigify human meta-rig, **Blender LTS 5.2.2**, the version the shipped `rest_pose.toml` was extracted from; the Blender installed here is 5.2.3 and reproduces that baseline byte-identically, so the meta-rig is stable across the bump) combined with the Faceit face rig; rest pose is the meta-rig pose as loaded (an A-pose); **no twist or helper bones**, because game engines do not accept them.
 - **Transfer mode → Blender**, as **animation priors**: a high-quality, editable base layer that animators refine (baked Actions, separate body/hands/face/deformation layers, keyframe-reduced), not a locked final.
 - **Live mode → game-engine-ready export**: a fixed humanoid skeleton with fingers, plus face blendshape weights, as real-time streamed animation and as exportable clips (glTF-class). Blender is a preview client in Live mode, not the target.
 
