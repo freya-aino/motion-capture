@@ -228,15 +228,46 @@ is gated rather than left inert.
 
 **Two things are excluded for cost, both measured.** First, **the IK re-apply with its contact
 locks** — `post`'s step 1, and the step the `DMN-11` row expected to be the point of the item. It
-is one `solver::WholeBody` solve per frame on every frame that carries a contact, and on a clip
-the canonical solver plants it costs **415 ms per frame** in a debug build against **1.2 ms** for
-the whole of the rest of the mapper. Left in, Live back-pressure collapses: `tests/protocol.rs`'
-`a_live_session_records_an_engine_clip` came back with **zero** engine samples, drop-oldest having
-thrown away everything the pipeline could not keep up with. And it would be buying almost nothing
-— `mocap-rig`'s canonical solver already pins its own contacts causally, so the residual skate
-reaching this pass is ~1e-5 m (figures below). So the Live path **reports** the skate and does not
-correct it, which is stated rather than quietly dropped; a bake keeps the step, since
-`PostOptions::reapply_ik` defaults to on. Second, the two **penetration checks**, which are
+is one `solver::WholeBody` solve per frame on every frame that carries a contact. Left in, Live
+back-pressure collapses: `tests/protocol.rs`' `a_live_session_records_an_engine_clip` came back
+with **zero** engine samples, drop-oldest having thrown away everything the pipeline could not
+keep up with. So the Live path **reports** the skate and does not correct it, which is stated
+rather than quietly dropped; a bake keeps the step, since `PostOptions::reapply_ik` defaults to
+on.
+
+**`DMN-15` re-measured the cost in release, and both numbers the exclusion rested on were
+wrong.** `post_cost_of_the_ik_re_apply` (`src/stages.rs`, `#[ignore]`d because it is a
+measurement; `cargo test --release -p mocap-daemon -- --ignored --nocapture post_cost`) prints the
+build it ran in, so the figure cannot be read again without knowing which build produced it. It
+measures three fixtures, because the cost depends on whether the solve is *reachable*:
+
+| Fixture | Step off | Step on, p50 | p95 | Iterations | `strict_max` | Skate |
+| --- | --- | --- | --- | --- | --- | --- |
+| standing (root still, 4 contacts) | 0.087 ms | **4.66 ms** | 4.88 ms | 1.0 | 3.2e-7 m | 1.4e-6 → 7.5e-8 m |
+| hopping (root drifts 4 mm/frame, feet lift, locks release) | 0.056 ms | **4.52 ms** | **18.0 ms** | 0.9 | 7.0e-7 m | **3.57e-2 → 4.00e-3 m** |
+| planted-while-drifting (contacts never lift) | 0.055 ms | 18.0 ms | 19.0 ms | 3.7 | **5.93 m** | 5.41 → 6.87 m |
+
+So, against the per-frame budget of 33.3 ms at 30 Hz and 16.7 ms at 60 Hz:
+
+- **The 415 ms figure was a debug artefact.** On the physical fixture the step costs **4.52 ms**
+  at p50 in release — about **90× less**. It fits a 30 Hz budget with room to spare, and fits
+  60 Hz at p50 but **not at p95** (18.0 ms), the spike being the frames where a contact re-plants
+  after a hop and the solve is not already at its answer.
+- **It does not buy "almost nothing".** The ~1e-5 m residual below was measured on a *static*
+  four-frame fixture. On a subject whose root actually moves, the skate reaching the pass is
+  **35.7 mm**, and the step takes it to **4.0 mm** — a 9× reduction, converged (`strict_max`
+  7.0e-7 m) at under one solver iteration a frame.
+- **Lock or no lock makes no difference to either.** The `lock_contacts: false` column was
+  identical to the locked one on all three fixtures, so neither the cost nor the divergence below
+  comes from the locking.
+
+**And a robustness finding.** On the third fixture — all four contacts planted for the whole clip
+while the root translates, i.e. a stuck contact gate — the solve is handed an unreachable task
+(hold the feet 44 cm behind the body) and **diverges**: `strict_max` **5.93 m**, and the reported
+skate gets *worse* rather than better (5.41 → 6.87 m). There is no divergence guard: nothing
+rejects a task set the solver cannot reach, and nothing bounds how far a solve may move the pose.
+The input is unphysical, so this is garbage-in — but a stuck gate is a plausible way to produce
+it, and today the pass would answer with metres of nonsense rather than refusing. Second, the two **penetration checks**, which are
 measurement and not correction: `post` records ground and self-penetration in its report and
 corrects neither, and the self-penetration measure walks every collidable sphere pair of the body
 on every frame (`PHY-1`'s 1263 pairs for the canonical rig) for a number no session reads.
@@ -262,11 +293,12 @@ between consecutive frames falls from **0.09476 rad to 0.08296 rad**, which is t
 smoothing gain (0.1) doing what it says, and the pop limiter and the limit clamp fire on neither
 fixture — so of the cleanup, only the smoothing is doing anything on the evidence here. The
 contact skate the `DMN-11` row named as "the measurable one" is **not** the residual this pass
-removes in this pipeline, and that is the item's main negative finding: `mocap-rig`'s canonical
-solver locks its own contacts causally, so the worst slide reaching the pass on a planted clip is
-**1.3e-5 m**. The step that would take it out is excluded above for 415 ms a frame; with it
-switched on it does reduce it, which is asserted so the exclusion rests on cost rather than on
-the step not working.
+removes *on a stationary subject*: `mocap-rig`'s canonical solver locks its own contacts causally,
+so the worst slide reaching the pass on a static four-frame planted clip is **1.3e-5 m**. That
+figure is fixture-bound, and `DMN-15` found how much: on a subject whose root moves it is
+**35.7 mm**, which the step reduces to **4.0 mm** (above). With the step switched on it does
+reduce the residual, which is asserted so the exclusion rests on cost rather than on the step not
+working — and the cost it rests on is now a release figure, not the debug one.
 
 **No engine has consumed any of it**, no real device has been probed, and the Live verdict stays
 *undecided* — the pass adds per-frame CPU work to a budget that still has no device figure to
@@ -488,8 +520,9 @@ them:
 - **The post-processing pass is partial, and runs on a pose nothing has physically aligned**
   (`DMN-11`, which has since landed): the Live path now has the temporal cleanup and the
   deformation channels; it does **not** have the IK re-application or the contact locking, which
-  are excluded for a measured 415 ms a frame, and there is no physics alignment for any of it to
-  follow — *The post-processing pass* above.
+  are excluded for a cost now measured at **4.52 ms a frame** in release (`DMN-15`; the 415 ms
+  that originally excluded them was a debug figure), and there is no physics alignment for any of
+  it to follow — *The post-processing pass* above.
 - **No client has read a rig description**, session-named or not: the Blender addon still carries
   its own mirror of the joint grouping (`ADD-2`).
 - **No engine has consumed the feed.** No engine has been chosen, there is no engine-side plugin,
@@ -498,8 +531,10 @@ them:
   *unmeasured* rather than zero.
 - **The Live verdict stays *undecided*.** There is no device figure to measure the budget
   against, and nothing here changes that — `DMN-11` added per-frame work to a budget that has
-  nothing to be checked against, and the one per-frame figure it does carry (415 ms for the step
-  it excluded) is a debug-build measurement on this machine, not a budget verdict.
+  nothing to be checked against. The one per-frame figure it does carry is now a release
+  measurement (`DMN-15`: 4.52 ms p50, 18.0 ms p95 for the step it excluded) rather than the debug
+  415 ms, but a CPU figure on this machine is still not a budget verdict while the GPU side is
+  unmeasured.
 
 ## Verification
 - **Causality gate** (`causality` module, `tests/causality.rs`): the check [modes](../../docs/modes.md) requires of every Live model — perturb frame *t + k* and the output at *t* must not change for *k >* the declared lookahead. It is a reusable harness over `pipeline::Stages`, not a test of one model: a future Live model is covered by pointing `DaemonConfig::stages` at its factory. Outputs are matched by the frame they claim to describe, so added latency is not mistaken for lookahead, and the default tolerance is exactly zero because causality implies identical output, not merely close output. Today's Live path — the default stages, which are `PostMapper` over `StyledMapper` over `CanonicalMapper` over `LiveSolver` — holds at tolerance zero, with one and with several tracks per frame, at `s = 0` and at `s = 1` with squash/stretch, and with a camera named. The post-processing pass (`DMN-11`) is inside every one of those configurations — it is part of `default_stages`, and `camera_staged`, the one hand-built factory in the matrix, carries it too so the matrix gates the shipped path rather than a post-free copy of it — and `src/stages.rs` adds a run over a clip that **plants contacts**, so the contact locks and the IK re-solve are gated rather than left inert (`tests/causality.rs`'s random poses never touch the ground and produce no contacts at all). Every configuration compares a non-zero number of outputs (126 comparisons at lookahead 0 and 110 at lookahead 2, over 30 outputs each, for each of the **four** factories — default, camera-staged, retargeting onto a daemon-configured character, and retargeting onto the character the *session itself* named (`DMN-12`) — at each of the three styles: **twelve** configurations per lookahead, a count the test now asserts so that a factory or a style dropped from the matrix fails rather than quietly narrowing the gate), which the gate asserts rather than trusts. The engine feed is **inside** the harness rather than beside it: the resampler is a stage, so the same run checks its samples.
@@ -637,8 +672,9 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
 | `DMN-6` | **No client-supplied render camera reaches a session from the shipped client.** The daemon half landed (`DMN-14`: it prefers `Style::view`'s geometry over the calibration lookup), so what remains is the *client* sending geometry — the addon still sends a scene camera's name only, which no capture calibration holds. The camera the staging operator is *meant* for is the client's scene camera (Blender's active camera), which is in no calibration, so a session told only its *name* still abstains — correctly, and inertly. | The addon converts its camera pointer's position, look-at and lens into `Style::view` and sends it (`ADD-2`). The protocol addition this row proposed, `CORE-6`, is in, and so is the daemon side: geometry **alongside** the name in `Style` — `Option<CameraView { position: Vec3, target: Vec3, focal_length_mm: f32, sensor_width_mm: f32 }>`, `#[serde(default)]`, in mocap-core conventions (Y-up, metres), the client converting from its own axes. One optional field rather than a camera-registry command: no new daemon state, no lifetime or invalidation question, and the style pass stays a pure function of the `Style` message. The daemon side was one change at `camera::CameraTable::resolve`'s call site — prefer the message's geometry, fall back to the calibration — and is done; until the addon sends what its camera pointer already knows, nothing in the product stages. | `ADD-2` | P3 |
-| `DMN-15` | **The IK re-apply is excluded from Live on a debug-build cost figure.** `DMN-11` measured step 1 of post-processing (re-lock plus a strict `WholeBody` solve) at **415 ms/frame** against 1.2 ms for the whole rest of the mapper, and leaving it in collapsed Live back-pressure to **zero** engine samples. So it is excluded — but 415 ms is a *debug* figure on a machine with no GPU and no reference hardware, and the step is what [modes](../../docs/modes.md) asks for. Its absence is also nearly free today only because `mocap-rig`'s canonical solver already pins contacts causally (1.3e-5 m of skate reaches the pass); that stops being true once a trained policy's output goes through it. | The figure is re-measured in a **release** build on the reference machine (`DEC-11`), and Live either affords the step or this SPEC records the measured reason it cannot — with the note that the decision must be revisited when physics alignment lands, since the skate the step exists to remove is currently removed upstream. | `DMN-11`, `DEC-11` | P4 |
+| `DMN-15` | **Whether Live takes the IK re-apply, now that the cost figure is real.** The re-measurement is done (`post_cost_of_the_ik_re_apply`, and *The post-processing pass* above): **4.52 ms/frame p50, 18.0 ms p95** in release on the physical fixture, not 415 ms, and the step removes **35.7 mm → 4.0 mm** of skate on a moving subject rather than the ~1e-5 m a static fixture suggested. So the two numbers the exclusion rested on are both gone. What is left is the decision: it fits 30 Hz at p95 and 60 Hz only at p50, and `a_live_session_records_an_engine_clip` collapsed to zero engine samples with the step on — in a **debug** build, which is the same mistake and has not been re-run. | The back-pressure test is re-run in release with `session_post_options` carrying the step, and Live either takes it (with the p95 overrun at 60 Hz stated) or this SPEC records the measured reason it cannot; revisited again when physics alignment lands. | `DMN-11`, `DEC-11` | P3 |
 | `DMN-16` | **An undecodable command closes the connection instead of refusing it.** `ADD-7` found this by running a real client: a `StreamKind` in the wrong case (`"poses"` for `"Poses"`) drops the connection mid-request. The daemon survives and other connections are unaffected, but the client gets no `Refused`, no `RefusalKind` and no reason — which is exactly the diagnosis problem `CORE-1` existed to end, reappearing one layer down. A hand-written client (the addon's codec is hand-written) will hit this on any spelling mistake. | A message that fails to decode is answered with `Refused` carrying a kind and the decode error, and the connection survives; a test drives it from a real client with a deliberately misspelled variant. Note the length-prefixed framing already makes recovery possible — the bytes of the bad message are skippable (`CORE-7` asserts exactly that for an unknown *event*). | `ADD-7`, `CORE-1` | P3 |
+| `DMN-17` | **A diverging IK re-apply answers with metres of nonsense.** Found by `DMN-15`: given contacts that never lift while the root translates (a stuck contact gate), `post`'s step 1 is handed an unreachable task and diverges — `strict_max` **5.93 m**, and the reported skate gets *worse* (5.41 → 6.87 m). Nothing rejects a task set the solver cannot reach and nothing bounds how far a solve may move the pose, so the pass reports a number no consumer could tell from a real one. | A solve whose `strict_max` exceeds a declared bound leaves the pose as it found it and says so in the report, asserted on the planted-while-drifting fixture; the shipped Live path is unchanged at tolerance zero. | — | P3 |
 | `DMN-3` | **The process model and runtime decided.** One process versus separate extraction and mapper processes, and threads versus an async runtime, are both still open while the implementation has already chosen. | Recorded as decided (recommendation: one process, threads plus bounded channels, matching what landed), with the condition that would reopen it — the shared GPU submission queue. | DEC-9 | P3 |
 | — | **Remote daemon support** and its security implications. | Out of scope until asked for; non-loopback addresses stay refused. | decision | P4 |
 

@@ -1774,4 +1774,150 @@ mod tests {
         broken.drop.push("forearm_l".into());
         assert!(session_rig(&with_target(Some(broken)), &rig).is_err());
     }
+
+    /// `DMN-15`: the cost figure the IK re-apply is excluded on, re-measured.
+    ///
+    /// `DMN-11` measured one `solver::WholeBody` solve per contact-carrying frame at 415 ms in a
+    /// **debug** build, and that figure is what excludes the step from Live. A debug figure cannot
+    /// decide a per-frame budget, so this measures in one process and prints the build it ran in,
+    /// so the number can never again be read without knowing which build produced it.
+    ///
+    /// Two fixtures, because the cost depends on whether the solve is *reachable*. Both plant all
+    /// four contacts for the whole clip, which is what makes the step run on every frame:
+    ///
+    /// - **standing**: the root does not move, so the locks stay where the feet are and the tasks
+    ///   are satisfied at the warm start. This is the honest per-frame cost of the step.
+    /// - **walking-off-its-locks**: the root translates 4 mm a frame while no contact ever lifts,
+    ///   so `relock` holds the feet at frame 0 and the task becomes unreachable. This is not a
+    ///   cost case but a divergence case, and it is measured here so the two are not confused.
+    ///
+    /// Ignored because it is a measurement, not an assertion: run it as
+    /// `cargo test --release -p mocap-daemon -- --ignored --nocapture post_cost`.
+    #[test]
+    #[ignore = "measurement; run with --release --ignored --nocapture"]
+    fn post_cost_of_the_ik_re_apply() {
+        use std::time::Instant;
+
+        fn stats(mut v: Vec<f64>) -> (f64, f64, f64) {
+            v.sort_by(|a, b| a.partial_cmp(b).expect("no NaN in a duration"));
+            let mean = v.iter().sum::<f64>() / v.len() as f64;
+            (v[v.len() / 2], v[(v.len() * 95) / 100], mean)
+        }
+
+        const WARMUP: usize = 10;
+        const FRAMES: u64 = 110;
+
+        let rig = Rig::canonical();
+        let hot = Style {
+            s: 1.0,
+            ..Style::default()
+        };
+
+        // The same clip as `planted_clip`, with the per-frame root translation as a parameter and
+        // an optional hop: `lift` metres of root height on a 20-frame cycle, which carries the
+        // feet above `mocap_core::pose::CONTACT_RELEASE_HEIGHT` so the locks actually release.
+        let clip = |drift: f32, lift: f32| -> Vec<Frame> {
+            let rest = rest_pose(&rig);
+            (0..FRAMES)
+                .map(|i| {
+                    let mut p = rest.clone();
+                    p.root_position[0] += drift * i as f32;
+                    if lift > 0.0 {
+                        let phase = (i % 20) as f32 / 20.0;
+                        p.root_position[1] += lift * (std::f32::consts::TAU * phase).sin().max(0.0);
+                    }
+                    let mut f = Frame::new("cost", i, i as f64 / 30.0);
+                    let mut subject = mocap_core::stream::Subject::new(1);
+                    subject.body = Some(observe(&rig, &p, true));
+                    f.subjects.push(subject);
+                    f
+                })
+                .collect()
+        };
+
+        struct Run {
+            p50: f64,
+            p95: f64,
+            mean: f64,
+            iterations: f64,
+            strict_max: f32,
+            skate_before: f32,
+            skate: f32,
+        }
+
+        let measure = |frames: &[Frame], opts: PostOptions| -> Run {
+            let mut m =
+                PostMapper::with_options(CanonicalMapper::new(rig.clone()), rig.clone(), opts);
+            let mut per_frame = Vec::with_capacity(frames.len());
+            let (mut iters, mut strict, mut before, mut after) = (0usize, 0.0f32, 0.0f32, 0.0f32);
+            for (i, f) in frames.iter().enumerate() {
+                let t = Instant::now();
+                let out = m.map(f, &hot);
+                let dt = t.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(out.len(), 1, "one subject per frame");
+                if i >= WARMUP {
+                    per_frame.push(dt);
+                }
+                let r = m.report(1).expect("the track has been processed");
+                iters += r.solve.iterations;
+                strict = strict.max(r.solve.strict_max);
+                before = before.max(r.skate_before);
+                after = after.max(r.skate);
+            }
+            let (p50, p95, mean) = stats(per_frame);
+            Run {
+                p50,
+                p95,
+                mean,
+                iterations: iters as f64 / frames.len() as f64,
+                strict_max: strict,
+                skate_before: before,
+                skate: after,
+            }
+        };
+
+        let shipped = session_post_options(Mode::Live);
+        assert!(!shipped.reapply_ik, "the shipped Live profile excludes it");
+        let with_step = PostOptions {
+            reapply_ik: true,
+            lock_contacts: true,
+            ..shipped.clone()
+        };
+        // The step without the lock: the contacts stay the solver's own, so the task is always
+        // reachable and the cost is the solve's alone.
+        let unlocked = PostOptions {
+            lock_contacts: false,
+            ..with_step.clone()
+        };
+
+        let build = if cfg!(debug_assertions) {
+            "debug (debug_assertions on)"
+        } else {
+            "release (debug_assertions off)"
+        };
+        println!("DMN-15 post-pass cost, {build}");
+        println!(
+            "  {} frames measured after {WARMUP} warm-up; budget 33.333 ms at 30 Hz, 16.667 ms at 60 Hz",
+            FRAMES as usize - WARMUP
+        );
+        for (name, drift, lift) in [
+            ("standing", 0.0, 0.0),
+            ("walking-off-its-locks", 0.004, 0.0),
+            ("hopping (locks release)", 0.004, 0.12),
+        ] {
+            let frames = clip(drift, lift);
+            println!("  fixture {name} (root drift {drift} m/frame, hop {lift} m):");
+            for (what, opts) in [
+                ("shipped (step off)", shipped.clone()),
+                ("step on, locked", with_step.clone()),
+                ("step on, unlocked", unlocked.clone()),
+            ] {
+                let r = measure(&frames, opts);
+                println!(
+                    "    {what:<18} p50 {:8.3} ms  p95 {:8.3} ms  mean {:8.3} ms  iters/frame {:6.1}  strict_max {:9.3e} m  skate {:9.3e} -> {:9.3e} m",
+                    r.p50, r.p95, r.mean, r.iterations, r.strict_max, r.skate_before, r.skate
+                );
+            }
+        }
+    }
 }

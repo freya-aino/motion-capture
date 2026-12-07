@@ -19,6 +19,7 @@ asserted by a test and its owning SPEC has been updated.
 
 | Item | Phase | What it established | Measured |
 | --- | --- | --- | --- |
+| `DMN-15` (measurement) | P3 | The release re-measurement of the IK re-apply, with a fixture split that separates cost from divergence: standing, hopping (feet lift so the locks release) and planted-while-drifting. The measurement ships `#[ignore]`d and **prints the build it ran in**, so the figure cannot be read again without knowing which build produced it | **Both numbers the exclusion rested on were wrong.** Cost **4.52 ms p50 / 18.0 ms p95** in release, not 415 ms debug (~90×) — fits 30 Hz at p95, 60 Hz only at p50. And it is not buying nothing: skate **35.7 mm → 4.0 mm** on a moving subject, converged at `strict_max` 7.0e-7 m and 0.9 iterations a frame; the ~1e-5 m residual was a static four-frame fixture. `lock_contacts` changed neither figure. Found on the way: with contacts that never lift the solve **diverges** (`strict_max` 5.93 m, skate 5.41 → 6.87 m) with no divergence guard — now `DMN-17` |
 | `CORE-3` | P1 | One contact hysteresis band in `mocap-core`, with a compile-time assertion that it cannot be inverted | enter 3 cm / release 6 cm; D5 *decided*, not yet fixed — `RIG-3` wires the only consumer |
 | `VIS-3` | P1 | `kind = position\|rotation` on the noise profile, unit validated against the kind, `bias` as a rotation vector in radians | `format_version` stays 1: an older reader fails closed on `units = "radians"` |
 | `PHY-3` | P1 | `metrics::self_penetration` promoted beside the body it measures | agrees with `mocap-retarget`'s copy to 1.5e-8 over its own fixture (1265 pairs, 0.13576 m); in-limit sweep 0.134 m on the shipped body |
@@ -469,7 +470,7 @@ is this document's.
 | `STY-6` | Two camera seams, one dead (`StyleParams::camera` is read by nobody) | [`mocap-style`](../crates/mocap-style/SPEC.md) | `DMN-6` | P3 |
 | `DMN-8` | No session can retarget onto a character; `RetargetStage` is in no shipped factory | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `DMN-7` | P3 |
 | `DMN-14` | Nothing reads `Style::view`, so a client sending camera geometry is still abstained on | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `CORE-6`, `STY-6` | P3 |
-| `DMN-15` | Re-measure the IK re-apply (415 ms/frame debug) in release on the reference machine | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `DMN-11`, `DEC-11` | P4 |
+| `DMN-15` | Decide whether Live takes the IK re-apply, now re-measured at 4.52 ms p50 in release | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `DMN-11`, `DEC-11` | P4 |
 | `DMN-12` | Resolve a session-supplied target character; refusal carries the conformance report | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `CORE-10` | P3 |
 | `DMN-13` | Answer `DescribeRig` from the session rig and advertise the capability | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `CORE-8` | P3 |
 | `RET-10` | Call `Rig::reindex` in `target::build` and delete the stale-index workarounds it made unnecessary | [`mocap-retarget`](../crates/mocap-retarget/SPEC.md) | `RIG-9` | P3 |
