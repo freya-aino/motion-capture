@@ -31,10 +31,11 @@ A large amount of work has landed, and almost none of it is *validated*. The sec
 say per milestone which exit criteria are met and which are not, and why. Per-component test
 counts and blockers are in [status](status.md).
 
-Three blockers account for nearly every unmet criterion: **no datasets** (pending in S3, and
-`mocap-data` has no `S3Store`), **no usable GPU** (Intel integrated graphics with no Vulkan
-ICD, so `wgpu` cannot be instantiated at all) and **no dynamics solver** (`rapier3d` returns
-HTTP 403 from crates.io).
+Three blockers account for nearly every unmet criterion: **no datasets** (pending in S3; `mocap-data` has an
+`S3Store` whose transport and request signing are unimplemented seams, `DATA-6`), **no usable GPU** (Intel integrated graphics with no Vulkan
+ICD, so `wgpu` cannot be instantiated at all) and **no dynamics solver** (the Rapier backend is
+unwritten, `PHY-4`; `rapier3d` itself resolves, so this one waits on a dependency go-ahead rather
+than on the network).
 
 ### M0 — done
 Workspace, `legacy/`, crate skeletons, config system, and CI running fmt, clippy, tests,
@@ -182,7 +183,7 @@ Rapier-based pipeline working end to end, which it cannot yet be.
 | GPU articulated-body simulator effort | Schedule | Gated after a working pipeline; Rapier remains the reference |
 | Style generalisation and data scarcity | Weak stylisation | Procedural baseline first; keep `s = 0` guarantee |
 | Licences (AGPL snippets, research-only datasets/mocap) | Legal | Audit in M0/M1, record in 09 |
-| **Dependency availability**: `rapier3d` cannot be fetched (HTTP 403), so the reference dynamics solver does not exist | M4's exit criteria and every physics claim are unreachable; `KinematicBackend` is a behavioural stand-in only | The `rapier` feature is declared and empty with its acceptance tests written down in [mocap-physics](../crates/mocap-physics/SPEC.md); vendor or mirror the crate, or bring the GPU sim forward |
+| **No reference dynamics solver**: the Rapier backend is unwritten (`PHY-4`) | M4's exit criteria and every physics claim are unreachable; `KinematicBackend` is a behavioural stand-in only | The `rapier` feature is declared and empty with its acceptance tests written down in [mocap-physics](../crates/mocap-physics/SPEC.md). This was recorded as a **dependency-availability** risk on the grounds that `rapier3d` returns HTTP 403, and that was wrong: `cargo add --dry-run` resolves `rapier3d v0.36.1`, and only crates.io's web API refuses unknown user agents. No vendoring or mirror is needed — it waits on a go-ahead to add the dependency, then on writing the backend |
 | **No reference machine and no GPU driver** | The 20 % budget cannot be measured, so Live is permanently *undecided* rather than passing | `mocap bench` reports unmeasured figures as unmeasured; confirm the reference machine (open question in [modes](modes.md)) |
 | **Implemented-but-unvalidated code accumulating upstream of real data** | The first real dataset or solver may invalidate assumptions in several crates at once | Keep every spec's claim scoped to what was actually measured; prefer fixtures that record a defect over tests that assume correctness |
 

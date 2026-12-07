@@ -1,6 +1,6 @@
 # 09 Open Questions
 
-Status: draft · Owner: freya · Last revised: 2026-12-06
+Status: draft · Owner: freya · Last revised: 2026-12-07
 
 Consolidated list; each item links to the spec that owns it. Move answers into the owning spec and delete from here.
 
@@ -110,8 +110,8 @@ Moved here rather than deleted, because other specs refer to them.
   claiming int8 means an int8 payload or no file. `mocap-train` needed **nothing** but one
   visibility change — the envelope already expressed all of it. Residual, which is not the
   defect: a Live artefact is now *produced and valid* but has still **never been executed**
-  outside this workspace's CPU backend, and int8 is weight-only (activation quantisation remains
-  as `BURN-1`'s row). ([mocap-cli](../crates/mocap-cli/SPEC.md), [mocap-burn](../crates/mocap-burn/SPEC.md))
+  outside this workspace's CPU backend, and the int8 artefact the exporter writes is weight-only
+  (the calibration pass `BURN-1` asked for exists; wiring it into `mocap export` is `BURN-8`). ([mocap-cli](../crates/mocap-cli/SPEC.md), [mocap-burn](../crates/mocap-burn/SPEC.md))
 - **D7 — the exported `.glb` declared an unreferenced skin** — **fixed** (`IO-2`) by binding it,
   and the defect's framing was wrong in an important way: the skin was **not dead weight**. Deleting
   it was measured, by hand, in Blender 5.2.2 — without a skin there is no armature to build, so the
