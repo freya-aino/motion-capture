@@ -8,6 +8,7 @@
 //! about lying on the floor.
 
 use crate::clips::Clip;
+use crate::obs::Support;
 use crate::reward::rotation_error;
 use mocap_core::math::{Quat, distance, scale};
 use mocap_physics::{Body, BodyState, FallOptions, fallen};
@@ -56,6 +57,12 @@ pub struct Termination {
     pub max_root_error: f32,
     /// Control steps an episode may run for.
     pub max_steps: usize,
+    /// Whether a reference frame that plants something other than a foot suspends the fall
+    /// criterion for that step (`RL-9`; see [`terminated`]). On by default, because a sit and
+    /// a crawl are otherwise untrainable; off reproduces the behaviour from before `RL-9`
+    /// exactly, for a caller who wants the root criteria applied to every frame whatever the
+    /// reference is doing.
+    pub ground_suspends_fall: bool,
 }
 
 impl Default for Termination {
@@ -67,29 +74,72 @@ impl Default for Termination {
             max_rotation_error: 1.0,
             max_root_error: 0.6,
             max_steps: 300,
+            ground_suspends_fall: true,
+        }
+    }
+}
+
+/// The reference an episode is judged against on one step: the pose, and what the reference
+/// frame says is holding the body up.
+///
+/// The support travels with the pose rather than beside it because the two are one statement
+/// about one frame, and because a caller that has no reference pose has no support claim
+/// either — which is exactly the case in which [`terminated`] applies the fall criterion
+/// unconditionally.
+#[derive(Clone, Copy, Debug)]
+pub struct Reference<'a> {
+    pub pose: &'a mocap_core::pose::Pose,
+    pub support: Support,
+}
+
+impl<'a> Reference<'a> {
+    pub fn new(pose: &'a mocap_core::pose::Pose, support: Support) -> Reference<'a> {
+        Reference { pose, support }
+    }
+
+    /// A reference whose own contact set is the feet: every frame of every clip in
+    /// [`crate::clips`] except `jump`'s and `run`'s flight phases, which are
+    /// [`Support::Flight`], and `sit`, which is [`Support::Grounded`].
+    pub fn on_feet(pose: &'a mocap_core::pose::Pose) -> Reference<'a> {
+        Reference {
+            pose,
+            support: Support::Feet,
         }
     }
 }
 
 /// Should the episode end after this step?
 ///
-/// `target` is the reference pose for the current frame, or `None` when the episode is not
-/// tracking anything, in which case only the fall and the step budget apply. `step` counts
+/// `reference` is the frame the body is being judged against, or `None` when the episode is
+/// not tracking anything, in which case only the fall and the step budget apply. `step` counts
 /// control steps already taken.
+///
+/// **A reference that is itself on the ground suspends the fall criterion** (`RL-9`). Both of
+/// [`FallOptions`]' tests are about the root — below a fraction of its rest height, or tilted
+/// past an angle — and on a sit or a crawl the reference *is* a low or a pitched root: a sit's
+/// pelvis is on the floor and a crawl's root is pitched about a right angle, so `fallen` would
+/// answer yes on every frame of a perfect track and the episode would end before it began.
+/// When the reference plants something that is not a foot ([`Support::Grounded`]) the two
+/// criteria cannot tell the reference from a collapse, so they are not consulted and the
+/// episode ends on tracking error instead — which still fires, because a body that has
+/// collapsed away from a sit has lost the sit's rotations and root. On every other reference,
+/// including a flight phase, nothing about the criterion changed.
 pub fn terminated(
     body: &Body,
     state: &BodyState,
-    target: Option<&mocap_core::pose::Pose>,
+    reference: Option<Reference>,
     step: usize,
     t: &Termination,
 ) -> Option<TerminationReason> {
     if !state.is_finite() {
         return Some(TerminationReason::NotFinite);
     }
-    if fallen(body, state, &t.fall) {
+    let grounded_on_purpose =
+        reference.is_some_and(|r| r.support == Support::Grounded) && t.ground_suspends_fall;
+    if !grounded_on_purpose && fallen(body, state, &t.fall) {
         return Some(TerminationReason::Fall);
     }
-    if let Some(p) = target {
+    if let Some(p) = reference.map(|r| r.pose) {
         if distance(state.root.translation, p.root_position) > t.max_root_error {
             return Some(TerminationReason::TrackingError);
         }
@@ -179,7 +229,10 @@ mod tests {
         let t = Termination::default();
         let pose = grounded_rest(&body);
         let state = BodyState::from_pose(&body, &pose);
-        assert_eq!(terminated(&body, &state, Some(&pose), 0, &t), None);
+        assert_eq!(
+            terminated(&body, &state, Some(Reference::on_feet(&pose)), 0, &t),
+            None
+        );
         assert_eq!(terminated(&body, &state, None, 0, &t), None);
     }
 
@@ -193,7 +246,7 @@ mod tests {
         state.root.translation[1] = rest * (t.fall.min_root_height - 0.1);
         pose.root_position = state.root.translation;
         assert_eq!(
-            terminated(&body, &state, Some(&pose), 0, &t),
+            terminated(&body, &state, Some(Reference::on_feet(&pose)), 0, &t),
             Some(TerminationReason::Fall)
         );
     }
@@ -208,7 +261,7 @@ mod tests {
             Quat::from_rotation_vector([t.fall.max_tilt + 0.3, 0.0, 0.0]) * state.root.rotation;
         state.set_root_world(&body, world);
         assert_eq!(
-            terminated(&body, &state, Some(&pose), 0, &t),
+            terminated(&body, &state, Some(Reference::on_feet(&pose)), 0, &t),
             Some(TerminationReason::Fall)
         );
     }
@@ -221,7 +274,7 @@ mod tests {
         let mut state = BodyState::from_pose(&body, &pose);
         state.root.translation[0] += t.max_root_error + 0.1;
         assert_eq!(
-            terminated(&body, &state, Some(&pose), 0, &t),
+            terminated(&body, &state, Some(Reference::on_feet(&pose)), 0, &t),
             Some(TerminationReason::TrackingError)
         );
         // With nothing to track, the same state is fine.
@@ -236,7 +289,7 @@ mod tests {
         let mut state = BodyState::from_pose(&body, &pose);
         state.root_velocity[0] = f32::NAN;
         assert_eq!(
-            terminated(&body, &state, Some(&pose), 0, &t),
+            terminated(&body, &state, Some(Reference::on_feet(&pose)), 0, &t),
             Some(TerminationReason::NotFinite)
         );
     }
@@ -250,9 +303,12 @@ mod tests {
         };
         let pose = grounded_rest(&body);
         let state = BodyState::from_pose(&body, &pose);
-        assert_eq!(terminated(&body, &state, Some(&pose), 4, &t), None);
         assert_eq!(
-            terminated(&body, &state, Some(&pose), 5, &t),
+            terminated(&body, &state, Some(Reference::on_feet(&pose)), 4, &t),
+            None
+        );
+        assert_eq!(
+            terminated(&body, &state, Some(Reference::on_feet(&pose)), 5, &t),
             Some(TerminationReason::TimeLimit)
         );
         assert!(!TerminationReason::TimeLimit.is_failure());
@@ -328,6 +384,96 @@ mod tests {
         assert!(s.joint_velocity.iter().all(|v| *v == [0.0; 3]));
     }
 
+    /// `RL-9`'s substantive half: a reference that is **itself** on the ground is not a fall,
+    /// and the guard is what makes the difference rather than a loosened [`FallOptions`].
+    ///
+    /// Measured on the canonical body. A sit's root sits at **0.0771** of its rest height,
+    /// against the 0.5 `FallOptions::min_root_height` allows, so `fallen` answers yes on a
+    /// perfect track of it; a crawl's root is tilted **1.5708 rad**, against the 1.2 rad
+    /// `max_tilt` allows, so it answers yes on that too. Both are then refused as terminations
+    /// only because the reference says the body is supposed to be down there.
+    #[test]
+    fn a_reference_that_is_itself_on_the_ground_is_not_a_fall() {
+        let body = Body::canonical();
+        let t = Termination::default();
+        let sit = crate::clips::sit(&body, 1, crate::clips::MIN_SIT_FLEXION);
+        let crawl = crate::clips::fixtures::crawling(&body);
+
+        for (name, pose) in [("sit", sit.pose(0).clone()), ("crawl", crawl)] {
+            let state = BodyState::from_pose(&body, &pose);
+            // `fallen` says yes: the criteria are about the root, and the reference's root is
+            // where a fallen one would be.
+            assert!(
+                mocap_physics::fallen(&body, &state, &t.fall),
+                "{name}: nothing to guard against"
+            );
+            // With the reference's own support, it is not a termination at all.
+            assert_eq!(
+                terminated(
+                    &body,
+                    &state,
+                    Some(Reference::new(&pose, Support::Grounded)),
+                    0,
+                    &t
+                ),
+                None,
+                "{name}"
+            );
+            // The guard is the support and nothing else: claim the same frame plants only
+            // feet, and the same state is a fall again.
+            assert_eq!(
+                terminated(&body, &state, Some(Reference::on_feet(&pose)), 0, &t),
+                Some(TerminationReason::Fall),
+                "{name}"
+            );
+            // And the flag turns the whole thing off, reproducing the behaviour from before.
+            let strict = Termination {
+                ground_suspends_fall: false,
+                ..t
+            };
+            assert_eq!(
+                terminated(
+                    &body,
+                    &state,
+                    Some(Reference::new(&pose, Support::Grounded)),
+                    0,
+                    &strict
+                ),
+                Some(TerminationReason::Fall),
+                "{name}"
+            );
+        }
+
+        // What still ends the episode on a grounded reference: losing the reference. A body
+        // standing up out of the sit is 0.83 m from the sit's root, well past `max_root_error`.
+        let standing = crate::clips::grounded_rest(&body);
+        let up = BodyState::from_pose(&body, &standing);
+        assert_eq!(
+            terminated(
+                &body,
+                &up,
+                Some(Reference::new(sit.pose(0), Support::Grounded)),
+                0,
+                &t
+            ),
+            Some(TerminationReason::TrackingError)
+        );
+        // A flight phase is not a grounded reference, so nothing about it changed.
+        let mut fallen_pose = standing.clone();
+        fallen_pose.root_position[1] *= 0.2;
+        let down = BodyState::from_pose(&body, &fallen_pose);
+        assert_eq!(
+            terminated(
+                &body,
+                &down,
+                Some(Reference::new(&standing, Support::Flight)),
+                0,
+                &t
+            ),
+            Some(TerminationReason::Fall)
+        );
+    }
+
     #[test]
     fn terminating_on_a_pose_the_body_does_not_hold_is_a_tracking_error() {
         let body = Body::canonical();
@@ -339,7 +485,7 @@ mod tests {
         }
         let state = BodyState::from_pose(&body, &pose);
         assert_eq!(
-            terminated(&body, &state, Some(&away), 0, &t),
+            terminated(&body, &state, Some(Reference::on_feet(&away)), 0, &t),
             Some(TerminationReason::TrackingError)
         );
     }

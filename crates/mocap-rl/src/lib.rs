@@ -64,6 +64,25 @@ pub enum RlError {
         "this checkpoint was trained on body {want:#018x}, but the body in hand is {got:#018x}"
     )]
     BodyMismatch { want: u64, got: u64 },
+    /// The observation layout's half of [`BodyMismatch`](RlError::BodyMismatch): the body is
+    /// the right one and the layout is not. `want` is `0` for a checkpoint written before the
+    /// layout was hashed at all, which is every checkpoint that predates `RL-9`'s contact
+    /// slots; the message says so, because a reader given one cannot tell which layout it was
+    /// written against and must not guess.
+    #[error(
+        "this checkpoint {}, but the layout in hand is {got:#018x} (obs schema {}). The \
+         observation is frozen because a policy is a function of it, so a policy cannot be \
+         loaded across a change to it: retrain it.",
+        if *want == 0 {
+            "carries no observation-layout hash, so it predates the observation-layout hash \
+             being recorded at all and was written against the four-slot contact block RL-9 \
+             replaced".to_string()
+        } else {
+            format!("was trained against observation layout {want:#018x}")
+        },
+        obs::OBS_SCHEMA
+    )]
+    ObsLayoutMismatch { want: u64, got: u64 },
     #[error("checkpoint: {0}")]
     Checkpoint(String),
     #[error("physics: {0}")]

@@ -9,6 +9,14 @@
 //! skeleton's proportions, the segment masses and the actuator gains; replaying one on a
 //! different body produces motion that looks like a bug in the policy and is not.
 //!
+//! It carries a **second** hash for the same reason: [`crate::obs::ObsLayout::schema_hash`],
+//! the observation layout's own meaning (`RL-9`). The body hash cannot speak for it — the
+//! observation belongs to this crate, and nothing about it reaches the body description — and
+//! the widths below cannot either, because a reordered contact block or a block that starts
+//! carrying something else is the same width and a different observation. A checkpoint written
+//! before the hash existed carries `0`, which is refused with a message of its own rather than
+//! read as "no change".
+//!
 //! **This loop has never trained anything worth keeping.** There is no mocap corpus here and
 //! no usable GPU, so what it can be run on is the procedural clips of [`crate::clips`]. The
 //! tests below assert that the mean tracking error *decreases* — on a `walk`, which is a
@@ -160,6 +168,7 @@ impl<B: PhysicsBackend> Trainer<B> {
         let header = CheckpointHeader {
             version: CHECKPOINT_VERSION,
             desc_hash: self.env.backend().body().desc_hash,
+            obs_schema: self.env.obs_layout().schema_hash(),
             obs_dim: self.env.obs_dim(),
             action_dim: self.env.action_dim(),
             iterations: self.iterations,
@@ -174,7 +183,9 @@ impl<B: PhysicsBackend> Trainer<B> {
     /// Restores what [`save`](Self::save) wrote.
     ///
     /// Fails with [`RlError::BodyMismatch`] when the checkpoint was trained on a different
-    /// body, and with [`RlError::Width`] when the observation or action layout has changed.
+    /// body, with [`RlError::ObsLayoutMismatch`] when it was trained against a different
+    /// observation layout — including an unhashed one, which is any checkpoint older than
+    /// `RL-9` — and with [`RlError::Width`] when a width disagrees.
     pub fn load(&mut self, bytes: &[u8]) -> Result<(), RlError> {
         let sections = checkpoint::unpack(bytes, 2)?;
         let header: CheckpointHeader = serde_json::from_slice(sections[0])
@@ -190,6 +201,16 @@ impl<B: PhysicsBackend> Trainer<B> {
             return Err(RlError::BodyMismatch {
                 want: header.desc_hash,
                 got: body,
+            });
+        }
+        // Before the widths, because it is the stronger statement: a layout can change
+        // meaning without changing width, and a reader that reported the width first would
+        // say nothing at all about the layout in that case.
+        let obs_schema = self.env.obs_layout().schema_hash();
+        if header.obs_schema != obs_schema {
+            return Err(RlError::ObsLayoutMismatch {
+                want: header.obs_schema,
+                got: obs_schema,
             });
         }
         if header.obs_dim != self.env.obs_dim() {
@@ -227,6 +248,12 @@ pub struct CheckpointHeader {
     pub version: u32,
     /// [`mocap_physics::Body::desc_hash`] of the body this policy was trained on.
     pub desc_hash: u64,
+    /// [`crate::obs::ObsLayout::schema_hash`] of the observation layout it was trained
+    /// against. `0` — the serde default — means the checkpoint predates the hash and was
+    /// written against the four-slot contact block `RL-9` replaced; [`Trainer::load`] refuses
+    /// it with a message rather than letting the absence read as agreement.
+    #[serde(default)]
+    pub obs_schema: u64,
     pub obs_dim: usize,
     pub action_dim: usize,
     pub iterations: u64,
@@ -297,17 +324,30 @@ mod tests {
         let mut t = on(clip, seed, 256);
         let mut first = 0.0f32;
         let mut last = 0.0f32;
+        let (mut first_reward, mut last_reward) = (0.0f32, 0.0f32);
         for i in 0..30 {
             let m = t.iterate().expect("an iteration");
             assert!(m.rollout.tracking_error_mean.is_finite(), "iteration {i}");
             assert!(m.ppo.policy_loss.is_finite() && m.ppo.value_loss.is_finite());
             if i == 0 {
                 first = m.rollout.tracking_error_mean;
+                first_reward = m.rollout.reward_mean;
             }
             last = m.rollout.tracking_error_mean;
+            last_reward = m.rollout.reward_mean;
         }
         assert_eq!(t.iterations(), 30);
         assert!(first > 0.0, "nothing to improve on: {first}");
+        // Printed rather than asserted: the figures in this module's documentation and in the
+        // SPEC are re-read from here whenever something upstream of the policy's input
+        // changes, which `RL-9`'s wider observation is the second instance of (`PHY-8` was
+        // the first). The assertion is the decrease.
+        println!(
+            "{} at seed {seed}: {first:.4} rad -> {last:.4} rad, {:.1}%; \
+             mean reward {first_reward:.3} -> {last_reward:.3}",
+            t.env.clip().name,
+            100.0 * (last / first - 1.0)
+        );
         (first, last)
     }
 
@@ -492,6 +532,88 @@ mod tests {
             }
             other => panic!("expected a body mismatch, got {other:?}"),
         }
+    }
+
+    /// `RL-9`'s invalidation mechanism, from the side that matters: a checkpoint written
+    /// against the **old** observation layout is refused, with a message that says why.
+    ///
+    /// "Written against the old layout" is not simulated by flipping a bit — the old writer
+    /// did not have the field at all, so the field is *removed* from the header JSON, which is
+    /// byte-for-byte what a pre-`RL-9` `save` produced. The absence reads back as `0` and `0`
+    /// is refused, so the layout change cannot be crossed silently.
+    #[test]
+    fn a_checkpoint_written_under_the_old_observation_layout_is_refused_with_a_message() {
+        let mut t = trainer(5, 16);
+        t.iterate().expect("an iteration");
+        let bytes = t.save().expect("saves");
+        let sections = checkpoint::unpack(&bytes, 2).expect("unpacks");
+        let mut header: serde_json::Value =
+            serde_json::from_slice(sections[0]).expect("a readable header");
+        let hash = t.env.obs_layout().schema_hash();
+        assert_eq!(
+            header["obs_schema"].as_u64(),
+            Some(hash),
+            "a fresh checkpoint records the layout it was trained against"
+        );
+        assert!(
+            header
+                .as_object_mut()
+                .expect("a JSON object")
+                .remove("obs_schema")
+                .is_some(),
+            "there was no field to remove"
+        );
+        let old = checkpoint::pack(&[&serde_json::to_vec(&header).expect("writes"), sections[1]]);
+
+        match t.load(&old) {
+            Err(e @ RlError::ObsLayoutMismatch { want, got }) => {
+                assert_eq!(want, 0, "an absent hash reads as zero");
+                assert_eq!(got, hash);
+                let msg = e.to_string();
+                for part in [
+                    "predates the observation-layout hash",
+                    "four-slot contact block",
+                    "retrain it",
+                    &format!("{hash:#018x}"),
+                ] {
+                    assert!(
+                        msg.contains(part),
+                        "the message does not say {part:?}: {msg}"
+                    );
+                }
+            }
+            other => panic!("expected an observation-layout mismatch, got {other:?}"),
+        }
+    }
+
+    /// And a checkpoint written against *some* other layout, which is the case a future
+    /// change lands in: the hash is there, it disagrees, and the message names both.
+    #[test]
+    fn a_checkpoint_from_another_observation_layout_is_refused_naming_both_hashes() {
+        let mut t = trainer(6, 16);
+        t.iterate().expect("an iteration");
+        let bytes = t.save().expect("saves");
+        let sections = checkpoint::unpack(&bytes, 2).expect("unpacks");
+        let mut header: CheckpointHeader =
+            serde_json::from_slice(sections[0]).expect("a readable header");
+        let mine = t.env.obs_layout().schema_hash();
+        header.obs_schema ^= 0x0bad_5107;
+        let theirs = header.obs_schema;
+        let json = serde_json::to_vec(&header).expect("writes");
+        let foreign = checkpoint::pack(&[&json, sections[1]]);
+
+        match t.load(&foreign) {
+            Err(e @ RlError::ObsLayoutMismatch { want, got }) => {
+                assert_eq!((want, got), (theirs, mine));
+                let msg = e.to_string();
+                assert!(msg.contains(&format!("{theirs:#018x}")), "{msg}");
+                assert!(msg.contains(&format!("{mine:#018x}")), "{msg}");
+            }
+            other => panic!("expected an observation-layout mismatch, got {other:?}"),
+        }
+        // The body hash is untouched, so this is the observation's own refusal and not the
+        // body's wearing a different name.
+        assert_eq!(header.desc_hash, t.env.backend().body().desc_hash);
     }
 
     #[test]

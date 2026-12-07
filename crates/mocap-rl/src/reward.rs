@@ -607,6 +607,81 @@ mod tests {
         assert_eq!(layout.len(), action.len());
     }
 
+    /// `RL-9`: the reward's foot terms on a **sitting** and on a **crawling** pose, which is
+    /// where the four-slot contact block would have gone wrong.
+    ///
+    /// Two halves. The first is that nothing in [`evaluate`] reads a contact flag at all — the
+    /// five tracking terms are pose differences and the three regularisers are action and
+    /// limit differences — so the term the SPEC called a foot term, [`RewardTerms::effector`],
+    /// is the mean world error over [`EFFECTOR_BONES`], the hands, the feet, the toes and the
+    /// head. A sit with its four foot flags clear is therefore charged **nothing** for being
+    /// on the ground: a perfect track of it scores exactly zero on every tracking term, feet
+    /// included, and so does a crawl. The reading that would have gone wrong is the
+    /// *observation's* and the *termination's*, which is where `RL-9` put the fix
+    /// ([`crate::obs::support`], [`crate::episode::terminated`]).
+    ///
+    /// The second half is that the term is live rather than vacuously zero: a standing body
+    /// judged against the sitting target reads **0.8324 m** of effector error and **0.8278 m**
+    /// of root error, so a policy that stood up out of a sit would be charged for it.
+    #[test]
+    fn the_reward_on_a_sitting_and_a_crawling_pose_does_not_read_them_as_flight() {
+        let body = Body::canonical();
+        let w = RewardWeights::default();
+        let style = StyleParams::default();
+        let sit = crate::clips::sit(&body, 1, crate::clips::MIN_SIT_FLEXION);
+        let crawl = crate::clips::fixtures::crawling(&body);
+        let sit_flags = sit.contacts_at(0);
+        let mut crawl_flags = [false; crate::obs::CONTACTS];
+        for name in ["hand_l", "hand_r", "shin_l", "shin_r"] {
+            let i = crate::obs::CONTACT_BONES
+                .iter()
+                .position(|b| *b == name)
+                .expect("a contact slot");
+            crawl_flags[i] = true;
+        }
+
+        for (name, target, flags) in [
+            ("sit", sit.pose(0).clone(), sit_flags),
+            ("crawl", crawl, crawl_flags),
+        ] {
+            // Neither plants a foot, and neither is a flight phase.
+            assert_eq!(&flags[..crate::obs::FOOT_CONTACTS], &[false; 4], "{name}");
+            assert_eq!(
+                crate::obs::support(&flags),
+                crate::obs::Support::Grounded,
+                "{name}"
+            );
+
+            let (state, action) = perfect(&body, &target);
+            let t = evaluate(&input(&body, &state, &target, &action, &[], &style), &w);
+            assert_eq!(t.rotation, 0.0, "{name}");
+            assert_eq!(t.position, 0.0, "{name}");
+            assert_eq!(t.velocity, 0.0, "{name}");
+            assert_eq!(
+                t.effector, 0.0,
+                "{name}: the foot terms charge for the ground"
+            );
+            assert_eq!(t.root, 0.0, "{name}");
+            assert!((t.total(&w, 1.0) - w.max_total()).abs() < 1e-6, "{name}");
+        }
+
+        // And the effector term is live: a standing body against the sitting target.
+        let standing = crate::clips::grounded_rest(&body);
+        let (state, _) = perfect(&body, &standing);
+        let (_, action) = perfect(&body, sit.pose(0));
+        let t = evaluate(&input(&body, &state, sit.pose(0), &action, &[], &style), &w);
+        assert!(
+            (t.effector - 0.8324).abs() < 5e-4,
+            "the effector error reads {}",
+            t.effector
+        );
+        assert!(
+            (t.root - 0.8278).abs() < 5e-4,
+            "the root error reads {}",
+            t.root
+        );
+    }
+
     #[test]
     fn a_non_finite_term_scores_zero_rather_than_poisoning_the_total() {
         let w = RewardWeights::default();

@@ -19,7 +19,7 @@
 use crate::RlError;
 use crate::action::ActionLayout;
 use crate::clips::Clip;
-use crate::episode::{Termination, TerminationReason, reference_state, terminated};
+use crate::episode::{Reference, Termination, TerminationReason, reference_state, terminated};
 use crate::noise::Corruption;
 use crate::obs::{ObsContext, ObsLayout};
 use crate::prior::{MotionPrior, PriorLayout, WindowBuffer};
@@ -461,10 +461,14 @@ impl<B: PhysicsBackend> VecEnv for TrackingEnv<B> {
             let reason = if failure.is_some() {
                 Some(TerminationReason::NotFinite)
             } else {
+                // The reference's own contact set travels with its pose: a frame that plants a
+                // sit's pelvis or a crawl's hands and knees is not a frame on which a low or
+                // a tilted root means the body went down (`RL-9`, `episode::terminated`).
+                let support = crate::obs::support(&self.clip.contacts_at(self.frame[env]));
                 terminated(
                     self.backend.body(),
                     self.backend.state(env),
-                    Some(clean),
+                    Some(Reference::new(clean, support)),
                     self.steps[env],
                     &self.cfg.termination,
                 )
@@ -501,7 +505,6 @@ fn mean(v: &[f32]) -> f32 {
 mod tests {
     use super::*;
     use crate::clips::{grounded_rest, stand};
-    use crate::obs::CONTACTS;
     use mocap_core::math::Quat;
     use mocap_physics::{Body, KinematicBackend};
 
@@ -530,7 +533,7 @@ mod tests {
             // Grounded per frame: the one definition, `mocap_physics::grounding`.
             mocap_physics::grounding::ground(body, f, 0.0);
         }
-        clip.contacts = vec![[true; CONTACTS]; frames];
+        clip.contacts = vec![crate::obs::FEET_PLANTED; frames];
         clip
     }
 
@@ -717,6 +720,71 @@ mod tests {
                 .iter()
                 .all(|r| *r == TerminationReason::TrackingError),
             "this backend cannot produce anything else: {reasons:?}"
+        );
+    }
+
+    /// `RL-9` end to end: the `sit` clip runs in an environment, and would not have.
+    ///
+    /// Its reference root is at 0.0771 of the rest root height, so before the guard every
+    /// single step of it ended as a `Fall` and the clip was untrainable whatever the policy
+    /// did. With the guard an oracle policy runs sixty steps of it with **no** termination,
+    /// and the observation's contact block carries the pelvis and the two shins the clip
+    /// actually rests on. Turning the guard off puts the fall back, which is what makes this a
+    /// test of the guard and not of the clip.
+    #[test]
+    fn a_sit_clip_runs_instead_of_ending_as_a_fall_on_every_step() {
+        let body = Body::canonical();
+        let clip = crate::clips::sit(&body, 30, crate::clips::MIN_SIT_FLEXION);
+        let flags = clip.contacts_at(0);
+        let cfg = TrackingEnvConfig {
+            reference_state_init: false,
+            termination: Termination {
+                max_steps: 1000,
+                ..Termination::default()
+            },
+            ..TrackingEnvConfig::default()
+        };
+        let mut env = env_with(clip.clone(), 1, cfg.clone());
+        env.reset();
+        let layout = env.action_layout();
+        let obs_layout = env.obs_layout();
+        let o = obs_layout.offsets();
+        let mut action = vec![0.0f32; layout.len()];
+        let mut reasons = Vec::new();
+        for _ in 0..60 {
+            let next = env.frame(0) + 1;
+            layout.encode_target(&body, clip.pose(next), &mut action);
+            let out = env.step(&action);
+            if let Some(r) = out.reasons[0] {
+                reasons.push(r);
+            }
+            // The contact block says what the body is resting on, which is the whole of the
+            // layout change: the pelvis and the shins, and no foot.
+            let block = &out.obs[o.contacts..o.contacts + crate::obs::CONTACTS];
+            assert!(
+                block.iter().any(|v| *v > 0.0),
+                "a sit reads as a flight phase: {block:?}"
+            );
+        }
+        assert!(reasons.is_empty(), "the sit ended: {reasons:?}");
+        assert_eq!(crate::obs::support(&flags), crate::obs::Support::Grounded);
+
+        // And without the guard it is a fall on the first step, every time.
+        let strict = TrackingEnvConfig {
+            termination: Termination {
+                ground_suspends_fall: false,
+                ..cfg.termination
+            },
+            ..cfg
+        };
+        let mut env = env_with(clip.clone(), 1, strict);
+        env.reset();
+        let next = env.frame(0) + 1;
+        layout.encode_target(&body, clip.pose(next), &mut action);
+        assert_eq!(
+            env.step(&action).reasons[0],
+            Some(TerminationReason::Fall),
+            "the guard is not what is holding the episode open"
         );
     }
 

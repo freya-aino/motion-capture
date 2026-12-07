@@ -220,6 +220,16 @@ impl Evaluator {
     /// frames (a contact that has just touched down has not slid), and `action` the flat
     /// action that produced `state`.
     ///
+    /// `reference` is the frame the state is judged against — the pose **and** what that
+    /// frame plants, as [`crate::episode::terminated`] takes it, so the two paths cannot come
+    /// to different conclusions about the same clip. The support gates the fall count for the
+    /// reason it gates the termination (`RL-9`): a sit's reference root is on the floor and a
+    /// crawl's is pitched a right angle, so `fallen` answers yes on a perfect track of either
+    /// and a fall rate over such a clip would be a measurement of the clip's name rather than
+    /// of the motion. On a [`Support::Grounded`](crate::obs::Support::Grounded) reference the
+    /// frame is not counted as a fall; on anything else, including a flight phase, nothing
+    /// changed.
+    ///
     /// Returns what it measured about this one frame, which is the per-frame debug view
     /// (`RL-7`): every number in a [`FrameMetrics`] is one this function already computed to
     /// fold into the run's means, and used to discard. A caller that only wants the summary
@@ -230,7 +240,7 @@ impl Evaluator {
         previous: &BodyState,
         state: &BodyState,
         contacts: &[ContactPoint],
-        reference: &Pose,
+        reference: crate::episode::Reference,
         action: &[f32],
     ) -> FrameMetrics {
         self.frames += 1;
@@ -243,6 +253,7 @@ impl Evaluator {
                 .copied()
                 .unwrap_or(Quat::IDENTITY);
             let want = reference
+                .pose
                 .rotations
                 .get(a.joint)
                 .copied()
@@ -250,7 +261,7 @@ impl Evaluator {
             rotation += rotation_error(have, want);
         }
         let tracking_error = rotation / n;
-        let root_drift = distance(state.root.translation, reference.root_position);
+        let root_drift = distance(state.root.translation, reference.pose.root_position);
         self.tracking += tracking_error;
         self.drift += root_drift;
         self.skate = self.skate.max(foot_skate(body, previous, state, contacts));
@@ -264,7 +275,7 @@ impl Evaluator {
             &RewardInput {
                 body,
                 state,
-                target: reference,
+                target: reference.pose,
                 target_velocity: &[],
                 confidence: &[],
                 action,
@@ -274,7 +285,7 @@ impl Evaluator {
             &self.weights,
         );
         self.energy += terms.energy;
-        if fallen(body, state, &self.fall) {
+        if reference.support != crate::obs::Support::Grounded && fallen(body, state, &self.fall) {
             self.falls += 1;
         }
         FrameMetrics {
@@ -463,7 +474,10 @@ pub fn evaluate_exported<B: PhysicsBackend + FallCapable>(
                         &before[e],
                         env.backend().state(e),
                         &both,
-                        &references[e],
+                        crate::episode::Reference::new(
+                            &references[e],
+                            crate::obs::support(&env.clip().contacts_at(reference_frames[e])),
+                        ),
                         &actions[e * action_dim..(e + 1) * action_dim],
                     );
                     if wants_frames {
@@ -527,7 +541,9 @@ pub fn replay_exported(
     let wants_frames = sink.wants_frames();
     let fall = FallOptions::default();
     // A replay has no backend: the state *is* the clip, so a clip whose pose satisfies
-    // `fallen` reports a fall, and the rate is a measurement of the clip.
+    // `fallen` reports a fall, and the rate is a measurement of the clip — except on a frame
+    // the clip itself says is resting on something that is not a foot, where `fallen`'s two
+    // root criteria cannot tell a sit from a collapse (`RL-9`, `Evaluator::observe`).
     let mut eval = Evaluator::new(fall.ground_y, fall, FallReachability::Reachable);
     let action = vec![0.0f32; 3 * body.joints.len()];
     let links = crate::obs::contact_links(body);
@@ -548,7 +564,14 @@ pub fn replay_exported(
                 ));
             }
         }
-        let measured = eval.observe(body, &previous, &state, &contacts, clip.pose(i), &action);
+        let measured = eval.observe(
+            body,
+            &previous,
+            &state,
+            &contacts,
+            crate::episode::Reference::new(clip.pose(i), crate::obs::support(&clip.contacts_at(i))),
+            &action,
+        );
         // Step `i - 1` of the export: a replay measures frame 1 onwards, because the first
         // frame has no previous frame to have slid from.
         let step = i - 1;
@@ -665,7 +688,14 @@ mod tests {
         let link = crate::obs::contact_links(&body)[2].expect("foot_r is a link");
         let contacts = mocap_physics::metrics::ground_contacts(&body, &state, link, 400.0);
         let action = vec![0.0f32; 3 * body.joints.len()];
-        eval.observe(&body, &previous, &state, &contacts, reference, &action);
+        eval.observe(
+            &body,
+            &previous,
+            &state,
+            &contacts,
+            crate::episode::Reference::on_feet(reference),
+            &action,
+        );
         let e = eval.finish();
         assert!(
             (e.foot_skate - 0.01).abs() < 1e-6,
@@ -750,7 +780,14 @@ mod tests {
         let state = BodyState::from_pose(&body, reference);
         let action = vec![0.0f32; 3 * body.joints.len()];
         for _ in 0..3 {
-            eval.observe(&body, &state, &state, &[], reference, &action);
+            eval.observe(
+                &body,
+                &state,
+                &state,
+                &[],
+                crate::episode::Reference::on_feet(reference),
+                &action,
+            );
         }
         eval.note_termination(TerminationReason::Fall);
         eval.note_termination(TerminationReason::TimeLimit);

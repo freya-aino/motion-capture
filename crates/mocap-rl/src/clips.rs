@@ -9,7 +9,8 @@
 //! them has learned these curves and nothing else.
 //!
 //! The clips double as the curriculum of the SPEC: [`stand`], [`sway`], [`step_in_place`],
-//! [`walk`], [`run`], [`turn`], [`jump`] and [`crouch`].
+//! [`walk`], [`run`], [`turn`], [`jump`], [`crouch`] and [`sit`]. A crawl is the one stage
+//! that is still missing, and `RL-12` says what blocks it.
 
 use mocap_core::math::{Quat, Vec3, add, cross, scale, sub};
 use mocap_core::pose::Pose;
@@ -128,7 +129,7 @@ pub fn stand(body: &Body, frames: usize) -> Clip {
         name: "stand".into(),
         fps: 30.0,
         frames: vec![pose; frames],
-        contacts: vec![[true; crate::obs::CONTACTS]; frames],
+        contacts: vec![crate::obs::FEET_PLANTED; frames],
         periodic: true,
     }
 }
@@ -636,12 +637,14 @@ impl<'a> Builder<'a> {
         for (j, q) in p.rotations.iter_mut().enumerate() {
             *q = rig.joints[j].hard.clamp(*q);
         }
-        let planted = [
-            f.foot[0].planted,
-            f.foot[0].planted,
-            f.foot[1].planted,
-            f.foot[1].planted,
-        ];
+        // Only the foot slots: a gait plants nothing else, and the pelvis, hand and shin
+        // slots `RL-9` added stay clear rather than being filled with `true` for want of a
+        // better value (`crate::obs::CONTACT_BONES`).
+        let mut planted = [false; crate::obs::CONTACTS];
+        planted[0] = f.foot[0].planted;
+        planted[1] = f.foot[0].planted;
+        planted[2] = f.foot[1].planted;
+        planted[3] = f.foot[1].planted;
         (p, planted)
     }
 }
@@ -699,7 +702,7 @@ pub fn sway(body: &Body, cycles: usize) -> Clip {
     );
     clip.contacts
         .iter_mut()
-        .for_each(|c| *c = [true; crate::obs::CONTACTS]);
+        .for_each(|c| *c = crate::obs::FEET_PLANTED);
     clip
 }
 
@@ -785,13 +788,24 @@ pub fn turn(body: &Body, cycles: usize, yaw: f32) -> Clip {
 /// Squatting `depth` metres down and back up with both feet planted: the ground-contact
 /// curriculum stage.
 ///
-/// **Why a crouch and not a sit or a crawl.** The stage is named "sit, crouch, crawl" and a
-/// clip can only carry the contacts [`crate::obs::CONTACT_BONES`] has slots for, which are
-/// the two feet and the two toes. A sit's contact is the pelvis and a crawl's are the hands
-/// and the knees, so neither could record its own contact set: the clip would describe a body
-/// resting on something the observation cannot say it is resting on, and the reward's foot
-/// terms would read four cleared flags as flight. A crouch's contact set is the feet
-/// throughout, which is the one ground-contact skill this layout can state truthfully.
+/// **Why a crouch and still not a sit or a crawl, for a different reason now.** The stage is
+/// named "sit, crouch, crawl", and the reason only a crouch landed used to be the observation:
+/// a clip can only carry the contacts [`crate::obs::CONTACT_BONES`] has slots for, and those
+/// were the two feet and the two toes, so a sit's pelvis and a crawl's hands and knees had
+/// nowhere to be recorded. `RL-9` fixed that — the block has nine slots, [`crate::obs::support`]
+/// tells a sit from a flight phase, and `crate::episode::terminated` no longer reads a
+/// deliberately grounded reference as a fall.
+///
+/// What blocks them now is **this generator**, measured rather than argued, and it is
+/// `RL-12`'s row in the SPEC. A [`Gait`] describes the pelvis with two scalars, `crouch` and
+/// `dip`, and both are clamped to [`MAX_CROUCH_DROP`] = 0.1323 m because the ankle pins at
+/// -30° and the toe box goes through the floor past it. A sit needs the pelvis on the floor:
+/// 0.8305 m of drop on the canonical body, **6.3 times** the deepest drop the builder
+/// resolves, and reaching it means new ankle targets (the feet forward, the hips flexed) and
+/// not a larger number in the same scalar. A crawl needs the root *pitched* about 1.571 rad,
+/// and [`Gait::yaw`] is the only rotation the builder has — it turns about the vertical. Both
+/// are new trajectories, so `crouch`'s contact set being the feet throughout is still what
+/// makes it the one ground-contact skill that is written.
 ///
 /// The depth is **clamped** to [`MAX_CROUCH_DROP`], which is the ankle's limit rather than
 /// the knee's; see that constant for why this one bound is clamped and not merely recorded.
@@ -811,7 +825,7 @@ pub fn crouch(body: &Body, cycles: usize, depth: f32) -> Clip {
     );
     clip.contacts
         .iter_mut()
-        .for_each(|c| *c = [true; crate::obs::CONTACTS]);
+        .for_each(|c| *c = crate::obs::FEET_PLANTED);
     clip
 }
 
@@ -940,6 +954,122 @@ pub fn jump(body: &Body, speed: f32, depth: f32) -> Clip {
     }
 }
 
+/// How close a collision sphere has to be to the floor for a clip to call it a contact,
+/// metres. A millimetre: well under the slack any pose here has, and well above the f32 round
+/// trip through FK, which is 3.9e-7 m over every contact frame of every clip.
+pub const PLANTED_TOLERANCE: f32 = 1e-3;
+
+/// Lowest point of one link's collision spheres above the floor, metres; negative is inside it.
+///
+/// `mocap_physics::metrics::ground_contacts` puts one contact at the bottom of each of a
+/// link's spheres, and those spheres are the same geometry `mocap_physics::grounding` resolves
+/// against, so this is the per-link reading of `ground_offset` rather than a second definition
+/// of a sole (DEC-1).
+pub fn clearance(body: &Body, state: &mocap_physics::BodyState, link: usize) -> f32 {
+    mocap_physics::metrics::ground_contacts(body, state, link, 1.0)
+        .iter()
+        .map(|c| c.position[1])
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// The contact slots of [`crate::obs::CONTACT_BONES`] whose link is within `tolerance` of the
+/// floor in `pose`: a contact set **measured** from the pose rather than asserted about it.
+///
+/// What [`sit`] records its contacts with. A gait knows which foot it meant to plant and says
+/// so ([`Builder::pose`]), but a pose that rests on whatever reaches the floor — which is what
+/// a sit and a crawl are — has no such intention to read, and a clip that claimed a contact
+/// the pose does not make would be exactly the defect `RL-9`'s slots exist to avoid.
+pub fn planted_on_floor(body: &Body, pose: &Pose, tolerance: f32) -> [bool; crate::obs::CONTACTS] {
+    let state = mocap_physics::BodyState::from_pose(body, pose);
+    let links = crate::obs::contact_links(body);
+    std::array::from_fn(|i| links[i].is_some_and(|l| clearance(body, &state, l) <= tolerance))
+}
+
+/// Shallowest hip flexion [`sit`] resolves without putting a shin through the floor, radians.
+///
+/// This is [`sit`]'s [`MAX_CROUCH_DROP`], and like it this bound is **clamped** rather than
+/// only recorded, for the same reason: past it the pose is not unfaithful but illegal, and this
+/// module's contract is that every frame is legal and grounded.
+///
+/// Not the hip and not the knee: the **shin box**. A sit here is the rest pose with both hips
+/// flexed and the knees straight, dropped until the pelvis rests on the floor, so the flexion
+/// is what decides how far the straight leg hangs below hip height. At this angle the two
+/// shins come to rest on the floor alongside the pelvis — the long-sit, and the contact set
+/// `pelvis`, `shin_l`, `shin_r` — and a fifth of a milliradian below it the shin capsule is
+/// already 0.176 mm inside the floor. Measured by bisection against a micrometre of
+/// penetration in this module's tests: 1.498454 rad, **85.8551°**, recorded rounded up, which
+/// is the safe way here because the illegal side is the shallow one.
+pub const MIN_SIT_FLEXION: f32 = 1.4985;
+
+/// Deepest hip flexion [`sit`] resolves before the hip itself saturates, radians.
+///
+/// The thigh's own hard x range on the canonical rig is [-125°, 30°], and flexion is the long
+/// end, so this is 125° exactly. Past it `mocap_rig::limits::clamp` pins the hip at 125.000°:
+/// the clip is still produced and every frame of it is still legal, and the legs are not where
+/// the parameter asked — [`MAX_HALF_STRIDE`]'s kind of bound, so it is recorded and not
+/// enforced. Between the two bounds the sit is a one-parameter family: at
+/// [`MIN_SIT_FLEXION`] the shins are down, and anywhere above about 88.7° they are clear of
+/// the floor and the pelvis alone is planted.
+pub const MAX_SIT_FLEXION: f32 = 125.0 * std::f32::consts::PI / 180.0;
+
+/// Sitting on the floor with the legs straight out in front: the ground-contact curriculum
+/// stage `RL-9` unblocked.
+///
+/// Static, like [`stand`], and for the same reason — a sit is a pose held, not a trajectory —
+/// so there is no gait, no cycle and no [`Builder`] in it. Both hips are flexed by `flexion`,
+/// the knees are left straight, the torso is left upright and the whole body is dropped until
+/// the pelvis rests on the floor. Nothing else is posed: the arms hang where a rest pose hangs
+/// them, 0.26 m above the floor from a torso whose base is on it, so the clip claims no hand
+/// contact. A sit that props on its hands is a different pose and would need the hand tasks
+/// [`Builder`] uses.
+///
+/// **The contact set is measured, not declared** ([`planted_on_floor`]): the pelvis always, and
+/// the two shins at the shallow end of the flexion range. That set is the whole of `RL-9` —
+/// before it, `obs::CONTACT_BONES` had slots for the two feet and the two toes only, this
+/// clip's four foot flags would all have been clear, and the observation would have described
+/// a sit as a flight phase. The feet are clear here too: at [`MIN_SIT_FLEXION`] the heel sits
+/// 0.0968 m above the floor.
+///
+/// `flexion` is clamped to [`MIN_SIT_FLEXION`] below, where a shin would otherwise go through
+/// the floor; the upper bound [`MAX_SIT_FLEXION`] is recorded and not enforced.
+pub fn sit(body: &Body, frames: usize, flexion: f32) -> Clip {
+    let flexion = if flexion.is_finite() {
+        flexion.max(MIN_SIT_FLEXION)
+    } else {
+        MIN_SIT_FLEXION
+    };
+    let mut p = mocap_rig::kinematics::rest_pose(&body.rig);
+    for side in ["_l", "_r"] {
+        let thigh = body.rig.idx(&format!("thigh{side}"));
+        // Flexion is the negative end of the thigh's x range on this rig.
+        p.rotations[thigh] =
+            (Quat::from_rotation_vector([-flexion, 0.0, 0.0]) * p.rotations[thigh]).normalized();
+    }
+    for (j, q) in p.rotations.iter_mut().enumerate() {
+        *q = body.rig.joints[j].hard.clamp(*q);
+    }
+    // Dropped onto the pelvis rather than through `grounding::ground`, which would lift the
+    // body by whatever the *lowest* link is: at and above `MIN_SIT_FLEXION` that is the pelvis
+    // or the shins, and the two agree to a micrometre, but the clamp above can move a joint and
+    // the pelvis is the link this pose is defined to rest on.
+    let pelvis = body
+        .links
+        .iter()
+        .position(|l| l.joint == body.rig.idx("pelvis"))
+        .expect("the pelvis is a simulated link");
+    let state = mocap_physics::BodyState::from_pose(body, &p);
+    p.root_position[1] -= clearance(body, &state, pelvis);
+    let contacts = planted_on_floor(body, &p, PLANTED_TOLERANCE);
+    let frames = frames.max(1);
+    Clip {
+        name: "sit".into(),
+        fps: FPS,
+        frames: vec![p; frames],
+        contacts: vec![contacts; frames],
+        periodic: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -956,6 +1086,7 @@ mod tests {
             turn(body, 1, 2.0 * 0.45),
             crouch(body, 1, 0.12),
             jump(body, 1.5, 0.12),
+            sit(body, CYCLE_FRAMES, MIN_SIT_FLEXION),
         ]
     }
 
@@ -1158,7 +1289,7 @@ mod tests {
         let body = mocap_physics::Body::canonical();
         let c = sway(&body, 1);
         assert!(c.periodic);
-        assert!(c.contacts.iter().all(|f| f.iter().all(|p| *p)));
+        assert!(c.contacts.iter().all(|f| *f == crate::obs::FEET_PLANTED));
         assert_eq!(c.pose(0), c.pose(CYCLE_FRAMES), "a periodic clip wraps");
     }
 
@@ -1222,7 +1353,13 @@ mod tests {
         assert_eq!(c.len(), 10);
         assert!(c.periodic);
         assert_eq!(c.pose(0), c.pose(10), "a periodic clip wraps");
-        assert!(c.contacts_at(3).iter().all(|f| *f));
+        // The feet and the toes, and not the pelvis, the hands or the shins: `[true; CONTACTS]`
+        // would claim a standing body rests on all nine (`crate::obs::FEET_PLANTED`).
+        assert_eq!(c.contacts_at(3), crate::obs::FEET_PLANTED);
+        assert_eq!(
+            crate::obs::support(&c.contacts_at(3)),
+            crate::obs::Support::Feet
+        );
         assert_eq!(c.root_velocity(4), [0.0; 3]);
         assert!(c.joint_velocity(4).iter().all(|v| *v == [0.0; 3]));
     }
@@ -1368,7 +1505,7 @@ mod tests {
         let depth = 0.12f32;
         let c = crouch(&body, 1, depth);
         assert!(c.periodic);
-        assert!(c.contacts.iter().all(|f| f.iter().all(|p| *p)));
+        assert!(c.contacts.iter().all(|f| *f == crate::obs::FEET_PLANTED));
         let top = c.pose(0).root_position[1];
         let bottom = (0..c.len())
             .map(|i| c.pose(i).root_position[1])
@@ -1540,5 +1677,310 @@ mod tests {
         assert!((c.root_velocity(3)[0] - 0.1 / dt).abs() < 1e-3);
         // Middle: two frames of travel over two frames of time, the same speed.
         assert!((c.root_velocity(1)[0] - 0.1 / dt).abs() < 1e-3);
+    }
+
+    /// [`sit`]'s own bound, measured the way every other bound in this module is: by bisection
+    /// against a micrometre of floor penetration.
+    ///
+    /// Measured on the canonical body: the shallowest flexion that keeps every frame legal is
+    /// **1.498454 rad, 85.8551°**, recorded rounded *up* as [`MIN_SIT_FLEXION`] because the
+    /// illegal side is the shallow one. A fifth of a milliradian below it the shin capsule is
+    /// already **0.176 mm** inside the floor; at 80° it is 8.87 cm inside. What saturates is
+    /// the **shin box**, not a joint: the hip has 39° of flexion left at that angle and the
+    /// knee is straight.
+    #[test]
+    fn a_sits_shallowest_legal_flexion_is_the_shin_reaching_the_floor() {
+        let body = Body::canonical();
+        // Not through `sit`, which clamps: the raw family, so the bound can be crossed.
+        let offset = |flexion: f32| {
+            let c = sit(&body, 1, flexion.max(0.0));
+            let mut p = c.pose(0).clone();
+            if flexion < MIN_SIT_FLEXION {
+                // Undo the clamp by rebuilding the pose at the asked-for flexion.
+                p = raw_sit_pose(&body, flexion);
+            }
+            mocap_physics::grounding::ground_offset(&body, &p, 0.0)
+        };
+        let (mut lo, mut hi) = (0.5f32, std::f32::consts::FRAC_PI_2);
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if offset(mid) > 1e-6 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        assert!(
+            (hi - 1.498454).abs() < 1e-4,
+            "the bound moved: {hi} rad, {} deg",
+            hi.to_degrees()
+        );
+        assert!(
+            MIN_SIT_FLEXION >= hi,
+            "{MIN_SIT_FLEXION} is below the measured bound {hi}"
+        );
+        // And it gets there fast, which is why this bound is clamped rather than recorded.
+        let just_under = offset(hi - 2e-4);
+        assert!(
+            (just_under - 1.76e-4).abs() < 2e-5,
+            "a fifth of a milliradian under reads {just_under} m"
+        );
+        let shallow = offset(80.0 * std::f32::consts::PI / 180.0);
+        assert!((shallow - 0.0887).abs() < 5e-4, "80 deg reads {shallow} m");
+        // The clamp is what keeps the clip legal: asked for 80 degrees, it sits at the bound.
+        let clamped = sit(&body, 2, 80.0 * std::f32::consts::PI / 180.0);
+        assert!(mocap_physics::grounding::ground_offset(&body, clamped.pose(0), 0.0) < 1e-6);
+    }
+
+    /// What a sit rests on, and the reason `RL-9` had to widen the contact block: the set is
+    /// the **pelvis and the two shins** and not one foot or toe, so under the four-slot layout
+    /// every flag of this clip would have been clear and the observation would have called a
+    /// sit a flight phase.
+    ///
+    /// Measured at [`MIN_SIT_FLEXION`]: the pelvis and both shins within the millimetre
+    /// [`PLANTED_TOLERANCE`] allows — the shins by 0.039 mm — the heels **0.0388 m** clear of
+    /// the floor and the toe boxes 0.1429 m, the root **0.8278 m** below where it stands — 6.26 times
+    /// [`MAX_CROUCH_DROP`], which is why a sit is not a deeper crouch — and the hip clamp
+    /// moving the pose by exactly 0 rad.
+    #[test]
+    fn a_sit_rests_on_its_pelvis_and_shins_rather_than_on_nothing() {
+        let body = Body::canonical();
+        let clip = sit(&body, 4, MIN_SIT_FLEXION);
+        let slot = |name: &str| {
+            crate::obs::CONTACT_BONES
+                .iter()
+                .position(|b| *b == name)
+                .expect("a contact slot")
+        };
+        let flags = clip.contacts_at(0);
+        for name in ["pelvis", "shin_l", "shin_r"] {
+            assert!(flags[slot(name)], "{name} should be planted");
+        }
+        for name in ["foot_l", "foot_r", "toe_l", "toe_r", "hand_l", "hand_r"] {
+            assert!(!flags[slot(name)], "{name} should not be planted");
+        }
+        // The reading `RL-9` exists for.
+        assert_eq!(crate::obs::support(&flags), crate::obs::Support::Grounded);
+        assert_eq!(&flags[..crate::obs::FOOT_CONTACTS], &[false; 4]);
+
+        let pose = clip.pose(0);
+        let state = mocap_physics::BodyState::from_pose(&body, pose);
+        let link = |name: &str| {
+            body.links
+                .iter()
+                .position(|l| l.joint == body.rig.idx(name))
+                .expect("a link")
+        };
+        let heel = clearance(&body, &state, link("foot_l"));
+        assert!((heel - 0.0388).abs() < 5e-4, "the heel is {heel} m clear");
+        let toe = clearance(&body, &state, link("toe_l"));
+        assert!((toe - 0.1429).abs() < 5e-4, "the toe box is {toe} m clear");
+        let shin = clearance(&body, &state, link("shin_l"));
+        assert!(
+            (0.0..PLANTED_TOLERANCE).contains(&shin),
+            "the shin rests {shin} m off the floor"
+        );
+
+        let drop = grounded_rest(&body).root_position[1] - pose.root_position[1];
+        assert!((drop - 0.8278).abs() < 5e-4, "the pelvis dropped {drop} m");
+        assert!(
+            (drop / MAX_CROUCH_DROP - 6.26).abs() < 0.02,
+            "{} crouches",
+            drop / MAX_CROUCH_DROP
+        );
+
+        // The sign of the flexion is the one a hip has: the ankle ends up in front of the
+        // hip along the heading, not behind it. Measured: 0.8727 m of it.
+        let w = mocap_rig::fk(&body.rig, pose);
+        let heading = mocap_rig::kinematics::heading(&body.rig, &w);
+        let along = |p: [f32; 3]| mocap_core::math::dot(p, heading);
+        let reach =
+            along(w.heads[body.rig.idx("foot_l")]) - along(w.heads[body.rig.idx("thigh_l")]);
+        assert!(
+            (reach - 0.8727).abs() < 5e-4,
+            "the ankle is {reach} m along the heading from the hip"
+        );
+
+        // Legal before the clamp as well as after it: the clip asks for nothing out of range.
+        let mut raw = raw_sit_pose(&body, MIN_SIT_FLEXION);
+        let worst = fixtures::legalise(&body, &mut raw);
+        assert_eq!(worst, 0.0, "the clamp moved the sit by {worst} rad");
+        // Static, so there is nothing for a planted contact to slide along.
+        assert!(clip.frames.windows(2).all(|w| w[0] == w[1]));
+        assert!(clip.periodic);
+    }
+
+    /// The deep end is recorded and not enforced, exactly as [`MAX_HALF_STRIDE`] is: past
+    /// [`MAX_SIT_FLEXION`] the hip is pinned at its own limit and the legs are not where the
+    /// parameter asked. Measured: the thigh's x reads **-125.000°** at 150° of asked-for
+    /// flexion, and the pose is still legal and still grounded.
+    #[test]
+    fn a_sit_past_its_deep_bound_pins_the_hip_and_stays_legal() {
+        let body = Body::canonical();
+        assert!(
+            (MAX_SIT_FLEXION - 2.181662).abs() < 1e-5,
+            "{MAX_SIT_FLEXION}"
+        );
+        let clip = sit(&body, 1, 150.0 * std::f32::consts::PI / 180.0);
+        let thigh = body.rig.idx("thigh_l");
+        let triple = mocap_rig::limits::decompose(clip.pose(0).rotations[thigh]);
+        assert!(
+            (triple[0].to_degrees() + 125.0).abs() < 1e-3,
+            "the hip reads {} deg",
+            triple[0].to_degrees()
+        );
+        assert!(mocap_physics::grounding::ground_offset(&body, clip.pose(0), 0.0) < 1e-6);
+    }
+
+    /// Why a **crawl** is still not a clip here, measured rather than argued, and the reason
+    /// `RL-12` is filed rather than resolved: it is the generator now, not the observation.
+    ///
+    /// The layout is no longer the blocker — `RL-9` gave the hands and the shins slots, and
+    /// [`crate::obs::support`] reads hands-and-knees as grounded rather than as flight — and
+    /// neither is the termination, which no longer calls a deliberately grounded reference a
+    /// fall. What blocks it is that the pose a crawl needs is **illegal** as anything this
+    /// module can state: folding the hips, the knees and the shoulders a right angle each and
+    /// pitching the root to horizontal leaves the body **0.1080 m** inside the floor — the toe
+    /// boxes 0.0657 m under it and the hands 0.0348 m — because nothing has placed the four
+    /// limbs on a common plane. Doing that is a four-target whole-body IK problem, and a crawl
+    /// is then a *gait* over those four contacts; `Gait` has one rotation, `yaw`, about the
+    /// vertical, and the pitch a crawl needs is **1.5708 rad** about the lateral.
+    #[test]
+    fn a_crawl_is_blocked_by_this_generator_and_no_longer_by_the_layout() {
+        let body = Body::canonical();
+        let mut pose = fixtures::crawling(&body);
+        let worst = fixtures::legalise(&body, &mut pose);
+        assert_eq!(worst, 0.0, "every joint of it is in range: {worst} rad");
+
+        let offset = mocap_physics::grounding::ground_offset(&body, &pose, 0.0);
+        assert!(
+            (offset - 0.1080).abs() < 5e-4,
+            "the crawl pose is {offset} m inside the floor"
+        );
+        let state = mocap_physics::BodyState::from_pose(&body, &pose);
+        let link = |name: &str| {
+            body.links
+                .iter()
+                .position(|l| l.joint == body.rig.idx(name))
+                .expect("a link")
+        };
+        for (name, want) in [("toe_l", -0.0657f32), ("hand_l", -0.0348)] {
+            let c = clearance(&body, &state, link(name));
+            assert!((c - want).abs() < 5e-4, "{name} clears {c} m");
+        }
+        // The root pitch is the parameter the gait builder has no axis for.
+        let tilt = mocap_physics::metrics::root_tilt(&body, &state);
+        assert!(
+            (tilt - std::f32::consts::FRAC_PI_2).abs() < 1e-3,
+            "{tilt} rad"
+        );
+
+        // And the half that is no longer in the way: the contact set a crawl needs is now
+        // expressible, and it reads as grounded rather than as a flight phase.
+        let slot = |name: &str| {
+            crate::obs::CONTACT_BONES
+                .iter()
+                .position(|b| *b == name)
+                .expect("a contact slot")
+        };
+        let mut flags = [false; crate::obs::CONTACTS];
+        for name in ["hand_l", "hand_r", "shin_l", "shin_r"] {
+            flags[slot(name)] = true;
+        }
+        assert_eq!(crate::obs::support(&flags), crate::obs::Support::Grounded);
+    }
+
+    /// The raw sit pose at any flexion, clamp included but without the clamp on the
+    /// *parameter*: what the bound tests cross the bound with.
+    fn raw_sit_pose(body: &Body, flexion: f32) -> Pose {
+        let mut p = mocap_rig::kinematics::rest_pose(&body.rig);
+        for side in ["_l", "_r"] {
+            let thigh = body.rig.idx(&format!("thigh{side}"));
+            p.rotations[thigh] = (Quat::from_rotation_vector([-flexion, 0.0, 0.0])
+                * p.rotations[thigh])
+                .normalized();
+        }
+        for (j, q) in p.rotations.iter_mut().enumerate() {
+            *q = body.rig.joints[j].hard.clamp(*q);
+        }
+        let pelvis = body
+            .links
+            .iter()
+            .position(|l| l.joint == body.rig.idx("pelvis"))
+            .expect("the pelvis is a link");
+        let state = mocap_physics::BodyState::from_pose(body, &p);
+        p.root_position[1] -= clearance(body, &state, pelvis);
+        p
+    }
+}
+
+/// Poses the curriculum's two unwritten ground-contact skills would have to hold — a sit and a
+/// crawl — as test fixtures rather than as clips.
+///
+/// `RL-12`'s row in the SPEC says why neither is a clip in this module, and the measurement
+/// behind that row is taken here; so are the reward's and the termination's readings of a
+/// grounded pose, in [`crate::reward`] and [`crate::episode`].
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+    use mocap_physics::BodyState;
+
+    /// Which way a hip flexes on this rig, as a sign on the thigh's local x: `-1`, since the
+    /// thigh's x range is [-125°, 30°] and the long end is flexion. The sign is asserted
+    /// rather than assumed by `a_sit_rests_on_its_pelvis_and_shins_rather_than_on_nothing`,
+    /// which checks that the flexion puts the ankle *in front of* the hip.
+    pub(crate) const FLEX: f32 = -1.0;
+
+    /// Drops `pose`'s root until `bone`'s link rests on the floor.
+    fn rest_on(body: &Body, pose: &mut Pose, bone: &str) {
+        let link = body
+            .links
+            .iter()
+            .position(|l| l.joint == body.rig.idx(bone))
+            .expect("a simulated bone");
+        let state = BodyState::from_pose(body, pose);
+        pose.root_position[1] -= super::clearance(body, &state, link);
+    }
+
+    /// On hands and knees: the root pitched a right angle forward, the hips and the knees
+    /// folded under it, the shoulders carrying the front half, and the knees on the floor.
+    pub(crate) fn crawling(body: &Body) -> Pose {
+        let rig = &body.rig;
+        let mut p = mocap_rig::kinematics::rest_pose(rig);
+        let quarter = std::f32::consts::FRAC_PI_2;
+        for side in ["_l", "_r"] {
+            let thigh = rig.idx(&format!("thigh{side}"));
+            let shin = rig.idx(&format!("shin{side}"));
+            let arm = rig.idx(&format!("upper_arm{side}"));
+            p.rotations[thigh] = (Quat::from_rotation_vector([FLEX * quarter, 0.0, 0.0])
+                * p.rotations[thigh])
+                .normalized();
+            p.rotations[shin] =
+                (Quat::from_rotation_vector([quarter, 0.0, 0.0]) * p.rotations[shin]).normalized();
+            p.rotations[arm] =
+                (Quat::from_rotation_vector([quarter, 0.0, 0.0]) * p.rotations[arm]).normalized();
+        }
+        // The root is the pelvis, and a crawl's pelvis is horizontal: a quarter turn about the
+        // lateral axis, which is the rotation `Gait` has no parameter for.
+        let w = mocap_rig::fk(rig, &p);
+        let forward = mocap_rig::kinematics::heading(rig, &w);
+        let lateral = cross([0.0, 1.0, 0.0], forward);
+        let world = Quat::from_axis_angle(lateral, quarter) * w.rotations[0];
+        p.rotations[0] = mocap_rig::kinematics::local_rotation(rig, 0, Quat::IDENTITY, world);
+        legalise(body, &mut p);
+        rest_on(body, &mut p, "shin_l");
+        p
+    }
+
+    /// Clamps every joint into its hard limits, as [`Builder::pose`] does, and returns the
+    /// worst correction so a fixture can assert that it asked for nothing illegal.
+    pub(crate) fn legalise(body: &Body, p: &mut Pose) -> f32 {
+        let mut worst = 0.0f32;
+        for (j, q) in p.rotations.iter_mut().enumerate() {
+            let clamped = body.rig.joints[j].hard.clamp(*q);
+            worst = worst.max(crate::reward::rotation_error(*q, clamped));
+            *q = clamped;
+        }
+        worst
     }
 }
