@@ -400,17 +400,23 @@ and for two of them the daemon half has now landed while the client half has not
   a client that sends geometry is staged for. The Blender addon still does not send any — its
   style panel sends a scene camera's *name* only, converting nothing (`ADD-2`) — so in the
   product a scene camera still stages nothing.
-- **`CORE-7`** needs the daemon's bake job to compute a key set with `mocap-retarget`'s `reduce`
-  and send it, and the addon to consume it instead of keying every frame. `ADD-3` still bakes
-  ~90 000 keys for a 600-frame take, and `docs/modes.md`'s "keys reduced to editable density"
-  is still unmet by that path. The daemon does not advertise `bake_reduce`.
+- **`CORE-7`** is consumed end to end as of `ADD-3`: the daemon's bake job resolves the delivered
+  frames into a `Clip`, computes the key set with `mocap-retarget`'s `reduce`, sends it once
+  before the first pose, and advertises `bake_reduce`; the addon asks for a reduction when the
+  handshake offers it and keys only that set. On a real `mocap serve` baking a real take, 70
+  frames key **1338 of 3920** — 34.1% — so `docs/modes.md`'s "keys reduced to editable density"
+  is met by this path. The confidence channel stays dense by decision, because `Clip::curves`
+  has no confidence curve and inventing a key set for one would be the second reduction this
+  item refuses.
 - **`CORE-8`/`CORE-11`**: the daemon answers `DescribeRig` from its rig and advertises the
   capability (`DMN-13`), and a client that supplied a character can now name its session and read
-  that character's joints and groups back. **No client has read a rig description**: the addon
-  still carries `clip.py`'s mirror of the Canonical Rig's grouping and has not been changed to
-  ask (`ADD-2`), so the copy this was meant to remove is still there. Proportion fit is still
-  blocked for want of the rest measurements this does *not* carry: the description is names and
-  groups, not geometry.
+  that character's joints and groups back. **A client has now read one**: `ADD-8` deleted
+  `clip.py`'s mirror of the Canonical Rig's grouping in favour of `Reply::Rig`, proved against
+  the real `mocap serve` rather than a mock, and `ADD-9` made the addon's bone matching follow a
+  described rig's joints instead of its own name list. What the description still does not carry
+  is geometry — it is names and groups — so proportion fit remains blocked for want of rest
+  measurements, and the addon's *UI* still maps bones against the canonical list rather than the
+  session's rig.
 - **`CORE-10`**: a session can be given a character and its poses are that character's
   (`DMN-12`), but no **imported** character has ever been driven — the characters are the
   canonical bone list renamed and reproportioned, because nothing imports an armature (`IO-6`) —
