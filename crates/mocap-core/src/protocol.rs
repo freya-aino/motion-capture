@@ -23,7 +23,7 @@ pub const PROTOCOL_VERSION: (u16, u16) = crate::stream::SCHEMA_VERSION;
 ///
 /// An additive *field* is ignorable by an older peer, so no capability is needed for one; an
 /// additive *command* is not, because an older daemon's `Command` cannot decode a variant it has
-/// never heard of (SPEC.md, "Versioning"). A client therefore looks for the name in
+/// never heard of (README.md, "Versioning"). A client therefore looks for the name in
 /// [`ServerMessage::Welcome`]'s `capabilities` before sending the command, and the names are
 /// published here so the two sides spell them identically.
 pub mod capability {
@@ -62,7 +62,7 @@ pub enum ClientMessage {
     },
 }
 
-/// Why a handshake was refused, so a client can react without parsing `reason`.
+/// Why a message was refused, so a client can react without parsing `reason`.
 ///
 /// `reason` stays the human-readable text; this is the part clients may branch on. A cause this
 /// client does not know, and a message from a daemon that predates the field, both decode as
@@ -76,19 +76,33 @@ pub enum RefusalKind {
     IncompatibleVersion,
     /// The first message was not `Hello`.
     ExpectedHello,
+    /// A message could not be decoded at all, so the daemon never saw what was asked. The
+    /// framing makes the bad bytes skippable, so this refusal is the answer to one message and
+    /// not the end of the connection; `reason` carries the decoder's own error, which is what a
+    /// hand-written codec needs to find a misspelled variant.
+    ///
+    /// This is the one refusal that cannot name a request id: the id is *inside* the message
+    /// that failed to decode. [`ServerMessage::Refused`] carries no id, which is why it is the
+    /// right shape for this — see its documentation.
+    Undecodable,
     #[default]
     Other,
 }
 
 impl RefusalKind {
     /// Variant names as they go over the wire (externally tagged, so the bare name).
-    pub const NAMES: &'static [&'static str] = &["IncompatibleVersion", "ExpectedHello", "Other"];
+    pub const NAMES: &'static [&'static str] = &[
+        "IncompatibleVersion",
+        "ExpectedHello",
+        "Undecodable",
+        "Other",
+    ];
 }
 
 /// Hand-written so an unknown cause becomes [`RefusalKind::Other`] instead of a decode error:
 /// serde's `#[serde(other)]` covers only internally tagged enums, and a derived impl rejects any
 /// variant it does not know — which would make every later cause a breaking change for older
-/// clients, the opposite of what the minor-version rule promises (SPEC.md, "Versioning").
+/// clients, the opposite of what the minor-version rule promises (README.md, "Versioning").
 impl<'de> Deserialize<'de> for RefusalKind {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Kind;
@@ -111,6 +125,7 @@ impl<'de> Deserialize<'de> for RefusalKind {
                 Ok(match name.as_str() {
                     "IncompatibleVersion" => RefusalKind::IncompatibleVersion,
                     "ExpectedHello" => RefusalKind::ExpectedHello,
+                    "Undecodable" => RefusalKind::Undecodable,
                     _ => RefusalKind::Other,
                 })
             }
@@ -127,6 +142,16 @@ pub enum ServerMessage {
         server: String,
         capabilities: Vec<String>,
     },
+    /// A message the daemon would not act on, with no request id — deliberately.
+    ///
+    /// A refusal answers a *message*, not a request: the handshake refusals come before any id
+    /// exists, and [`RefusalKind::Undecodable`] comes from a message whose id could not be read,
+    /// because the id is inside the bytes that failed to decode. Carrying an invented id (0, say)
+    /// would be worse than carrying none: 0 is a legal request id, so a client correlating
+    /// replies by id would match the refusal to an unrelated request and report the wrong
+    /// command as having failed. A client therefore treats a `Refused` arriving mid-stream as
+    /// "the daemon could not read my last message", leaves its pending ids pending, and reads
+    /// `reason` to find out which message that was.
     Refused {
         /// Machine-readable cause. `#[serde(default)]` so a message from a daemon predating
         /// this field still decodes, as [`RefusalKind::Other`].
@@ -291,7 +316,7 @@ pub struct SessionOptions {
 }
 
 /// Geometry of the camera a style is staged for, in **this crate's conventions**: right-handed,
-/// Y-up, metres (SPEC.md, "Conventions"). A client whose scene is Z-up converts before sending,
+/// Y-up, metres (README.md, "Conventions"). A client whose scene is Z-up converts before sending,
 /// the way the Blender addon's `convert` already converts poses.
 ///
 /// Why the geometry travels with the style rather than in a camera registry: a registry would be

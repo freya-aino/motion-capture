@@ -386,6 +386,7 @@ fn refusal_kind_variant(k: &RefusalKind) -> &'static str {
     match k {
         RefusalKind::IncompatibleVersion => "IncompatibleVersion",
         RefusalKind::ExpectedHello => "ExpectedHello",
+        RefusalKind::Undecodable => "Undecodable",
         RefusalKind::Other => "Other",
     }
 }
@@ -396,6 +397,7 @@ fn every_refusal_kind_survives_a_cbor_round_trip() {
         vec![
             RefusalKind::IncompatibleVersion,
             RefusalKind::ExpectedHello,
+            RefusalKind::Undecodable,
             RefusalKind::Other,
         ],
         refusal_kind_variant,
@@ -412,6 +414,7 @@ fn the_published_refusal_kind_names_are_exactly_the_variants() {
     let variants: BTreeSet<&str> = [
         RefusalKind::IncompatibleVersion,
         RefusalKind::ExpectedHello,
+        RefusalKind::Undecodable,
         RefusalKind::Other,
     ]
     .iter()
@@ -424,7 +427,7 @@ fn the_published_refusal_kind_names_are_exactly_the_variants() {
 /// A later daemon's refusal, as an older client sees it: a cause it has never heard of, and the
 /// field missing entirely from a daemon that predates it. Both must read as `Other` with the
 /// reason intact, or every added cause would be a breaking change — which the minor-version rule
-/// (SPEC.md, "Versioning") says it is not.
+/// (README.md, "Versioning") says it is not.
 #[test]
 fn a_refusal_from_a_newer_or_older_daemon_still_decodes() {
     /// Stands in for a cause added after this client was built.
@@ -967,7 +970,7 @@ fn retarget_defaults_to_every_track() {
 /// `Style` as a peer built before the geometry existed sees it: the field is simply not in its
 /// struct. A derived `Deserialize` ignores an unknown field, so the message still decodes and
 /// everything else in it survives — which is what makes carrying the geometry a *minor* bump
-/// (SPEC.md, "Versioning": an additive field must be ignorable).
+/// (README.md, "Versioning": an additive field must be ignorable).
 #[test]
 fn a_style_carrying_camera_geometry_is_ignorable_by_a_peer_that_does_not_know_it() {
     #[derive(Debug, PartialEq, Deserialize)]
@@ -1358,7 +1361,7 @@ fn describe_rig_is_gated_on_a_capability_because_an_older_daemon_cannot_read_it(
 
 /// The field is additive and `#[serde(default)]`, so a daemon that predates it skips the whole
 /// description and keeps every other option — which is what makes carrying a character a
-/// *minor* bump (SPEC.md, "Versioning").
+/// *minor* bump (README.md, "Versioning").
 ///
 /// The price is stated rather than hidden: such a daemon creates the session **without** the
 /// character, so a client that cares reads `SessionInfo::target` back instead of assuming.
@@ -1561,7 +1564,7 @@ fn a_target_description_is_versioned_by_its_schema_and_refuses_unknown_keys() {
 
 /// The session is an additive *field* on a command that already exists, so it is ignorable: a
 /// daemon that predates it skips the field and answers from its own rig, which is exactly what
-/// it did before. That is what makes naming a session a *minor* bump (SPEC.md, "Versioning")
+/// it did before. That is what makes naming a session a *minor* bump (README.md, "Versioning")
 /// and why it needs no capability of its own — `describe_rig` already gates the command.
 ///
 /// Ignored is not the same as answered, and the test asserts the part that saves a client from

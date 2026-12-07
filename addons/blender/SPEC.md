@@ -118,7 +118,12 @@ all, both read as a plain refusal with the reason intact rather than breaking th
 string match is needed to cover an older daemon either. `tests/test_protocol.py` reads
 `RefusalKind::NAMES` out of `crates/mocap-core/src/protocol.rs`, so a cause added there fails the
 suite until `protocol.REFUSAL_KINDS` knows it, and the `refused*` golden byte vectors come from
-`ciborium` encoding the real type.
+`ciborium` encoding the real type. `Undecodable` arrived that way: the daemon gained it in
+`DMN-16` for a message it could not decode, this suite failed, and `REFUSAL_KINDS` learnt it.
+It is the one cause that can also arrive *after* the handshake, because a framed message the
+daemon cannot decode is answered and skipped rather than closing the connection, and it carries
+no request id — the id is inside the bytes that failed — so it is reportable but never
+correlatable with a pending request.
 
 ### The headless session, and the Blender it runs on
 `tests/test_headless_blender.py` runs in `blender -b` on the installed Blender and passes. What

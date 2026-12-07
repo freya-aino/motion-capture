@@ -571,23 +571,41 @@ class RealDaemon(unittest.TestCase):
             protocol.variant_payload(body["outcome"])["error"],
         )
 
-    def test_a_command_the_real_daemon_cannot_decode_closes_the_connection(self):
-        """A message the daemon cannot decode is a dropped connection, not an `Err`.
+    def test_a_command_the_real_daemon_cannot_decode_is_refused_and_the_connection_lives(self):
+        """`DMN-16`: an undecodable message is answered and skipped, not dropped.
 
         The mock decodes with this package's own codec and so accepts anything the addon can
         encode; the real daemon decodes into a Rust enum. A `StreamKind` in the wrong case is
-        the cheapest example, and the lesson is the failure *mode*: the addon has to survive
-        the connection going away mid-request rather than expect a refusal.
+        the cheapest example -- CBOR writes a unit variant as its bare name, so `"poses"` for
+        `"Poses"` keeps the frame well formed and fails inside the decoder.
+
+        This test asserted the opposite until `DMN-16` landed: the connection used to die and
+        the addon had to survive that. Now the refusal is the answer to *that message only*,
+        and the socket is still usable afterwards -- asserted here by a `Status` round trip on
+        the same client, not a fresh one.
+
+        The refusal arrives with no request id, because the id is inside the bytes that failed
+        to decode, so it cannot resolve the pending `call`: that call waits out its own
+        timeout, and the `Refused` surfaces on the main-thread event queue where an id-less
+        message belongs. Both halves are asserted, the timeout deliberately short.
         """
         self.serve()
         c = self.connected()
-        with self.assertRaises(client_mod.ClientError):
-            c.call({"Subscribe": {"session": 1, "streams": ["poses"]}}, timeout=10.0)
-        self.assertEqual(c.state, client_mod.State.FAILED)
-        self.assertIn("closed the connection", c.error or "")
-        # The daemon itself survives it: only that connection died.
+        with self.assertRaises(client_mod.ClientError) as caught:
+            c.call({"Subscribe": {"session": 1, "streams": ["poses"]}}, timeout=1.0)
+        self.assertIn("no response within", str(caught.exception))
+
+        refused = c.wait_for(
+            lambda m: protocol.server_message_kind(m) == "Refused", timeout=10.0
+        )
+        payload = protocol.variant_payload(refused)
+        self.assertEqual(protocol.refusal_kind(payload), protocol.REFUSAL_UNDECODABLE)
+        self.assertNotIn("id", payload)
+
+        # The same connection, not a new one: the refusal cost one message, not the socket.
+        self.assertEqual(c.state, client_mod.State.CONNECTED)
         self.assertEqual(
-            self.connected().call(protocol.Commands.status())["Status"]["protocol"],
+            c.call(protocol.Commands.status())["Status"]["protocol"],
             list(protocol.PROTOCOL_VERSION),
         )
 

@@ -95,10 +95,19 @@ CANONICAL_SKELETON = "canonical55"
 #: does not know, and a daemon predating the field, both read as "Other".
 REFUSAL_INCOMPATIBLE_VERSION = "IncompatibleVersion"
 REFUSAL_EXPECTED_HELLO = "ExpectedHello"
+#: A message the daemon could not decode. It is the one refusal that carries no request id --
+#: the id is inside the bytes that failed to decode -- so it cannot be correlated with a
+#: pending request, only reported (`DMN-16`).
+REFUSAL_UNDECODABLE = "Undecodable"
 REFUSAL_OTHER = "Other"
 
 #: Every cause this addon knows, mirroring `RefusalKind::NAMES`.
-REFUSAL_KINDS = (REFUSAL_INCOMPATIBLE_VERSION, REFUSAL_EXPECTED_HELLO, REFUSAL_OTHER)
+REFUSAL_KINDS = (
+    REFUSAL_INCOMPATIBLE_VERSION,
+    REFUSAL_EXPECTED_HELLO,
+    REFUSAL_UNDECODABLE,
+    REFUSAL_OTHER,
+)
 
 
 def refusal_kind(payload: Any) -> str:

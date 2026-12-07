@@ -4,8 +4,8 @@ use mocap_core::math::Quat;
 use mocap_core::mode::Mode;
 use mocap_core::protocol::{
     ClientMessage, Command, Event, JobOutcome, JointGroup, RefusalKind, Reply, ServerMessage,
-    SessionOptions, SessionState, SourceSpec, StreamKind, Style, TargetCharacter,
-    TargetProportions, capability,
+    SessionId, SessionInfo, SessionOptions, SessionState, SourceSpec, StreamKind, Style,
+    TargetCharacter, TargetProportions, capability,
 };
 use mocap_core::stream::{Frame, Subject};
 use mocap_core::wire;
@@ -59,17 +59,77 @@ fn write_take(path: &PathBuf, frames: u64) {
 /// A wall-clock budget made these tests fail on a loaded machine, where a job that is making
 /// steady progress simply takes longer than it does on an idle one. Only a daemon that has gone
 /// quiet fails the test now.
+///
+/// The failure says which of the two silences it found — nothing at all, or a stream that
+/// stopped after n events — because a thread that was never scheduled and a job that died
+/// mid-flight used to report in the same words (`DMN-18`). A caller whose test has nothing to
+/// watch between its request and the end cannot use this at all, because its silence budget is
+/// then a wall-clock budget on the whole job: `take_replay_is_recorded_identically` waits on the
+/// session's own counters through [`wait_until_accounted`] instead.
 fn wait_for<T>(c: &mut Client, idle: Duration, mut f: impl FnMut(Event) -> Option<T>) -> T {
-    let mut deadline = Instant::now() + idle;
+    let start = Instant::now();
+    let mut last = Instant::now();
+    let mut seen = 0usize;
     loop {
         if let Some(e) = c.next_event(Duration::from_millis(50)).unwrap() {
-            deadline = Instant::now() + idle;
+            seen += 1;
+            last = Instant::now();
             if let Some(v) = f(e) {
                 return v;
             }
-        } else if Instant::now() >= deadline {
-            panic!("no event for {idle:?} while waiting");
+        } else if last.elapsed() >= idle {
+            let waited = start.elapsed();
+            assert!(
+                seen > 0,
+                "no event at all for {idle:?} ({waited:?} in all): the daemon never started \
+                 sending, so nothing here has run"
+            );
+            panic!(
+                "{seen} event(s) and then {idle:?} of silence ({waited:?} in all): the stream \
+                 stopped before the event this test waits for"
+            );
         }
+    }
+}
+
+/// Polls a session until it has accounted for `frames` frames and stopped capturing.
+///
+/// The budget is on the session's counters *not moving*, never on how long the work takes
+/// (`DMN-18`): a loaded machine needs longer for the same 40 frames, and the failure names the
+/// count and state it stopped at, so a stalled pipeline does not read like a slow one.
+fn wait_until_accounted(
+    c: &mut Client,
+    session: SessionId,
+    frames: u64,
+    stall: Duration,
+) -> SessionInfo {
+    let mut last_change = Instant::now();
+    let mut progress = (0, 0);
+    loop {
+        let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+            panic!()
+        };
+        let info = list
+            .into_iter()
+            .find(|s| s.session == session)
+            .expect("the session is listed");
+        if info.frames_out + info.dropped >= frames && info.state != SessionState::Capturing {
+            return info;
+        }
+        let now = (info.frames_in, info.frames_out + info.dropped);
+        if now != progress {
+            progress = now;
+            last_change = Instant::now();
+        }
+        assert!(
+            last_change.elapsed() < stall,
+            "the session stopped at {} in, {} out, {} dropped of {frames} (state {:?})",
+            info.frames_in,
+            info.frames_out,
+            info.dropped,
+            info.state
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -142,7 +202,102 @@ fn every_refusal_site_in_the_server_names_a_cause() {
         kinds.push(name);
     }
     kinds.sort();
-    assert_eq!(kinds, ["ExpectedHello", "IncompatibleVersion"]);
+    assert_eq!(
+        kinds,
+        ["ExpectedHello", "IncompatibleVersion", "Undecodable"]
+    );
+}
+
+/// `DMN-16`: a hand-written client misspells a `StreamKind` — `"poses"` for `"Poses"` — and gets
+/// an answer instead of a dropped connection.
+///
+/// The bad message is built by encoding the *real* one and changing the one byte a case error
+/// changes: CBOR writes a unit variant as its bare name, so the frame stays well-formed and the
+/// length prefix is still right, which is exactly the shape of a typo in a hand-written codec.
+/// The second half is the half that matters — the next command on the same connection is
+/// answered normally, so the refusal cost one message and not the session.
+#[test]
+fn a_misspelled_variant_is_refused_and_the_connection_survives() {
+    let d = start(|_| {});
+    let mut s = std::net::TcpStream::connect(d.tcp_addr.unwrap()).unwrap();
+    wire::write_message(
+        &mut s,
+        &ClientMessage::Hello {
+            protocol: mocap_core::protocol::PROTOCOL_VERSION,
+            client: "hand-written".into(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        wire::read_message::<_, ServerMessage>(&mut s).unwrap(),
+        Some(ServerMessage::Welcome { .. })
+    ));
+
+    let mut body = wire::encode(&ClientMessage::Request {
+        id: 7,
+        command: Command::Subscribe {
+            session: 1,
+            streams: vec![StreamKind::Poses],
+        },
+    })
+    .unwrap();
+    let at = body
+        .windows(5)
+        .position(|w| w == b"Poses")
+        .expect("the variant name is in the encoding");
+    body[at] = b'p';
+    let expected = wire::decode::<ClientMessage>(&body)
+        .expect_err("the misspelling must not decode")
+        .to_string();
+    wire::write_raw(&mut s, &body).unwrap();
+    match wire::read_message::<_, ServerMessage>(&mut s).unwrap() {
+        // No `Response`, because there is no id to answer with: id 7 is inside the bytes that
+        // did not decode. The reason carries the decoder's own error — compared against this
+        // build's decoder rather than against wording — and the length, which is how a client
+        // works out which of its sends was refused.
+        Some(ServerMessage::Refused { kind, reason }) => {
+            assert_eq!(kind, RefusalKind::Undecodable);
+            assert!(reason.contains(&expected), "{reason}");
+            assert!(reason.contains(&body.len().to_string()), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The connection survived, and the framing is still aligned: the next request is answered.
+    wire::write_message(
+        &mut s,
+        &ClientMessage::Request {
+            id: 8,
+            command: Command::Status,
+        },
+    )
+    .unwrap();
+    match wire::read_message::<_, ServerMessage>(&mut s).unwrap() {
+        Some(ServerMessage::Response { id: 8, result }) => {
+            assert!(matches!(result, Ok(Reply::Status(_))), "{result:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    d.shutdown();
+}
+
+/// The same refusal before the handshake: a `Hello` that does not decode is a spelling mistake a
+/// hand-written client makes on its very first message, and it earns the same diagnosis. The
+/// connection does close here — nothing has been negotiated — but the client is told why.
+#[test]
+fn an_undecodable_first_message_is_refused_rather_than_dropped() {
+    let d = start(|_| {});
+    let mut s = std::net::TcpStream::connect(d.tcp_addr.unwrap()).unwrap();
+    // Well-framed bytes that are not any `ClientMessage`: a bare string where a variant was due.
+    wire::write_message(&mut s, &"Helo").unwrap();
+    match wire::read_message::<_, ServerMessage>(&mut s).unwrap() {
+        Some(ServerMessage::Refused { kind, reason }) => {
+            assert_eq!(kind, RefusalKind::Undecodable);
+            assert!(!reason.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    d.shutdown();
 }
 
 #[test]
@@ -185,17 +340,40 @@ fn pushed_frames_become_poses_and_engine_output() {
         std::thread::sleep(Duration::from_millis(15));
     }
     let (mut poses, mut engine, mut frames) = (vec![], 0, 0);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while poses.len() < 10 && Instant::now() < deadline {
+    // Five seconds of *silence*, not five seconds in all (`DMN-18`): a loaded machine delivers
+    // the same ten poses more slowly. And since Live may legitimately drop, the failure asks
+    // the session which happened rather than reporting a short count as a stalled pipeline.
+    let mut last = Instant::now();
+    while poses.len() < 10 {
         match c.next_event(Duration::from_millis(50)).unwrap() {
-            Some(Event::Pose { frame, .. }) => poses.push(frame),
-            Some(Event::Engine { .. }) => engine += 1,
-            Some(Event::Frame { frame, .. }) => {
-                assert_eq!(frame.mode(), Some(Mode::Live));
-                assert!(frame.latency_ms().is_some());
-                frames += 1;
+            Some(e) => {
+                last = Instant::now();
+                match e {
+                    Event::Pose { frame, .. } => poses.push(frame),
+                    Event::Engine { .. } => engine += 1,
+                    Event::Frame { frame, .. } => {
+                        assert_eq!(frame.mode(), Some(Mode::Live));
+                        assert!(frame.latency_ms().is_some());
+                        frames += 1;
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
+            None if last.elapsed() >= Duration::from_secs(5) => {
+                let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+                    panic!()
+                };
+                let s = &list[0];
+                panic!(
+                    "{} of 10 poses, then 5 s of silence; the session reports {} in, {} out, \
+                     {} dropped",
+                    poses.len(),
+                    s.frames_in,
+                    s.frames_out,
+                    s.dropped
+                );
+            }
+            None => {}
         }
     }
     assert_eq!(poses.len(), 10);
@@ -244,7 +422,23 @@ fn take_replay_is_recorded_identically() {
     let src = tmp("replay-src.take");
     let rec = tmp("replay-rec.take");
     write_take(&src, 40);
-    let d = start(|_| {});
+    // What this test asserts is the recording path, which sits *upstream* of the mapper: the
+    // session writes each Perception Stream frame to the Take before it maps it. Running the
+    // real canonical solve 40 times for poses nothing here looks at is what made the test
+    // sensitive to how much CPU the session thread got — under deliberate starvation the
+    // pipeline produced 0 of 40 frames in 10 s, and no deadline can tell that from a stall
+    // (`DMN-18`). With a mapper that produces no poses, a frame costs microseconds, so the
+    // stall budget below really does bound stalling. The default stages are exercised by the
+    // tests that assert poses: `pushed_frames_become_poses_and_engine_output`,
+    // `a_live_session_records_an_engine_clip` and `tests/causality.rs`.
+    let d = start(|c| {
+        c.stages = Arc::new(|_, _| Stages {
+            extraction: Box::new(PassThrough),
+            mapper: Box::new(Slow(Duration::ZERO)),
+            retarget: Box::new(Identity),
+            engine: Box::new(mocap_daemon::pipeline::EngineResampler::new(60.0)),
+        });
+    });
     let mut c = connect(&d);
     let Reply::Take(summary) = c
         .request(Command::LoadTake {
@@ -282,13 +476,20 @@ fn take_replay_is_recorded_identically() {
     })
     .unwrap();
     c.request(Command::StartCapture { session }).unwrap();
-    wait_for(&mut c, Duration::from_secs(10), |e| match e {
-        Event::SessionState {
-            state: SessionState::Finished,
-            ..
-        } => Some(()),
-        _ => None,
-    });
+    // The session's counters are the liveness signal (`DMN-18`), because its events are not
+    // one: it subscribes to no stream, so between `StartCapture` and the `Finished` it is
+    // waiting for there is nothing for an event wait to see, and a 10 s budget on silence was
+    // therefore a 10 s budget on the whole replay. The counters move per frame, so a loaded
+    // machine is merely slow here, and only a replay that has actually stopped fails. It is
+    // also the stronger wait: all 40 frames are through the pipeline and in the writer before
+    // the recording is stopped, so the count below is exact rather than dependent on
+    // `Session::stop_recording`'s own 5 s drain catching up.
+    let info = wait_until_accounted(&mut c, session, 40, Duration::from_secs(10));
+    assert_eq!(
+        (info.state, info.frames_out, info.dropped),
+        (SessionState::Finished, 40, 0),
+        "Transfer never drops"
+    );
     let Reply::Recorded { frames, .. } = c.request(Command::StopRecording { session }).unwrap()
     else {
         panic!()
@@ -423,6 +624,8 @@ fn jobs_can_be_cancelled() {
     d.shutdown();
 }
 
+/// A mapper that produces no poses, after sleeping: `Slow(Duration::ZERO)` is the cheapest
+/// pipeline a session can be given, which is what a test of the *recording* path wants.
 struct Slow(Duration);
 impl Mapper for Slow {
     fn map(&mut self, _f: &Frame, _s: &Style) -> Vec<mocap_core::pose::PoseFrame> {
@@ -458,17 +661,31 @@ fn backpressure(mode: Mode) -> (u64, u64) {
     for i in 0..30 {
         c.push_frame(session, frame(&rig, i, 0.0)).unwrap();
     }
-    // Wait until the pipeline is idle.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Wait until the pipeline is idle. The budget is on the counters *not moving* rather than
+    // on the whole wait (`DMN-18`): a loaded machine takes longer to account for the same 30
+    // frames, and a wall-clock deadline turned that into a short count — a wrong answer to the
+    // back-pressure question, reported as if the policy had dropped frames it never saw.
+    let mut last_change = Instant::now();
+    let mut accounted = 0;
     loop {
         let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
             panic!()
         };
         let s = &list[0];
-        if s.frames_out + s.dropped >= 30 || Instant::now() > deadline {
+        if s.frames_out + s.dropped >= 30 {
             d.shutdown();
             return (s.frames_out, s.dropped);
         }
+        if s.frames_out + s.dropped != accounted {
+            accounted = s.frames_out + s.dropped;
+            last_change = Instant::now();
+        }
+        assert!(
+            last_change.elapsed() < Duration::from_secs(10),
+            "the pipeline stopped at {accounted} of 30 frames ({} out, {} dropped)",
+            s.frames_out,
+            s.dropped
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -515,7 +732,6 @@ fn live_sessions_report_the_governor() {
         }))
         .is_err()
     );
-    let start = Instant::now();
     let mut i = 0;
     let status = loop {
         c.push_frame(session, frame(&rig, i, 0.0)).unwrap();
@@ -525,10 +741,10 @@ fn live_sessions_report_the_governor() {
         {
             break status;
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "no governor report"
-        );
+        // Bounded by the work this loop does, not by the clock (`DMN-18`): each turn pushes a
+        // frame and waits 30 ms for an answer, so on a loaded machine the governor's report is
+        // late in frames too. The count is what the failure names.
+        assert!(i < 2000, "no governor report after {i} pushed frames");
     };
     assert_eq!(status.tier, "canonical");
     assert!(status.frame_time_p50_ms > 0.0);
@@ -548,13 +764,13 @@ fn unix_socket_transport_and_shutdown_request() {
     };
     assert_eq!(s.sessions, 0);
     c.request(Command::Shutdown).unwrap();
-    let t = Instant::now();
-    while !d.is_shut_down() && t.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(d.is_shut_down());
+    // No clock here either (`DMN-18`): `wait` joins the listener threads, so it returns when the
+    // daemon has actually stopped rather than when a deadline says it should have — and it is
+    // the stronger assertion, since the flag alone does not say the listeners are gone. A daemon
+    // that ignored the request hangs here with a backtrace that names the thread, instead of
+    // being reported as a daemon that did not shut down.
     d.wait();
-    assert!(!path.exists());
+    assert!(!path.exists(), "the socket is removed on shutdown");
 }
 
 /// A Live session records its engine output as a glTF clip, over the protocol: the recording

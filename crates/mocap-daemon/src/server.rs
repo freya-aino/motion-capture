@@ -323,8 +323,13 @@ fn serve_connection(inner: &Arc<Inner>, conn: Box<dyn Conn>) -> Result<(), wire:
     });
 
     let result = (|| -> Result<(), wire::WireError> {
-        match wire::read_message::<_, ClientMessage>(&mut reader)? {
-            Some(ClientMessage::Hello { protocol, client })
+        // The first message is read as bytes and decoded here, rather than through
+        // `read_message`, for the same reason as the request loop below: a `Hello` that does not
+        // decode earns a refusal naming the decode error instead of a dropped connection
+        // (`DMN-16`).
+        let first = wire::read_raw(&mut reader)?;
+        match first.as_deref().map(wire::decode::<ClientMessage>) {
+            Some(Ok(ClientMessage::Hello { protocol, client }))
                 if compatible(PROTOCOL_VERSION, protocol) =>
             {
                 tracing::info!(connection = id, client, ?protocol, "client connected");
@@ -337,7 +342,7 @@ fn serve_connection(inner: &Arc<Inner>, conn: Box<dyn Conn>) -> Result<(), wire:
                     Policy::Block,
                 );
             }
-            Some(ClientMessage::Hello { protocol, .. }) => {
+            Some(Ok(ClientMessage::Hello { protocol, .. })) => {
                 outbox.push(
                     ServerMessage::Refused {
                         kind: RefusalKind::IncompatibleVersion,
@@ -348,6 +353,11 @@ fn serve_connection(inner: &Arc<Inner>, conn: Box<dyn Conn>) -> Result<(), wire:
                     },
                     Policy::Block,
                 );
+                return Ok(());
+            }
+            Some(Err(e)) => {
+                let bytes = first.as_deref().map_or(0, <[u8]>::len);
+                outbox.push(undecodable(bytes, &e), Policy::Block);
                 return Ok(());
             }
             _ => {
@@ -361,7 +371,18 @@ fn serve_connection(inner: &Arc<Inner>, conn: Box<dyn Conn>) -> Result<(), wire:
                 return Ok(());
             }
         }
-        while let Some(msg) = wire::read_message::<_, ClientMessage>(&mut reader)? {
+        // Read the frame, then decode it: a message that does not decode is answered and
+        // skipped, not fatal (`DMN-16`). The length prefix is what makes that possible — the
+        // bad message's bytes are already consumed, so the next one starts where it should.
+        while let Some(body) = wire::read_raw(&mut reader)? {
+            let msg = match wire::decode::<ClientMessage>(&body) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::debug!(connection = id, bytes = body.len(), "undecodable: {e}");
+                    outbox.push(undecodable(body.len(), &e), Policy::Block);
+                    continue;
+                }
+            };
             match msg {
                 ClientMessage::Hello { .. } => {}
                 ClientMessage::Request { id: rid, command } => {
@@ -398,6 +419,27 @@ fn serve_connection(inner: &Arc<Inner>, conn: Box<dyn Conn>) -> Result<(), wire:
     outbox.close();
     let _ = writer_thread.join();
     result
+}
+
+/// The answer to a message that did not decode (`DMN-16`).
+///
+/// It carries no request id, and that is the honest answer rather than a gap: the id is a field
+/// *inside* the message that failed to decode, so the daemon does not have one. `Refused` has no
+/// id field at all, so a client correlating replies by id sees a message that is not a
+/// `Response` and does not claim to be one — whereas `Response { id: 0, result: Err(..) }` would
+/// be indistinguishable from the failure of a real request with id 0 (a legal id; this
+/// workspace's own `Client` happens to start at 1, but a hand-written one need not), and would
+/// make the client report the wrong command as having failed. What the client needs instead is
+/// in `reason`: the decoder's own error, which names the offending field and value, and the
+/// message's length, which is how a hand-written codec finds *which* send it was.
+fn undecodable(bytes: usize, e: &wire::WireError) -> ServerMessage {
+    ServerMessage::Refused {
+        kind: RefusalKind::Undecodable,
+        reason: format!(
+            "could not decode a message of {bytes} bytes: {e}; the connection stays open and \
+             this message was skipped, so no request id could be read from it"
+        ),
+    }
 }
 
 fn session(inner: &Inner, id: SessionId) -> Result<Arc<Session>, String> {
