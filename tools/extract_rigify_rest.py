@@ -48,6 +48,22 @@ def main():
     with open(os.path.join(DATA, "canonical_rig.toml"), "rb") as f:
         rig_desc = tomllib.load(f)
 
+    # The version-bump procedure (crates/mocap-rig/SPEC.md, "Baseline version bumps"): this
+    # tool is the only thing that writes the extracted data, so it is where a mismatch between
+    # the pinned baseline and the Blender actually running is named. It is a notice, not an
+    # error -- re-extracting on a new Blender is exactly how a bump is *measured*.
+    pinned = rig_desc["baseline"]["blender"]
+    running = bpy.app.version_string
+    if running != pinned:
+        print(
+            f"NOTE: canonical_rig.toml pins Blender {pinned!r}, this is {running!r}.\n"
+            "      Diff the two output files against the committed ones. No diff means the\n"
+            "      meta-rig is stable across the bump and `[baseline] blender` may be moved\n"
+            "      to this version; a diff means the baseline changed and every joint limit\n"
+            "      and rest offset defined against it has to be re-checked first.",
+            file=sys.stderr,
+        )
+
     addon_utils.enable("rigify", default_set=True)
     bpy.ops.object.armature_human_metarig_add()
     meta = bpy.context.object

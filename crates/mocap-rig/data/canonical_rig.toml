@@ -5,8 +5,11 @@
 # than one = a chain folded into this bone, head of the first to tail of the last).
 # Limits are hard limits in degrees: `x` and `z` bound the swing (rotation about the bone's local
 # X and Z axes), `twist` the rotation about the bone axis (local Y). Soft limits are
-# `soft_ratio` times the hard ones. Positive X is flexion for limbs, spine and fingers
-# (verified against Blender 5.2: elbow and knee bend, fingers curl, spine bends forward).
+# `soft_ratio` times the hard ones. Positive X is flexion for the knee, the shoulder, the spine
+# and the fingers (verified against Blender 5.2: elbow and knee bend, fingers curl, spine bends
+# forward). The hip is the exception and its range says so: the thigh hangs the other way, so
+# `x = -125` is the flexion bound (knee to chest) and `x = +30` the extension one — measured in
+# mocap-physics' `a_knees_to_chest_tuck_is_legal_and_reads_eleven_centimetres_without_adduction`.
 
 schema = 1
 name = "canonical"
@@ -23,7 +26,13 @@ overlap = [
 ]
 
 [baseline]
-blender = "5.2.3"
+# The Blender the shipped baseline was *extracted* from, which is what every rest transform,
+# joint limit and rest offset in this file is defined against. It must agree with the `blender`
+# of rest_pose.toml and the `blender_version` of rigify_human_metarig.json, both of which the
+# extraction tool writes (`a_single_blender_version_claim_runs_through_the_shipped_data`).
+# It is not "the newest Blender that works": the Blender installed here is 5.2.3, which the
+# addon's tests/test_rig_baseline.py re-extracts on and reproduces this baseline byte-identically.
+blender = "5.2.2 LTS"
 rig = "Rigify human meta-rig"
 fixture = "rigify_human_metarig.json"
 
@@ -403,6 +412,16 @@ optional = false
 rotation_order = "XYZ"
 limits = { x = [-5, 100], z = [-5, 5], twist = [-5, 5] }
 
+# The two hips' `z` range is a **free-leg** range: ±45° of abduction/adduction is what one leg
+# can do with the other out of the way. Adduction is +z on the left and -z on the right, so with
+# both legs present the leg capsules start overlapping at 2° of mirrored adduction and read
+# 0.13422 m at the ±13.5° mocap-physics' in-limit sweep draws (PHY-2). It is left at ±45°
+# deliberately: RIG-8 measured both ways of narrowing it — a per-joint adduction bound and an
+# inter-limb bound on the two hips' summed adduction — and neither holds over the legal box
+# (0.071 m survives adduction bounded to 0.75°, 0.060 m survives the inter-limb bound at zero),
+# while one named legal pose with no adduction in it at all reads 0.11526 m. Narrowing a
+# defensible range would buy a figure that is a sample, not a bound: see ../SPEC.md, "What
+# `RIG-8` decided, and what it costs".
 [[bone]]
 name = "thigh_l"
 baseline = ["thigh.L"]
@@ -435,6 +454,7 @@ optional = true
 rotation_order = "XYZ"
 limits = { x = [-40, 60], z = [-10, 10], twist = [-5, 5] }
 
+# `z` is the free-leg range documented at `thigh_l` above; adduction is -z on this side.
 [[bone]]
 name = "thigh_r"
 baseline = ["thigh.R"]
@@ -636,6 +656,72 @@ exported = false
 # kind: axial (bone-axis scale factor sa = 1 + value, perpendicular 1/sqrt(sa)), limb (chain
 # length factor 1 + value), spine_curve (total bend in radians distributed over the chain),
 # shape (morph-target weight on the character), smear (world-space vector component).
+#
+# `[deformation]` is what a consumer reads instead of a constant of its own: the per-group
+# stretch ranges every axial and limb channel is checked against when the rig loads, and the
+# deformation shape-name list (which must be the `shape` channels, in order). Both ranges are
+# offsets from rest and must contain 0; `[0.0, 0.0]` means the group does not deform at all.
+# No character has ever consumed these ranges - see SPEC.md.
+
+[deformation]
+# Morph targets a character carries beyond the face set, in wire order.
+shapes = [
+  "body_squash",
+  "body_stretch",
+  "head_squash",
+  "head_stretch",
+  "jaw_stretch",
+  "eye_squash_l",
+  "eye_squash_r",
+  "cheek_exaggerate",
+  "brow_exaggerate",
+]
+
+# Squash to 0.7 and stretch to 1.4 of rest length on the groups whose bones carry no contact
+# or grip point; 1.3 on the hand and the foot, whose scale also moves the grip and roll pivots
+# rigidly attached to them. The chain (limb) ranges are one-sided: a limb chain stretches for
+# IK reach past its rest length and is never compressed, because compressing a chain is the
+# axial channel's job. The face and the fingers are closed at 0: no engine humanoid accepts
+# per-phalanx scale, and the face deforms through shapes rather than through bone scale.
+[[deformation.group]]
+group = "torso"
+axial = [-0.3, 0.4]
+limb = [0.0, 0.0]
+
+[[deformation.group]]
+group = "head"
+axial = [-0.3, 0.4]
+limb = [0.0, 0.0]
+
+[[deformation.group]]
+group = "face"
+axial = [0.0, 0.0]
+limb = [0.0, 0.0]
+
+[[deformation.group]]
+group = "arm"
+axial = [-0.3, 0.4]
+limb = [0.0, 0.3]
+
+[[deformation.group]]
+group = "hand"
+axial = [-0.3, 0.3]
+limb = [0.0, 0.0]
+
+[[deformation.group]]
+group = "finger"
+axial = [0.0, 0.0]
+limb = [0.0, 0.0]
+
+[[deformation.group]]
+group = "leg"
+axial = [-0.3, 0.4]
+limb = [0.0, 0.3]
+
+[[deformation.group]]
+group = "foot"
+axial = [-0.3, 0.3]
+limb = [0.0, 0.0]
 
 [[channel]]
 name = "stretch_torso"

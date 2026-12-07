@@ -10,9 +10,172 @@ use crate::kinematics::{WorldPose, fk};
 use crate::rig::{ChannelKind, Rig};
 use mocap_core::math::{Quat, Vec3, add, scale, sub};
 use mocap_core::pose::Pose;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 const X: Vec3 = [1.0, 0.0, 0.0];
 const Z: Vec3 = [0.0, 0.0, 1.0];
+
+/// The bundled Canonical Rig, built once per process.
+///
+/// The deformation channels name *canonical* bones, so resolving one onto another rig needs the
+/// canonical rig to say which bone a channel means ([`channel_joints`]). Built once because
+/// `bone_scales` runs per frame.
+fn canonical_rig() -> &'static Rig {
+    static CANONICAL: OnceLock<Rig> = OnceLock::new();
+    CANONICAL.get_or_init(Rig::canonical)
+}
+
+/// Which joint of `rig` each bone the channels name is, or nothing for a bone `rig` does not
+/// carry.
+///
+/// **Why this exists.** A channel's `bones` are canonical bone names, because the canonical rig
+/// owns the deformation layer and a target carries its channels unchanged — while the target's
+/// own bones may have been dropped, inserted and *renamed* by the character
+/// (`mocap_retarget::target::build` does all three, and `mocap-io`'s glTF writer hands this
+/// module the target rig). The name a channel spells and the names the rig answers to are
+/// therefore two vocabularies, and only this says which bone of *this* rig a channel means.
+/// Before `RIG-9` made the name index live, `Rig::idx` answered a renamed target with the
+/// *canonical* index and the scale was written onto whatever bone had moved into it: the panic
+/// `RIG-9` turned that into is what found this.
+///
+/// **The rule, in order.** The bone's **baseline** (Rigify meta-rig) names first, which is the
+/// canonical bone's identity rather than its spelling: a rename rewrites `Joint::name` and
+/// nothing else, a drop clones the joints it keeps, and an inserted bone carries no baseline at
+/// all, so a derived target still names its canonical bones here. Then the canonical spelling,
+/// for a rig that carries no baseline data (an armature from outside this crate, once `IO-6`
+/// can import one) and for a channel on a bone the canonical rig does not have at all, which
+/// can only be meant by name. Then nothing: the bone is absent and the channel writes nothing
+/// for it — see [`bone_scales`].
+///
+/// Identity before spelling, which is the other way round from `mocap-io`'s `bind_joint`
+/// (`IO-5`): there a miss costs a 1 mm triangle's bind, here it deforms the character, so the
+/// key that cannot be fooled by a character reusing a canonical spelling for another bone goes
+/// first. The **lowest** index wins a tie, as `Rig::reindex` does.
+///
+/// Resolving by bone *group* was the other candidate and is too coarse to address a channel:
+/// `Group::Arm` is both arms (`stretch_arm_l` and `stretch_arm_r` are one group), it holds
+/// bones no channel drives (`pelvis` is `Torso`, `clavicle_l` is `Arm`), and the limb channels
+/// mean a specific chain. `RIG-4`'s per-group ranges are a *bound* on what a channel may ask
+/// for, not an addressing scheme.
+fn channel_joints<'a>(rig: &'a Rig) -> BTreeMap<&'a str, usize> {
+    let canonical = canonical_rig();
+    let mut by_baseline: BTreeMap<&[String], &'static str> = BTreeMap::new();
+    for j in &canonical.joints {
+        if !j.baseline.is_empty() {
+            by_baseline.entry(j.baseline.as_slice()).or_insert(&j.name);
+        }
+    }
+    let mut out: BTreeMap<&'a str, usize> = BTreeMap::new();
+    for (i, j) in rig.joints.iter().enumerate() {
+        if let Some(c) = by_baseline.get(j.baseline.as_slice()) {
+            out.entry(c).or_insert(i);
+        }
+    }
+    for j in &canonical.joints {
+        if let Some(i) = rig.index(&j.name) {
+            out.entry(&j.name).or_insert(i);
+        }
+    }
+    for b in rig.channels.iter().flat_map(|c| &c.bones) {
+        if canonical.index(b).is_none()
+            && let Some(i) = rig.index(b)
+        {
+            out.entry(b).or_insert(i);
+        }
+    }
+    out
+}
+
+/// What a target's declared deformation channels amount to, against the canonical rig's ranges
+/// and shape names (SPEC.md, "Deformation layer").
+///
+/// This is the rig-side half of the conformance report's channel check: the canonical rig owns
+/// the ranges, so it owns the comparison. `mocap_retarget::conformance` fills `Report::channels`
+/// from `target.channels` and is where this report is meant to be folded in.
+///
+/// Note what cannot appear here from a *file*: a channel wider than the bone group it drives
+/// allows, because [`Rig::from_toml`] refuses such a description outright, and target rigs load
+/// through the same loader as the canonical one. `out_of_range` is the tighter comparison, per
+/// channel rather than per group, so it is reachable only by a hand-built [`Rig`]. A target that is narrower, or that declares
+/// fewer channels, is conformant; those are the two things a character is free to do.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChannelSupport {
+    /// Canonical channels the target declares, with its own range inside the canonical one.
+    pub supported: Vec<String>,
+    /// Canonical channels the target does not declare. Not a fault: they are ignored.
+    pub unsupported: Vec<String>,
+    /// Channels the target declares that the canonical rig does not define, so nothing would
+    /// ever compute them. A fault: the character is waiting for a channel that cannot arrive.
+    pub unknown: Vec<String>,
+    /// `(channel, target range)` where the target asks for more than the canonical range. A
+    /// fault, and one only a hand-built `Rig` can reach.
+    pub out_of_range: Vec<(String, [f32; 2])>,
+    /// Shape channels the target declares whose name is not in the canonical shape-name list:
+    /// a morph target nothing would ever write to. The other direction is not a fault and
+    /// shows up in `unsupported`, because the canonical list *is* the canonical shape
+    /// channels.
+    pub shape_mismatch: Vec<String>,
+}
+
+impl ChannelSupport {
+    /// Is the target's declaration usable: nothing unknown, nothing out of range?
+    pub fn is_conformant(&self) -> bool {
+        self.unknown.is_empty() && self.out_of_range.is_empty() && self.shape_mismatch.is_empty()
+    }
+
+    /// Every fault, one per line, naming the channels. Empty when there is nothing to say:
+    /// an unsupported channel is not a warning, so a target that declares none says nothing.
+    pub fn describe(&self) -> String {
+        let mut s = String::new();
+        if !self.unknown.is_empty() {
+            let _ = writeln!(s, "unknown channels: {}", self.unknown.join(", "));
+        }
+        for (name, r) in &self.out_of_range {
+            let _ = writeln!(
+                s,
+                "channel {name}: range [{}, {}] is wider than the canonical one",
+                r[0], r[1]
+            );
+        }
+        if !self.shape_mismatch.is_empty() {
+            let _ = writeln!(
+                s,
+                "deformation shapes not in the rig's shape list: {}",
+                self.shape_mismatch.join(", ")
+            );
+        }
+        s
+    }
+}
+
+/// Check `target`'s declared deformation channels against `canonical`'s ranges and shape names.
+pub fn channel_support(canonical: &Rig, target: &Rig) -> ChannelSupport {
+    let mut out = ChannelSupport::default();
+    for c in &target.channels {
+        match canonical.channel(&c.name) {
+            None => out.unknown.push(c.name.clone()),
+            Some(k) => {
+                if c.min < k.min || c.max > k.max {
+                    out.out_of_range.push((c.name.clone(), [c.min, c.max]));
+                } else {
+                    out.supported.push(c.name.clone());
+                }
+                if c.kind == ChannelKind::Shape && !canonical.deformation.shapes.contains(&c.name) {
+                    out.shape_mismatch.push(c.name.clone());
+                }
+            }
+        }
+    }
+    out.unsupported = canonical
+        .channels
+        .iter()
+        .filter(|c| target.channel(&c.name).is_none())
+        .map(|c| c.name.clone())
+        .collect();
+    out
+}
 
 /// Clamp every channel to its range and drop unknown ones.
 pub fn clamp_channels(rig: &Rig, pose: &mut Pose) {
@@ -33,8 +196,20 @@ pub fn scale_channels(pose: &mut Pose, s: f32) {
 /// Per-joint bone-local scale `(x, y, z)`, Y along the bone, from axial and limb channels.
 /// Axial: `y = 1 + v`, `x = z = 1 / sqrt(1 + v)` (volume preserving). Limb: `y *= 1 + v` on each
 /// segment of the chain (the chain length factor distributed over its segments).
+///
+/// The scales are for `rig` — the rig the caller writes them to, which is the *target* rig in
+/// `mocap-io`'s glTF writer — so each channel's bones are resolved against it by
+/// [`channel_joints`] and not by canonical name. A bone the rig does not carry (a dropped
+/// optional bone such as `upper_chest`, or a character this crate cannot identify) takes **no
+/// scale**: the channel's other bones still take theirs, and nothing is written onto a bone
+/// that is not the one the channel means. An absent bone's scale is deliberately *not* folded
+/// onto its parent the way its rotation would be (`Rig::folded`): a scale on an ancestor scales
+/// every bone under it, which is the wrong bones rather than a near-enough one. Both the axial
+/// and the limb factor are per bone, so a shorter chain still scales the bones it has by the
+/// factor the channel asked for.
 pub fn bone_scales(rig: &Rig, pose: &Pose) -> Vec<Vec3> {
     let mut s = vec![[1.0f32; 3]; rig.len()];
+    let bones = channel_joints(rig);
     for c in &rig.channels {
         let v = pose
             .channels
@@ -46,7 +221,9 @@ pub fn bone_scales(rig: &Rig, pose: &Pose) -> Vec<Vec3> {
             continue;
         }
         for b in &c.bones {
-            let j = rig.idx(b);
+            let Some(j) = bones.get(b.as_str()).copied() else {
+                continue;
+            };
             match c.kind {
                 ChannelKind::Axial => {
                     let sa = 1.0 + v;
@@ -63,7 +240,14 @@ pub fn bone_scales(rig: &Rig, pose: &Pose) -> Vec<Vec3> {
 
 /// Fold the spine-curve channels into rotations: the total forward (about local X, flexion)
 /// and lateral (about local Z) bend is distributed evenly over the chain.
+///
+/// The chain is resolved against `rig` ([`channel_joints`]), and the bend is distributed over
+/// the bones `rig` actually carries, so a character without an `upper_chest` bends by the angle
+/// the channel asked for over three bones instead of four. Unlike a scale, a rotation *is* the
+/// thing the optional-bone rule folds into the parent, so keeping the total is the faithful
+/// reading of "total bend distributed over the chain".
 pub fn apply_spine_curve(rig: &Rig, pose: &mut Pose) {
+    let bones = channel_joints(rig);
     for c in rig
         .channels
         .iter()
@@ -75,13 +259,17 @@ pub fn apply_spine_curve(rig: &Rig, pose: &mut Pose) {
             .copied()
             .unwrap_or(0.0)
             .clamp(c.min, c.max);
-        if v == 0.0 || c.bones.is_empty() {
+        let chain: Vec<usize> = c
+            .bones
+            .iter()
+            .filter_map(|b| bones.get(b.as_str()).copied())
+            .collect();
+        if v == 0.0 || chain.is_empty() {
             continue;
         }
         let axis = if c.name.ends_with("lateral") { Z } else { X };
-        let per = Quat::from_axis_angle(axis, v / c.bones.len() as f32);
-        for b in &c.bones {
-            let j = rig.idx(b);
+        let per = Quat::from_axis_angle(axis, v / chain.len() as f32);
+        for j in chain {
             pose.rotations[j] = (pose.rotations[j] * per).normalized();
         }
     }
@@ -216,6 +404,206 @@ mod tests {
     use super::*;
     use crate::kinematics::rest_pose;
     use mocap_core::math::distance;
+
+    /// A rig shaped like `mocap-cli`'s foreign character: `upper_chest` dropped — which shifts
+    /// every index after it — and every bone renamed, with the name index repaired the way
+    /// `mocap_retarget::target::build` does (`RIG-9`). The rest of the rig (groups, baselines,
+    /// channels) is untouched, which is what a derivation leaves behind.
+    fn foreign(rig: &Rig) -> Rig {
+        let (drop, chest) = (rig.idx("upper_chest"), rig.idx("chest"));
+        let shift = |k: usize| if k < drop { k } else { k - 1 };
+        let mut out = rig.clone();
+        out.joints.remove(drop);
+        for j in out.joints.iter_mut() {
+            j.parent = j
+                .parent
+                .map(|p| if p == drop { shift(chest) } else { shift(p) });
+            j.children.clear();
+            j.mirror = shift(j.mirror);
+            j.name = format!("char:{}", j.name);
+        }
+        for i in 0..out.joints.len() {
+            if let Some(p) = out.joints[i].parent {
+                out.joints[p].children.push(i);
+            }
+        }
+        out.system.clear();
+        out.markers.clear();
+        out.reindex();
+        out
+    }
+
+    /// The channels name canonical bones and `bone_scales` writes onto the rig it is
+    /// handed, which in the glTF writer is the *target* rig. A character that renamed its bones
+    /// must get its scales on the bones the channel means.
+    ///
+    /// This is the test that should have existed. Before `RIG-9` the stale name index answered
+    /// `idx("spine")` with the canonical index and the scale was written onto whatever bone had
+    /// moved into it — on this rig, `upper_chest`'s canonical index holds `neck` — so the
+    /// assertions below would have failed; after `RIG-9` and before this fix, `idx` panicked on
+    /// the same lookup, which is how the wrong-bone write was finally found.
+    #[test]
+    fn a_renamed_target_takes_its_scales_on_the_bones_the_channel_means() {
+        let canonical = Rig::canonical();
+        let target = foreign(&canonical);
+        assert_eq!(target.len(), canonical.len() - 1);
+        for n in ["spine", "chest", "upper_chest", "neck", "upper_arm_l"] {
+            assert!(target.index(n).is_none(), "the target spells no bone '{n}'");
+        }
+        let joint = |n: &str| target.index(&format!("char:{n}")).expect("renamed bone");
+
+        let mut p = rest_pose(&target);
+        p.channels.insert("stretch_torso".into(), 0.4);
+        p.channels.insert("limb_arm_l".into(), 0.2);
+        let s = bone_scales(&target, &p);
+
+        // The torso channel drives `spine`, `chest` and the absent `upper_chest`; the arm's
+        // limb channel drives the left arm chain. Everything else is exactly unscaled, which is
+        // what a wrong-bone write would break.
+        let want: BTreeMap<usize, f32> = [
+            (joint("spine"), 1.4),
+            (joint("chest"), 1.4),
+            (joint("upper_arm_l"), 1.2),
+            (joint("forearm_l"), 1.2),
+        ]
+        .into_iter()
+        .collect();
+        for (i, v) in s.iter().enumerate() {
+            match want.get(&i) {
+                Some(y) => assert!((v[1] - y).abs() < 1e-6, "{} {v:?}", target.joints[i].name),
+                None => assert_eq!(*v, [1.0; 3], "{} took a scale", target.joints[i].name),
+            }
+        }
+        // Named for the record: the bone that now sits at the canonical `upper_chest` index is
+        // `neck`, and the dropped bone's scale must not have landed on it (nor on its parent).
+        assert_eq!(joint("neck"), canonical.idx("upper_chest"));
+        assert_eq!(s[joint("neck")], [1.0; 3]);
+    }
+
+    /// The other half: a target that *dropped* optional bones. An absent bone takes
+    /// no scale at all — the channel's remaining bones take theirs — and nothing panics, for the
+    /// shipped toe-less profile (`RIG-5`) as well as for a dropped `upper_chest`.
+    ///
+    /// A spine-curve channel is the one exception to "the absent bone's share is dropped": a
+    /// rotation is what the optional-bone rule folds into the parent, so the total bend the
+    /// channel asked for is distributed over the bones the rig has.
+    #[test]
+    fn an_absent_bone_takes_no_scale_and_the_bend_keeps_its_total() {
+        let canonical = Rig::canonical();
+        let toeless = Rig::toeless();
+        let mut p = rest_pose(&toeless);
+        p.channels.insert("stretch_foot_l".into(), 0.3);
+        let s = bone_scales(&toeless, &p);
+        assert!((s[toeless.idx("foot_l")][1] - 1.3).abs() < 1e-6);
+        assert_eq!(s.len(), toeless.len());
+        for (i, v) in s.iter().enumerate() {
+            assert!(i == toeless.idx("foot_l") || *v == [1.0; 3]);
+        }
+
+        // A dropped `upper_chest`, with the names renamed too: two of the three torso bones
+        // take the scale and the third's share is simply not written.
+        let target = foreign(&canonical);
+        let joint = |n: &str| target.index(&format!("char:{n}")).expect("renamed bone");
+        let mut p = rest_pose(&target);
+        p.channels.insert("stretch_torso".into(), 0.4);
+        let scaled = bone_scales(&target, &p)
+            .iter()
+            .filter(|v| **v != [1.0; 3])
+            .count();
+        assert_eq!(scaled, 2, "only the torso bones the target carries");
+
+        // The spine curve runs over the chain the target has: `spine`, `chest`, `neck`, and the
+        // total is the 0.6 rad the channel asked for.
+        let mut p = rest_pose(&target);
+        p.channels.insert("spine_bend_forward".into(), 0.6);
+        apply_spine_curve(&target, &mut p);
+        let bent: Vec<f32> = p
+            .rotations
+            .iter()
+            .map(|r| r.angle_to(Quat::IDENTITY))
+            .collect();
+        for n in ["spine", "chest", "neck"] {
+            assert!(
+                (bent[joint(n)] - 0.2).abs() < 1e-5,
+                "{n}: {}",
+                bent[joint(n)]
+            );
+        }
+        assert!((bent.iter().sum::<f32>() - 0.6).abs() < 1e-5, "{bent:?}");
+    }
+
+    /// `RIG-4`, target side: a character that declares the canonical channels is supported, a
+    /// narrower range is its own business, and the two things that are faults are named.
+    ///
+    /// The toe-less profile is here too (`RIG-5`): it carries the canonical deformation layer
+    /// unchanged, so the report has nothing to warn about.
+    #[test]
+    fn a_target_is_checked_against_the_canonical_channel_ranges() {
+        let rig = Rig::canonical();
+        let full = channel_support(&rig, &rig);
+        assert!(full.is_conformant());
+        assert_eq!(full.supported.len(), rig.channels.len());
+        assert!(full.unsupported.is_empty());
+        assert_eq!(
+            full.describe(),
+            "",
+            "the identity target warns about nothing"
+        );
+
+        // A toe-less target is accepted with no spurious warnings.
+        let toeless = channel_support(&rig, &Rig::toeless());
+        assert_eq!(toeless, full);
+
+        // A character that supports two channels, one of them narrowed, is conformant and the
+        // seven it does not support are listed without being faults.
+        let mut thin = rig.clone();
+        thin.channels
+            .retain(|c| c.name.starts_with("stretch_torso") || c.name == "body_squash");
+        thin.channels[0].max = 0.1;
+        let r = channel_support(&rig, &thin);
+        assert!(r.is_conformant(), "{}", r.describe());
+        assert_eq!(r.supported, ["stretch_torso", "body_squash"]);
+        assert_eq!(r.unsupported.len(), rig.channels.len() - 2);
+        assert_eq!(r.describe(), "");
+
+        // Wider than the canonical range, and a channel nothing computes: both faults, both
+        // named. A rig description cannot reach the first (the loader refuses it), so this is
+        // the hand-built case.
+        let mut bad = rig.clone();
+        bad.channels[0].max = 0.9;
+        bad.channels.push(crate::rig::Channel {
+            name: "tail_wag".into(),
+            kind: ChannelKind::Shape,
+            bones: vec![],
+            min: 0.0,
+            max: 1.0,
+        });
+        let r = channel_support(&rig, &bad);
+        assert!(!r.is_conformant());
+        assert_eq!(
+            r.out_of_range,
+            [(rig.channels[0].name.clone(), [-0.3, 0.9])]
+        );
+        assert_eq!(r.unknown, ["tail_wag"]);
+        let d = r.describe();
+        assert!(
+            d.contains("tail_wag") && d.contains(&rig.channels[0].name),
+            "{d}"
+        );
+
+        // A shape channel whose name is not in the rig's shape list is a mismatch: the
+        // character would carry a morph target nothing ever writes to.
+        let mut shape = rig.clone();
+        let i = shape
+            .channels
+            .iter()
+            .position(|c| c.name == "body_squash")
+            .unwrap();
+        shape.channels[i].name = "stretch_torso".into();
+        let r = channel_support(&rig, &shape);
+        assert_eq!(r.shape_mismatch, ["stretch_torso"]);
+        assert!(!r.is_conformant());
+    }
 
     /// The `s = 0` invariant, asserted bitwise and for a pose that carries no channel entries
     /// at all (not just entries that happen to be zero).

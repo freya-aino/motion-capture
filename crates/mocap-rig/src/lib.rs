@@ -11,7 +11,7 @@ pub mod rig;
 pub mod solver;
 
 pub use kinematics::{WorldPose, fk, fk_into, rest_pose};
-pub use rig::{Group, Rig};
+pub use rig::{Group, Profile, Rig};
 
 /// Deterministic generators for invariant tests, shared with the crates that build on the
 /// rig. Behind the `testutil` feature and outside the public API guarantee: it exists so

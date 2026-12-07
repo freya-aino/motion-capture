@@ -27,14 +27,60 @@ fn v3(v: &Value) -> [f32; 3] {
     [0, 1, 2].map(|i| a[i].as_f64().unwrap() as f32)
 }
 
+/// `RIG-7`: one Blender version claim, and it is the one the data was extracted from.
+///
+/// The rig description's `[baseline] blender` used to read 5.2.3 while both extracted files
+/// recorded `5.2.2 LTS`, so the pin and the data disagreed and nothing failed. They are now
+/// compared exactly rather than by series, because the series comparison is what let the
+/// third digit drift: `5.2.3` and `5.2.2 LTS` have the same series.
 #[test]
-fn fixture_is_from_the_pinned_blender_series() {
+fn a_single_blender_version_claim_runs_through_the_shipped_data() {
     let fx = fixture();
     let rig = Rig::canonical();
-    let version = fx["blender_version"].as_str().unwrap();
-    let series = |v: &str| v.split('.').take(2).collect::<Vec<_>>().join(".");
-    assert_eq!(series(version), series(&rig.baseline.blender));
-    assert!(rig.rest_source.starts_with(&series(&rig.baseline.blender)));
+    // rest_pose.toml's `blender`, which the extraction tool writes.
+    assert_eq!(rig.rest_source, "5.2.2 LTS");
+    // rigify_human_metarig.json's `blender_version`, written by the same run.
+    assert_eq!(
+        fx["blender_version"].as_str(),
+        Some(rig.rest_source.as_str())
+    );
+    // canonical_rig.toml's `[baseline] blender`, which is hand-authored and so is the one that
+    // can drift away from the data.
+    assert_eq!(rig.baseline.blender, rig.rest_source);
+}
+
+/// `RIG-7`'s drift check is **delegated, not duplicated**, and this is the pointer.
+///
+/// The check is "re-run `tools/extract_rigify_rest.py` and compare its output with the shipped
+/// files". Running it needs a Blender with Rigify, which this crate's tests do not have and
+/// cannot have: the tool is a `bpy` script. The addon's test suite does have one, and
+/// `addons/blender/tests/test_rig_baseline.py` already performs exactly that comparison
+/// number by number, skipping with a message where Blender is absent. A second copy here could
+/// only shell out to the same Blender and compare the same files, so what is asserted instead
+/// is that the delegate still exists and still names the two things it compares — a rename or
+/// a deletion of the drift check is then a named failure in this crate rather than a silence.
+#[test]
+fn the_baseline_drift_check_lives_in_the_addon_suite() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../addons/blender/tests/test_rig_baseline.py");
+    let src = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}\n`RIG-7`'s baseline drift check lives here; if it moved, update this test \
+             and crates/mocap-rig/SPEC.md's \"Baseline version bumps\" section.",
+            path.display()
+        )
+    });
+    for want in [
+        "extract_rigify_rest.py",
+        "rest_pose.toml",
+        "rigify_human_metarig.json",
+    ] {
+        assert!(
+            src.contains(want),
+            "{} no longer names {want}",
+            path.display()
+        );
+    }
 }
 
 #[test]
