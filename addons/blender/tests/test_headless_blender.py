@@ -1421,6 +1421,567 @@ class RealDaemonSession(unittest.TestCase):
         sys.stderr.write("\n" + measured[0][len("MEASURED ") :] + "\n")
 
 
+# ======================================================================================
+# The armature the addon is standing on, sent to the real daemon (`ADD-12`)
+# ======================================================================================
+
+#: The roll put on every bone, in radians, plus 0.01 per bone so no two bones are rolled alike.
+#:
+#: 0.4 rad is about 23 degrees: far enough that a frame which lost its roll is a visibly
+#: different character, and not so far that the rig stops being one `automap` can place. The
+#: per-bone increment is what makes this a *rig* whose frames are rolled rather than one rigid
+#: twist of the whole armature, which a single conjugation could still have reproduced by luck.
+ROLL_RAD = 0.4
+
+#: What the Rigify metarig costs as a `TargetArmature`, in bytes of CBOR, recorded.
+#:
+#: The same discipline `mocap-core`'s `encoding_cost_of_an_inline_armature_is_recorded` applies
+#: to the 55-bone Mixamo import (6,709 bytes): the figure is a property of the encoding and the
+#: fixture, so reopening "inline, or a path" stays a measurement. It is the **payload alone**,
+#: not the whole `CreateSession`, which is what makes it comparable with that number.
+#:
+#: Not comparable *per bone*, though, and the reason is this package's encoder: it always writes
+#: 64-bit floats where `ciborium` writes the narrowest lossless width, so 139 bytes a bone here
+#: against Rust's 122 is the float width and not the character. What the number is good for is
+#: the comparison that matters -- 2.1 of the 10,399-byte reference frame in `mocap-core`'s
+#: README, sent once per session rather than sixty times a second.
+ARMATURE_BYTES = 22119
+
+#: Metres, for every geometric comparison in the session.
+#:
+#: A millimetre is four orders of magnitude above what actually arrives -- the described tail
+#: lands 1.9e-07 m from Blender's own tail, measured -- and three below a bone. It is a
+#: tolerance on an `f32` wire format carrying a metre-scale rig, not a hedge.
+ARMATURE_TOLERANCE = 1e-3
+
+ARMATURE_SESSION = '''
+"""Runs inside `blender -b`: hands a real Blender armature to the real `mocap serve` (`ADD-12`).
+
+Three sessions, all three created by the operator an animator presses, with `send_armature` on:
+
+* the **whole Rigify metarig, rolled** -- 159 bones -- whose `DescribeRig` is the criterion;
+* the same rig with its face chain deleted, rolled, pushed one frame;
+* and that rig **un-rolled**, pushed the same frame.
+
+The third exists because the roll is invisible in a description by construction: a tail cannot
+carry it, which is the whole reason `ArmatureBone` states a frame. What a roll does change is
+the character the daemon builds, so the last two sessions differ in nothing but their bones'
+`rest_rotation` -- asserted field by field, here, before anything is sent -- and the poses they
+answer the same pushed frame with are compared.
+"""
+
+import json
+import math
+import os
+import sys
+
+sys.path.insert(0, os.environ["MOCAP_ADDON_ROOT"])
+sys.path.insert(0, os.environ["MOCAP_TESTS_ROOT"])
+
+import addon_utils
+import bpy
+
+import blender_space
+import mocap_blender
+import waiting
+from mocap_blender import cbor, convert, protocol
+from mocap_blender.runtime import runtime
+from mocap_blender.ui import properties
+
+with open(os.environ["MOCAP_EXPECT"]) as f:
+    expect = json.load(f)
+
+TOLERANCE = expect["tolerance"]
+ROLL = expect["roll"]
+#: The `like` hints `rigmap` finds on a Rigify metarig: the 50 of 55 canonical joints its own
+#: names match, which `tests/test_rigmap.py` pins against the rig data. Passed in rather than
+#: recomputed, so this session is held to the number that test owns.
+HINTED = expect["hinted"]
+#: What the payload costs in bytes of CBOR, recorded by the outer module: see `ARMATURE_BYTES`.
+BYTES = expect["bytes"]
+socket_path = os.environ["MOCAP_SOCKET"]
+
+
+def close(a, b, what, tol=None):
+    limit = TOLERANCE if tol is None else tol
+    assert abs(float(a) - float(b)) <= limit, "%s: %s != %s" % (what, a, b)
+
+
+def close3(a, b, what, tol=None):
+    for index, (x, y) in enumerate(zip(a, b)):
+        close(x, y, "%s[%d]" % (what, index), tol)
+
+
+def axes(q):
+    """The three axes of the frame `q` stands for, as `(x, y, z)` triples.
+
+    A quaternion and its negation are one rotation, so two frames are compared through their
+    axes and never component by component.
+    """
+    return [
+        convert.quat_rotate(tuple(q), axis)
+        for axis in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    ]
+
+
+# -- the scene: a real Rigify metarig, with every bone rolled -------------------------------
+
+addon_utils.enable("rigify", default_set=True)
+bpy.ops.object.armature_human_metarig_add()
+rig = bpy.context.object
+rig.name = "rolled_rig"
+arm = rig.data
+
+# Blender states a bone's head twice -- `head_local`, and the translation of `matrix_local` --
+# and `armature.read` takes it off the matrix so the head and the frame cannot disagree about
+# where the bone is. The two statements are held equal here rather than assumed.
+for bone in arm.bones:
+    close3(
+        bone.head_local,
+        [bone.matrix_local[r][3] for r in range(3)],
+        "head of " + bone.name,
+        1e-6,
+    )
+
+
+def geometry():
+    return dict(
+        (b.name, (tuple(b.head_local), tuple(b.tail_local), b.length)) for b in arm.bones
+    )
+
+
+def frames():
+    """Every bone frame as Blender's own `matrix_local.to_quaternion()`, `(w, x, y, z)`."""
+    return dict((b.name, tuple(b.matrix_local.to_quaternion())) for b in arm.bones)
+
+
+#: A per-bone number keyed by **name**, so a bone's roll does not depend on which other bones
+#: are present: the pose pair below deletes the face chain between the roll and the un-roll.
+ROLL_INDEX = dict(
+    (name, index) for index, name in enumerate(sorted(b.name for b in arm.bones))
+)
+
+
+def roll_every_bone(sign=1.0):
+    """Roll (or un-roll) every bone about its own Y; returns `{bone: radians applied}`.
+
+    A different angle per bone, so this is a rig whose frames are rolled rather than one rigid
+    twist of the whole armature -- which a single wrong conjugation could still have reproduced.
+    """
+    applied = {}
+    bpy.ops.object.mode_set(mode="EDIT")
+    for edit_bone in arm.edit_bones:
+        delta = sign * (ROLL + 0.01 * ROLL_INDEX[edit_bone.name])
+        edit_bone.roll += delta
+        applied[edit_bone.name] = delta
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return applied
+
+
+before, before_frames = geometry(), frames()
+rolls = roll_every_bone()
+after, after_frames = geometry(), frames()
+
+# The Blender half of `an_armature_bone_carries_a_frame_a_tail_cannot_express`
+# (`crates/mocap-core/tests/protocol.rs`): a roll about a bone's own Y moves no head, no tail
+# and no length -- and moves every frame. So a client sending head and tail would send one
+# payload for these two characters, and this is the measurement that says so.
+assert set(before) == set(after), "the roll changed the bone set"
+for name in before:
+    close3(before[name][0], after[name][0], "head of " + name, 1e-6)
+    close3(before[name][1], after[name][1], "tail of " + name, 1e-6)
+    close(before[name][2], after[name][2], "length of " + name, 1e-6)
+turned = [
+    name
+    for name in before_frames
+    if max(abs(a - b) for a, b in zip(before_frames[name], after_frames[name])) > 1e-3
+]
+assert len(turned) == len(before_frames), (len(turned), len(before_frames))
+
+mocap_blender.register()
+
+settings = bpy.context.scene.mocap
+settings.socket_path = socket_path
+settings.use_tcp_fallback = False
+settings.daemon_path = os.environ["MOCAP_BIN"]
+settings.daemon_args = "serve"
+settings.daemon_timeout = 60.0
+settings.mode = protocol.Mode.LIVE
+settings.take_path = ""
+settings.target_armature = rig
+# `ADD-12`'s toggle: the session's character is this armature, inline.
+settings.send_armature = True
+
+# -- what the addon will send, read off the scene ------------------------------------------
+read = properties.scene_armature(bpy.context)
+assert read is not None, "the addon read no armature off a scene that has one"
+assert len(read) == len(arm.bones), (len(read), len(arm.bones))
+assert read.roots == ("spine",), read.roots
+assert len(read.hinted) == HINTED, (len(read.hinted), HINTED, read.summary())
+payload = read.payload()
+assert payload["schema"] == protocol.ARMATURE_SCHEMA, payload["schema"]
+assert payload["name"] == "rolled_rig", payload["name"]
+# What the form costs, recorded rather than bounded, on the character a user actually has.
+assert len(cbor.dumps(payload)) == BYTES, (len(cbor.dumps(payload)), BYTES)
+
+# Bone for bone, against Blender rather than against the addon's own converter: the head and
+# the tail through `blender_space` -- the SPEC's Y-up/Z-up rule written out a second time -- and
+# the frame against `mathutils`' own `to_quaternion`, which is the one thing in this scene that
+# reads a rest matrix without going through `convert.basis_quaternion`.
+by_name = dict((b["name"], b) for b in payload["bones"])
+assert set(by_name) == set(b.name for b in arm.bones)
+for bone in arm.bones:
+    sent = by_name[bone.name]
+    close3(blender_space.position_to_blender(sent["rest_head"]), bone.head_local,
+           "sent head of " + bone.name, 1e-6)
+    close(sent["length"], bone.length, "sent length of " + bone.name, 1e-6)
+    mathutils_frame = convert.frame_from_blender_wxyz(bone.matrix_local.to_quaternion())
+    for got, want in zip(axes(sent["rest_rotation"]), axes(mathutils_frame)):
+        close3(got, want, "sent frame of " + bone.name, 1e-5)
+    parent = sent["parent"]
+    if bone.parent is None:
+        assert parent is None, bone.name
+    else:
+        assert payload["bones"][parent]["name"] == bone.parent.name, bone.name
+        assert parent < payload["bones"].index(sent), "a parent after its child"
+
+# The addon's own launch path, through the operator an animator presses.
+assert bpy.ops.mocap.launch_daemon() == {"FINISHED"}
+process = runtime.daemon
+assert process is not None and process.running, "launch_daemon kept no running handle"
+sessions = []
+try:
+    assert bpy.ops.mocap.connect() == {"FINISHED"}
+    runtime.client.wait_until_connected(timeout=60.0)
+    assert runtime.client.connected, runtime.client.error
+    welcome = runtime.client.welcome
+    assert welcome.server.startswith("mocap-daemon "), welcome.server
+    # The form is gated on this name, and this is the real daemon advertising it.
+    assert protocol.CAPABILITY_SESSION_ARMATURE in welcome.capabilities, welcome.capabilities
+    assert runtime.client.supports(protocol.CAPABILITY_SESSION_ARMATURE)
+
+    # Every message as it arrived, teed off the client's own queue: the poses below are read
+    # from the daemon's bytes rather than from the addon's record of them.
+    wire = []
+    queued = runtime.client.drain
+
+    def teed(limit=256):
+        messages = queued(limit)
+        wire.extend(messages)
+        return messages
+
+    runtime.client.drain = teed
+
+    def pump():
+        return runtime.drain()
+
+    def create(name):
+        """One session through the operator, with the scene's armature as its character."""
+        rig.name = name
+        before_count = len(sessions)
+        assert bpy.ops.mocap.create_session() == {"FINISHED"}
+        waiting.until(
+            pump,
+            lambda: runtime.session is not None
+            and runtime.session not in sessions
+            and runtime.rig_described
+            and not runtime.rig_pending,
+            what="the session for %s and its rig description" % name,
+        )
+        sessions.append(runtime.session)
+        assert len(sessions) == before_count + 1
+        return runtime.session, runtime.rig
+
+    # -- the criterion: the whole rolled armature, and the session's own `DescribeRig` -------
+    whole, described = create("rolled_rig")
+    # The joints the session's poses are in are this armature's own, in this armature's order.
+    assert list(described.names) == [b["name"] for b in payload["bones"]], described.names
+    assert len(described) == len(arm.bones), (len(described), len(arm.bones))
+    assert "pelvis" not in described.names, "it is not the canonical rig"
+    # `CORE-12`'s geometry, for a character the daemon had never seen until this message.
+    assert described.has_rest_geometry(), described.summary()
+    # And it is the geometry *this scene* has: head and tail, back in Blender's own axes
+    # through `blender_space`. The tail is the assertion that matters -- the daemon has no tail
+    # to echo, it rebuilds one from `rest_rotation` and `length`, so a tail that lands on
+    # Blender's own is the frame arriving and being read.
+    worst_head = worst_tail = 0.0
+    for index, name in enumerate(described.names):
+        bone = arm.bones[name]
+        rest = described.bone(index)
+        head = blender_space.position_to_blender(rest.head)
+        tail = blender_space.position_to_blender(rest.tail)
+        close3(head, bone.head_local, "described head of " + name)
+        close3(tail, bone.tail_local, "described tail of " + name)
+        close(rest.length(), bone.length, "described length of " + name)
+        worst_head = max(worst_head, max(abs(a - b) for a, b in zip(head, bone.head_local)))
+        worst_tail = max(worst_tail, max(abs(a - b) for a, b in zip(tail, bone.tail_local)))
+        parent = described.parent_name(index)
+        assert parent == (None if bone.parent is None else bone.parent.name), name
+    # The `like` hints did something measurable: a rig built with none inherits every bone's
+    # parameters from the canonical root, so every joint would be in that bone's group.
+    groups = set(described.groups)
+    assert len(groups) > 1, groups
+    for group in ("torso", "arm", "leg", "hand", "finger", "foot", "face"):
+        assert group in groups, (group, sorted(groups))
+
+    # -- the roll, which no description can carry: two characters that differ only in it ------
+    # The face chain is deleted for this pair and the reason is cost, measured: the retarget's
+    # per-frame work grows with the bone count -- 10.2 s for the 159-bone rig against 1.7 s for
+    # the 67-bone one on the machine this was written on, in a debug build -- and the roll is on
+    # every bone of both rigs either way. The criterion above is asserted on the whole rig,
+    # which costs 0.2 s because it pushes no frame.
+    bpy.ops.object.mode_set(mode="EDIT")
+    doomed = []
+
+    def collect(edit_bone):
+        doomed.append(edit_bone)
+        for child in edit_bone.children:
+            collect(child)
+
+    collect(arm.edit_bones["face"])
+    for edit_bone in doomed:
+        arm.edit_bones.remove(edit_bone)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    faceless = len(arm.bones)
+    assert faceless < len(payload["bones"]), faceless
+
+    rolled_read = properties.scene_armature(bpy.context)
+    rolled_session, _ = create("rolled_pair")
+    unrolled = roll_every_bone(sign=-1.0)
+    for name, delta in unrolled.items():
+        close(delta, -rolls[name], "the un-roll of " + name, 1e-9)
+    plain_read = properties.scene_armature(bpy.context)
+    plain_session, _ = create("plain_pair")
+
+    # The two payloads differ in `rest_rotation` and in **nothing else**, which is what makes
+    # the pose difference below attributable to the roll rather than to the rig. The names, the
+    # hierarchy and the hints are equal *exactly*; the head and the length to float noise,
+    # because setting `roll` has Blender recompute the bone's matrix, so a roll and its exact
+    # negation is a round trip through that recomputation rather than a no-op.
+    assert len(rolled_read) == len(plain_read) == faceless
+    for a, b in zip(rolled_read.bones, plain_read.bones):
+        assert a["name"] == b["name"], (a["name"], b["name"])
+        assert a["parent"] == b["parent"], a["name"]
+        assert a["like"] == b["like"], a["name"]
+        close3(a["rest_head"], b["rest_head"], "the head of " + a["name"], 1e-6)
+        close(a["length"], b["length"], "the length of " + a["name"], 1e-6)
+    apart = max(
+        max(abs(x - y) for x, y in zip(a["rest_rotation"], b["rest_rotation"]))
+        for a, b in zip(rolled_read.bones, plain_read.bones)
+    )
+    assert apart > 0.1, apart
+
+    # The frame to push: the daemon's **own** rig's rest heads with a per-joint offset, so the
+    # input is canonical and identical for both sessions. Camera input is external to this
+    # workspace (`addons/blender/SPEC.md`), so a synthetic frame is what there is; what is
+    # under test is the character, not the solve.
+    canonical = runtime.client.describe_rig(timeout=60.0)
+    assert canonical.has_rest_geometry(), canonical.summary()
+    joints = [
+        {
+            "joint_id": index,
+            "position": [
+                canonical.bone(index).head[0],
+                canonical.bone(index).head[1],
+                canonical.bone(index).head[2] + 0.2 * math.sin(index),
+            ],
+            "rotation": None,
+            "confidence": 1.0,
+        }
+        for index in range(len(canonical))
+    ]
+    pushed = {
+        "session_id": "add12",
+        "frame_index": 0,
+        "timestamp": 0.0,
+        "quality": 1.0,
+        "subjects": [
+            {
+                "track_id": 1,
+                "body": {
+                    "skeleton_id": protocol.CANONICAL_SKELETON,
+                    "space": "world",
+                    "joints": joints,
+                },
+            }
+        ],
+    }
+
+    poses = {}
+
+    def collect_poses():
+        """One drain on the main thread, keeping every pose by the character that answered."""
+        handled = pump()
+        for message in wire:
+            if protocol.server_message_kind(message) != "Event":
+                continue
+            event = protocol.variant_payload(message)
+            if protocol.variant_name(event) != "Pose":
+                continue
+            frame = protocol.variant_payload(event)["frame"]
+            poses[frame["skeleton_id"]] = frame["pose"]["rotations"]
+        return handled
+
+    for session in (rolled_session, plain_session):
+        assert runtime.client.call(protocol.Commands.subscribe(session, ["Poses"])) == "Ok"
+        assert runtime.client.call(protocol.Commands.start_capture(session)) == "Ok"
+    for session in (rolled_session, plain_session):
+        runtime.client.push_frame(session, pushed)
+    # `DMN-18`: the budget is on silence and never on the solve, which is minutes on a loaded
+    # machine and not a defect.
+    waiting.until(
+        collect_poses,
+        lambda: {"rolled_pair", "plain_pair"} <= set(poses),
+        what=lambda: "a pose from each character (%s so far)" % sorted(poses),
+    )
+    for name in ("rolled_pair", "plain_pair"):
+        assert len(poses[name]) == faceless, (name, len(poses[name]), faceless)
+    moved = max(
+        abs(x - y)
+        for a, b in zip(poses["rolled_pair"], poses["plain_pair"])
+        for x, y in zip(a, b)
+    )
+    # The roll reached the rig the daemon built: two characters whose heads, tails, lengths and
+    # hierarchy are identical answer one frame with different poses, and the only thing that
+    # differs between them is the component a tail cannot carry.
+    assert moved > 1e-3, moved
+
+    print(
+        "MEASURED %d bones rolled %.2f rad and sent inline as %d bytes of CBOR: %d joints "
+        "described, %d hinted, head within %.1e m and tail within %.1e m of Blender's own, "
+        "%d-bone pair %.3f apart in pose"
+        % (
+            len(turned),
+            ROLL,
+            len(cbor.dumps(payload)),
+            len(described),
+            len(read.hinted),
+            worst_head,
+            worst_tail,
+            faceless,
+            moved,
+        )
+    )
+finally:
+    stopped = bpy.ops.mocap.stop_daemon()
+    mocap_blender.unregister()
+
+assert stopped == {"FINISHED"}, stopped
+assert not process.running, "the daemon this addon started is still running"
+print("ARMATURE-OK")
+'''
+
+
+@unittest.skipIf(_REAL_SKIP is not None, _REAL_SKIP or "")
+class RealArmatureSession(unittest.TestCase):
+    """`ADD-12`: a real Blender armature, rolled, driving a session on a real `mocap serve`.
+
+    `CORE-13` put an inline armature in `SessionOptions::target` and left the client owed
+    (`a_client_can_create_a_session_that_names_an_inline_armature` sends a *BVH import* over a
+    socket, with no Blender in it). This is the client: `armature.read` on
+    `armature.data.bones`, through the operator an animator presses, against the daemon that
+    has to decode it.
+
+    Why a rolled rig, and what it is evidence of
+    --------------------------------------------
+    `ArmatureBone` carries a frame and a length rather than a tail because `tail - head` cannot
+    express roll (`CORE-13`), and `IO-6` measured what a client without `bpy` loses to that: a
+    BVH hierarchy states no roll at all, so 5 of 55 bone frames of the Mixamo rig it imports
+    are `Quat::between`'s minimal-twist guess. So the one claim this addon can make that no
+    other client can is a *complete* armature, and the one way to show the claim is a rig whose
+    frames carry something a tail does not.
+
+    The session therefore rolls **every** bone of the metarig, by a different angle each
+    (`ROLL_RAD` plus 0.01 per bone, so one rigid twist of the whole rig could not reproduce it),
+    asserts in Blender that no head, tail or length moved -- the same statement
+    `crates/mocap-core/tests/protocol.rs::an_armature_bone_carries_a_frame_a_tail_cannot_express`
+    makes on the Rust side -- and then sends it.
+
+    What the daemon's answers are held to
+    -------------------------------------
+    * `DescribeRig { session }` answers the **armature's own 159 joints**, in the order sent,
+      with its own names and not the canonical ones: the criterion, and the one reply a client
+      has no other way to obtain for a character the daemon has never seen (`CORE-11`).
+    * Every described head and tail, converted back with `tests/blender_space.py` -- the SPEC's
+      Y-up/Z-up rule written out from the SPEC rather than imported from `convert` -- lands on
+      the bone Blender has. The **tail** is the frame arriving: the daemon is sent no tail and
+      rebuilds one from `rest_rotation` and `length`, so a tail on Blender's own is
+      `rest_rotation` having been read. Measured: 1.9e-07 m, against a 1e-03 m tolerance.
+    * The described **groups** are more than one, which is the `like` hints doing something: a
+      rig built from an armature with no hints inherits every bone's parameters from the
+      canonical root, so every joint lands in one group.
+    * And the roll itself, which no description can carry by construction: a second pair of
+      sessions, identical bone for bone except for `rest_rotation` (asserted field by field),
+      answer the same pushed frame with poses 0.671 apart.
+
+    This also found the bug it exists to catch. `convert.rotation_from_blender` -- the
+    conjugation every pose in this addon goes through -- is wrong for a rest *frame*, because it
+    relabels the local axes as well and the frame's +Y becomes the image of the bone's local Z.
+    Sent that way, the metarig's worst described tail lands **0.55 m** from Blender's own
+    (`thigh.R`, most of a thigh) and nothing else in the addon notices.
+    `convert.frame_from_blender` is the left-multiplication, and the tail assertion above is
+    what holds it.
+
+    Cost: 3.9 s measured, which is Blender starting, `rigify` loading, the metarig being built,
+    three sessions and two 67-bone solves. The face chain is deleted for the
+    pose pair and the full 159-bone rig keeps the criterion, because the retarget's per-frame
+    work grows with the bone count (10.2 s against 1.7 s, debug build) while the description
+    costs 0.2 s either way. It skips with a message where Blender or the `mocap` binary is
+    missing, like every other real-consumer test here.
+    """
+
+    def test_a_rolled_blender_armature_drives_a_session_on_the_real_daemon(self):
+        blender, _ = blender_env.blender_binary()
+        mocap_bin, _ = blender_env.mocap_binary()
+        assert blender is not None and mocap_bin is not None, _REAL_SKIP
+        work = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mocap-armature-")))
+        script = work / "armature_session.py"
+        script.write_text(ARMATURE_SESSION)
+        expected = work / "expect.json"
+        expected.write_text(
+            json.dumps(
+                {
+                    "tolerance": ARMATURE_TOLERANCE,
+                    "roll": ROLL_RAD,
+                    # `test_rigmap.py` owns this number: the Rigify metarig's own names match
+                    # 50 of the Canonical Rig's 55 joints, so 50 bones carry a `like` hint.
+                    "hinted": 50,
+                    "bytes": ARMATURE_BYTES,
+                }
+            )
+        )
+        env = dict(
+            os.environ,
+            MOCAP_ADDON_ROOT=str(blender_env.ADDON_ROOT),
+            MOCAP_TESTS_ROOT=str(blender_env.TESTS_ROOT),
+            MOCAP_BIN=str(mocap_bin),
+            MOCAP_SOCKET=str(work / "daemon.sock"),
+            MOCAP_EXPECT=str(expected),
+        )
+        result = subprocess.run(
+            [blender, "-b", "--factory-startup", "--python-exit-code", "1",
+             "--python", str(script)],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=work,
+            # A backstop against a Blender that dies without saying so, not a budget on the
+            # solve: the session's own waits bound silence and nothing else (`waiting.until`).
+            timeout=900,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"the armature session failed:\n{result.stdout[-4000:]}\n{result.stderr[-4000:]}",
+        )
+        self.assertIn("ARMATURE-OK", result.stdout, result.stderr[-4000:])
+        measured = [
+            line for line in result.stdout.splitlines() if line.startswith("MEASURED ")
+        ]
+        self.assertEqual(len(measured), 1, result.stdout[-2000:])
+        sys.stderr.write("\n" + measured[0][len("MEASURED ") :] + "\n")
+
+
 class RealTakeReader(unittest.TestCase):
     """`take_records`' framing, checked where it is cheap: on bytes this module wrote."""
 

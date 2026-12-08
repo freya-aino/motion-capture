@@ -119,6 +119,14 @@ DESCRIBED_RIG = {
 #: A daemon that predates the additive command: the mock's list without `describe_rig`.
 OLDER_CAPABILITIES = [c for c in MOCK_CAPABILITIES if c != "describe_rig"]
 
+#: A daemon that has everything but `CORE-13`'s inline armature (`ADD-12`).
+#:
+#: Its own list rather than `OLDER_CAPABILITIES` with one more name dropped, because the two
+#: say different things: that one is a daemon predating an additive *command*, and this is one
+#: predating an additive *payload* -- the first name in `capability::ADDITIVE` to gate a field
+#: rather than a variant, which is why the addon has to look before it sends.
+NO_ARMATURE_CAPABILITIES = [c for c in MOCK_CAPABILITIES if c != "session_armature"]
+
 #: The daemon's own refusal of a command, which the conformance panel must show verbatim.
 REFUSAL = "the rig has no jaw bone, and the face set needs one"
 
@@ -185,6 +193,7 @@ BONES = fixture["bones"]
 REFUSAL = fixture["refusal"]
 DESCRIBED_RIG = fixture["rig"]
 OLDER_CAPABILITIES = fixture["older_capabilities"]
+NO_ARMATURE_CAPABILITIES = fixture["no_armature_capabilities"]
 CALIBRATION_PATH = os.environ["MOCAP_CALIBRATION"]
 TAKE = os.environ["MOCAP_TAKE"]
 JOB = 11
@@ -760,6 +769,63 @@ try:
     assert (target["names"], target["mapping"], target["drop"]) == ({}, {}, []), target
     settings.send_proportions = False
 
+    # -- and the armature itself has a route: the target's second form (`ADD-12`) ---------
+    # Off by default, like the fit, and for a reason of its own: a session handed an armature
+    # drives *that* character, so a toggle defaulting on would change what every existing
+    # scene streams.
+    assert not settings.send_armature
+    read = properties.scene_armature(bpy.context)
+    assert read is not None and len(read) == len(BONES), read
+    # This scene's bones were created with no parents, so the armature has as many roots as
+    # bones. The panel says so and the addon **still sends it**: "one root" is
+    # `Rig::from_armature`'s rule and its refusal to make, not a second copy here.
+    assert len(read.roots) == len(BONES), read.roots
+    character_panel = draw_all("an armature that can be sent")["MOCAP_PT_character"]
+    assert any(read.summary() in t for t in character_panel.labels), character_panel.labels
+    assert any(
+        "the daemon will refuse this one" in t for t in character_panel.labels
+    ), character_panel.labels
+
+    settings.send_armature = True
+    assert bpy.ops.mocap.create_session() == {"FINISHED"}
+    pump(lambda: len(sent("CreateSession")) == 4)
+    pump(lambda: runtime.rig_described)
+    target = protocol.variant_payload(sent("CreateSession")[3])["target"]
+    assert target["schema"] == protocol.ARMATURE_SCHEMA, target
+    assert target["name"] == rig.name, target
+    assert [b["name"] for b in target["bones"]] == BONES, target["bones"]
+    # Told apart from a description by its keys, which is how `TargetSpec` dispatches: the two
+    # forms share `schema` and `name` and nothing else.
+    assert set(target) & set(protocol.target_character("c")) == {"schema", "name"}, target
+    # Every bone carries the frame the form exists for, and the hint spelled as a null where
+    # there is none.
+    assert all(len(b["rest_rotation"]) == 4 for b in target["bones"]), target["bones"]
+    assert all("like" in b for b in target["bones"]), target["bones"]
+
+    # One field, one character (`CORE-13`): with both toggles on the armature wins, because it
+    # *is* the character while the fit is a diff against a rig this character is not.
+    settings.send_proportions = True
+    assert bpy.ops.mocap.create_session() == {"FINISHED"}
+    pump(lambda: len(sent("CreateSession")) == 5)
+    pump(lambda: runtime.rig_described)
+    both_on = protocol.variant_payload(sent("CreateSession")[4])["target"]
+    assert "bones" in both_on, both_on
+    assert "proportions" not in both_on, both_on
+    settings.send_proportions = False
+
+    # An armature asked for and not there is a refusal, not a canonical session: the toggle
+    # said which character, and sending someone else's would be the silent substitution.
+    settings.target_armature = None
+    before_refusal = len(sent("CreateSession"))
+    refuses(
+        bpy.ops.mocap.create_session,
+        "no target armature to send",
+        "create_session with send_armature on and no armature",
+    )
+    assert len(sent("CreateSession")) == before_refusal, "a session was created anyway"
+    settings.target_armature = rig
+    settings.send_armature = False
+
     # -- the deformation-channel declaration (`ADD-2`) -----------------------------------
     # There is no channel list to offer until a channel has arrived: the canonical one is rig
     # data and `Reply::Rig` carries names and groups, not channels (`ADD-8`).
@@ -1079,6 +1145,42 @@ try:
     finally:
         older.stop()
 
+    # -- a daemon that predates the inline armature: nothing is sent to it (`ADD-12`) -----
+    # The gate `CORE-8`'s rule demands. An older daemon's `target` is a `TargetCharacter` with
+    # `deny_unknown_fields`, so an armature's keys do not make a canonical session, they make
+    # the whole `CreateSession` undecodable -- which is why this capability gates a *payload*
+    # and why the refusal has to happen in the client, before a byte goes out.
+    assert bpy.ops.mocap.disconnect() == {"FINISHED"}
+    blind = MockDaemon(handler=serve, capabilities=NO_ARMATURE_CAPABILITIES).start()
+    try:
+        settings.socket_path = blind.socket_path
+        assert bpy.ops.mocap.connect() == {"FINISHED"}
+        runtime.client.wait_until_connected(timeout=30.0)
+        assert not runtime.client.supports(protocol.CAPABILITY_SESSION_ARMATURE)
+        settings.send_armature = True
+        blind_panel = draw_all("a daemon that cannot take an armature")["MOCAP_PT_character"]
+        assert any(
+            "does not advertise session_armature" in t for t in blind_panel.labels
+        ), blind_panel.labels
+        refuses(
+            bpy.ops.mocap.create_session,
+            "does not advertise 'session_armature'",
+            "create_session against a daemon without the capability",
+        )
+        blind_sent = [
+            protocol.variant_name(protocol.variant_payload(m)["command"])
+            for m in blind.received
+            if protocol.variant_name(m) == "Request"
+        ]
+        assert "CreateSession" not in blind_sent, (
+            f"an undecodable payload went to a daemon that predates it: {blind_sent}"
+        )
+        settings.send_armature = False
+    finally:
+        blind.stop()
+    assert bpy.ops.mocap.disconnect() == {"FINISHED"}
+    settings.socket_path = daemon.socket_path
+
     assert bpy.ops.mocap.connect() == {"FINISHED"}
     assert bpy.ops.mocap.disconnect() == {"FINISHED"}
     after = draw_all("after disconnecting")
@@ -1132,6 +1234,7 @@ class HeadlessUI(unittest.TestCase):
                     "refusal": REFUSAL,
                     "rig": DESCRIBED_RIG,
                     "older_capabilities": OLDER_CAPABILITIES,
+                    "no_armature_capabilities": NO_ARMATURE_CAPABILITIES,
                 }
             )
         )

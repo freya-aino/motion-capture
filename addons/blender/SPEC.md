@@ -1,6 +1,6 @@
 # 07 Blender Addon
 
-Status: Python layer implemented, UI and packaging exercised in a headless Blender, the rig asked for rather than mirrored, deformation channels declared, the overlays drawn, the character's proportions fitted and the scene camera staged · Owner: freya · Last revised: 2026-12-08
+Status: Python layer implemented, UI and packaging exercised in a headless Blender, the rig asked for rather than mirrored, deformation channels declared, the overlays drawn, the character's proportions fitted, the scene camera staged and the character's own armature streamable · Owner: freya · Last revised: 2026-12-08
 
 ## Principle
 A **thin, pure-Python addon** with no native code. All computation lives in `mocap-daemon`; the addon only manages UI, scene data and a socket connection. This keeps GPU contexts and long-running work out of Blender's process.
@@ -26,7 +26,7 @@ A **thin, pure-Python addon** with no native code. All computation lives in `moc
 | Transfer | Transfer mode: process a Take with progress and cancel, then bake; Live takes can be re-processed in Transfer mode |
 | Takes | Record, list, load, replay Takes; store as Blender Actions |
 | Import | Import external mocap (BVH) as a Take to drive the mapper |
-| Character setup | Choose target armature; name matching maps what it can and the bone-mapping UI (the Conformance panel) is where the rest is filled in, with a conformance report that warns on twist/helper bones, which are never driven; face blendshape mapping, the **deformation-channel declaration** that says what each channel drives, and the **proportion fit** -- one ratio per bone group, measured against the rest geometry the daemon describes and sent as `SessionOptions::target`. See "Character setup, measured" and "The proportion fit" |
+| Character setup | Choose target armature; name matching maps what it can and the bone-mapping UI (the Conformance panel) is where the rest is filled in, with a conformance report that warns on twist/helper bones, which are never driven; face blendshape mapping, the **deformation-channel declaration** that says what each channel drives, and two ways to say what the session drives: the **proportion fit** -- one ratio per bone group, measured against the rest geometry the daemon describes -- and the **whole armature, inline**, bone frames and all, for a character the fit's diff cannot express. One field carries one of them (`SessionOptions::target`). See "Character setup, measured", "The proportion fit" and "The armature the addon stands on" |
 | Style | Temperature slider `s`, text prompt field, camera selector, toggle squash/stretch. **Two kinds of camera, and the message carries one of them.** A camera from the pushed calibration is a *name* and wins, because it is the only name the daemon can resolve (`DMN-6`); a **scene camera** travels as geometry -- position, look-at and lens as `Style::view` (`CORE-6`, `DMN-14`, `ADD-11`) -- and a session staged by it really does differ from one staged by the calibration. See "The camera the addon can honestly offer" |
 | Bake | Bake result to keyframes/Actions (including deformation channels as bone scale / shape keys) with range, step and interpolation options. Implemented as one Action per layer on its own NLA track, plus a confidence channel; see "The bake". Keys are **reduced** when the daemon advertises `bake_reduce`: the addon asks for a reduction and keys the key set the daemon's `reduce` resolved to, with confidence left dense. **Bone scale now lands**: a channel declared onto a bone keys that bone's three `scale` components, with the value `mocap-rig`'s own `bone_scales` defines -- see "The deformation-channel declaration". |
 | Debug | Toggles for the Physical Body, the fused skeleton and the confidence overlay. **Two of the three draw** (`ui/overlay.py`): the fused skeleton from `Event::Frame`'s own joints and the confidence from the pose stream's per-joint values. The **Physical Body draws nothing and cannot**: no stream carries a simulated body, which the panel says rather than leaving a dead toggle (`ADD-2`) |
@@ -34,6 +34,16 @@ A **thin, pure-Python addon** with no native code. All computation lives in `moc
 ## Data mapping
 - Coordinate conversion Y-up ↔ Z-up and unit handling in one place in the addon.
 - Rotations applied in the armature's rotation mode (quaternion preferred).
+- **A delta conjugates, a frame multiplies on the left**, and the two are different conversions
+  of the same axis map. A pose rotation is a rotation *away from a rest pose*, read in the same
+  local frame on both sides, so its local axes are relabelled too and the map appears twice:
+  `c q c*` (`convert.rotation_from_blender`). A rest **frame** -- `ArmatureBone.rest_rotation`,
+  whose columns are the bone's own axes in a convention both sides already share, local +Y along
+  the bone -- relabels nothing, so each axis is simply re-expressed and `(c R) e = c (R e)` is
+  one multiplication (`convert.frame_from_blender`). Measured, because the wrong one is silent:
+  conjugating the Rigify metarig's bone matrices puts its worst described tail 0.55 m from where
+  Blender has it (`thigh.R`), while left-multiplying lands within 1.9e-07 m of every one. See
+  "The armature the addon stands on".
 - Deformation channels mapped to bone scale, shape keys or custom properties, **declared during
   character setup** (the Deformation channels panel). The rows are the channels the stream has
   carried, not a list held here; see "The deformation-channel declaration".
@@ -99,10 +109,11 @@ Blender, and that is where everything verified lives.
 | `wire.py` | The 4-byte little-endian length framing of `mocap-core/src/wire.rs`, with a `FrameReader` that reassembles frames across arbitrary `recv` boundaries and refuses a length over `MAX_MESSAGE_BYTES` before allocating. |
 | `protocol.py` | `PROTOCOL_VERSION = (0, 2)`, the major-only compatibility rule, one builder per `Command` / `ClientMessage` variant in serde's externally tagged shapes, and `REFUSAL_KINDS` mirroring `RefusalKind::NAMES`. |
 | `client.py` | Unix socket with TCP-loopback fallback, the `Hello`/`Welcome` handshake with version negotiation, socket I/O on a worker thread, a thread-safe queue drained on the main thread, queued sends, and a `CancelToken` on every blocking wait. |
-| `convert.py` | The single home of the Y-up/Z-up and unit conversion, mirroring `mocap_core::math::blender`, plus the `[x, y, z, w]` / `mathutils` `(w, x, y, z)` adapters, and the two camera conventions that cross the same boundary: a world matrix to a position and a look-at point, and Blender's `sensor_fit` to `CameraView`'s horizontal fit (`ADD-11`). |
+| `convert.py` | The single home of the Y-up/Z-up and unit conversion, mirroring `mocap_core::math::blender`, plus the `[x, y, z, w]` / `mathutils` `(w, x, y, z)` adapters, and the two camera conventions that cross the same boundary: a world matrix to a position and a look-at point, and Blender's `sensor_fit` to `CameraView`'s horizontal fit (`ADD-11`). A rest **frame** has its own conversion, `frame_from_blender`, which left-multiplies where a pose delta conjugates (`ADD-12`), plus `basis_quaternion` for reading one off a `matrix_local` without `mathutils`. |
 | `faceit.py` | The canonical 52 in `mocap_core::topology::ARKIT52_NAMES` order, and case-, separator- and side-spelling-tolerant matching with a conformance report. |
 | `clip.py` | The Python mirror of the curve vocabulary: `Clip::curves`' order and `clip::layer_of`'s rule, so the bake writer can place a curve in a layer, plus `ReduceOptions`' tolerances and `Curve`'s wire spelling (`reduce_options`, `curve_from_wire`, `bake_keys`) so a bake can ask for a reduction and read the answer. The joint *groups* are not here: they come from `Reply::Rig` (`ADD-8`). The reduction *algorithm* is not here either and will not be -- see "The bake". |
 | `proportions.py` | The **proportion fit** (`ADD-2`): a group ratio per bone group, the character's summed bone lengths over the rig's own `RigJoint.rest` spans, with `TargetProportions` and a `TargetCharacter` carrying nothing but those ratios. Declines rather than guesses -- no geometry, a partly measured group and a zero-length chain each get no ratio. No `bpy`: it takes the character's bones as anything with a `name` and a `length`. See "The proportion fit". |
+| `armature.py` | The character's **own armature**, read onto `SessionOptions::target` as `CORE-13`'s `TargetArmature` (`ADD-12`): every bone's head, rest **frame including roll**, length and parent index, root first and every parent before its children, with a canonical `like` hint from `rigmap`'s name match. No `bpy`: it takes the bones as anything with `name`, `parent`, `matrix_local` and `length`. Judges nothing structural -- "one root" is `Rig::from_armature`'s rule and its refusal to make. See "The armature the addon stands on". |
 | `rigmap.py` | Canonical-joint name matching for an arbitrary armature, with the conformance report the UI edits: tolerant of case, separators, side spelling, zero padding and a small explicit synonym table, and refusing to guess a numbered spine segment. See "Character setup, measured". |
 | `calibration.py` | Reads the capture system's calibration file into the `Calibration` `PushCalibration` carries, validates its shape field by field, and reports which cameras can actually stage. It never estimates anything. |
 | `daemon.py` | Launching the daemon as a subprocess: bounded waits, readiness as the *socket* rather than the process, and every failure a message. See "Launching the daemon". |
@@ -480,6 +491,126 @@ never a parent. The index is decoded all the same (`RestBone.parent`, `None` mea
 than unknown) and asserted against the real daemon, because it is the only thing that makes the
 chains recoverable at all -- names cannot give them once a character has renamed them. The Rust
 reference test's parent walk is a proof that they *are* recoverable, not a step of a fit.
+
+### The armature the addon stands on
+`ADD-12`, on `CORE-13`'s second form of `SessionOptions::target`. The fit above states
+*differences* from the Canonical Rig, which is the wrong shape for a character whose differences
+the diff cannot express: that character could be **baked** by `mocap bake --target` and not
+**streamed** from the scene it lives in. `mocap_blender/armature.py` is the read that closes it --
+`armature.data.bones` to `protocol.target_armature` -- and `properties.scene_armature` is the
+scene half, behind the **Send the whole armature** toggle in Character setup.
+
+**What leaves Blender, per bone**: the head, the bone's **frame including roll**, the length, the
+parent's index and a canonical `like` hint. The frame is why this is worth sending rather than
+describing. `tail - head` fixes a bone's direction and says nothing about its roll, which is why
+`ArmatureBone` carries `rest_rotation` and a `length` instead of a tail, and `IO-6` measured what
+a client without `bpy` loses to that: a BVH hierarchy states no roll at all, so 5 of the 55 bone
+frames of the Mixamo rig it imports are `Quat::between`'s minimal-twist guess. `bpy` has the roll
+the file format does not, which makes this addon the one client that can send a *complete*
+armature.
+
+**Head and frame come off one matrix.** `bone.matrix_local`: its translation is the head and its
+three columns are the bone's axes. Blender states the head a second time as `bone.head_local`, and
+reading it there would be the same number from two places -- so the session holds the two equal
+(to 1e-06 m over all 159 bones) rather than this module choosing between them.
+
+**The axis map multiplies on the left, and that was a bug before it was a rule.** The first
+version converted the frame with `convert.rotation_from_blender`, the conjugation every pose in
+this addon goes through. It is right for a pose *delta* and wrong for a frame, because it
+relabels the local axes as well, so the frame's +Y becomes the image of the bone's local Z.
+Measured through a real `DescribeRig`: the metarig's worst described tail then lands **0.55 m**
+from where Blender has it (`thigh.R` -- most of a thigh), and nothing else in the addon notices,
+because no other path converts a rest frame. `convert.frame_from_blender` is the
+left-multiplication; left-multiplied, every described tail is Blender's own to **1.9e-07 m**.
+Rejected: converting at the call site with a comment. The distinction is one line of arithmetic
+and a paragraph of argument, and the paragraph belongs where the Y-up/Z-up rule already lives.
+
+**The order is produced, not relied on.** `TargetArmature.bones` must be root first with every
+parent before its children, because a bone's `parent` is an index into that list.
+`armature.data.bones` makes no such promise -- it is the armature's own order, which a user who
+reparents a chain changes without renaming anything -- so `armature.order` is a stable
+depth-first walk from the roots. Measured: for the Rigify metarig the two orders happen to agree
+in **all 159 positions**, which is exactly the reason not to depend on it; that is a property of
+how that rig was built, not a guarantee.
+
+**The whole armature, and no opinion about which bones matter.** Every bone is sent, helpers
+included. Which bones of a Rigify rig mocap should *drive* is `ADD-6`'s open question, and
+sending a subset would answer it by omission: an armature is a statement of what the character
+has, the mapping is `automap`'s and the verdict is the conformance report's.
+
+**The `like` hint, and what it does not claim.** `like` names the canonical bone a bone takes its
+per-bone parameters from -- group, joint limits, rotation order, optionality -- because an
+armature file carries none of those. It is a hint and not an identity claim (`IO-6`), kept one by
+where it comes from: `rigmap`'s name match, the same source `mocap_io::bvh::armature` uses, taken
+against `rigmap.CANONICAL` and never against a described rig. The field has to name a bone
+`Rig::canonical()` has (anything else is `RigError::UnknownBone`), and reaching for `runtime.rig`
+here would be `ADD-10`, which is deferred behind `ADD-6`. Measured on the metarig: **50 of 159**
+bones carry a hint -- the 50 of 55 canonical joints `rigmap` matches on that rig, a number
+`tests/test_rigmap.py` owns -- and the hint is not cosmetic: the session's description comes back
+spread over **seven** joint groups -- `torso`, `face`, `arm`, `hand`, `finger`, `leg`, `foot`
+(the metarig's neck and head bones are its numbered spine chain, which `rigmap` refuses to
+guess at, so they inherit `torso`) -- where a rig built from an armature with no hints at all
+inherits every bone's parameters from the canonical root and answers with one group for
+everything.
+
+**What it costs on the wire**, recorded rather than bounded, the way `CORE-13` recorded its own:
+the 159-bone metarig is **22,119 bytes** of CBOR as a `TargetArmature`, against that item's
+6,709 for the 55-bone Mixamo import. Per bone those two are not comparable -- 139 bytes here
+against 122 there is this package's encoder always writing 64-bit floats where `ciborium` writes
+the narrowest lossless width, not a difference between the characters. The comparison that
+matters is with the 10,399-byte reference frame in `mocap-core`'s README: **2.1 frames**, sent
+once per session rather than sixty times a second. No cap is declared here, for `CORE-13`'s
+reason -- the per-subject latent budget exists because a latent rides in every frame, and an
+armature is session setup.
+
+**The capability gate.** `session_armature` is the first name in `capability::ADDITIVE` to gate a
+*payload* rather than a command, and it needs one for the same reason a command does: an older
+daemon's `target` is a `TargetCharacter` with `deny_unknown_fields`, so an armature's keys do not
+make a quietly canonical session, they make the whole `CreateSession` undecodable.
+`properties.session_target` raises `client.Unsupported` and **nothing is sent** -- not the
+armature, and not a canonical session either, because a user who asked to stream their own
+character must not silently get somebody else's. The same reasoning fixes two more cases: a
+missing armature is a refusal from the operator rather than a fallback to the fit, and with both
+toggles on the **armature wins**, since one field carries one character (`CORE-13`) and of the
+two forms the armature is the character while the fit is a diff against a rig it has already been
+said not to be.
+
+**What it judges: nothing structural.** An empty armature, a second root and a bone before its
+parent are `Rig::from_armature`'s refusals and reach the client as themselves (`IO-6`), and a
+non-conformant character is refused with `mocap-retarget`'s report. A client that re-decided any
+of those would be a second copy of the rule that can disagree with the daemon. What the panel
+does is *say* what will be sent -- `159 bone(s), 50 hinted`, and the root count where it is not
+one -- which is checkable against the armature the user is looking at. The two client-side
+refusals that remain are not judgements about rigs but about the bone list being one: a repeated
+name, and a parent outside the set, both of which would make the parent indices mean something
+other than the hierarchy on screen, and neither of which `bpy` can produce.
+
+**Asserted against a real `mocap serve`, in a real Blender**
+(`tests/test_headless_blender.py::RealArmatureSession`). A Rigify metarig has **every** bone
+rolled, by a different angle each, and Blender itself says what a roll is: no head, no tail and
+no length moves (to 1e-06 m) and every frame does -- the same statement
+`crates/mocap-core/tests/protocol.rs::an_armature_bone_carries_a_frame_a_tail_cannot_express`
+makes on the Rust side. The session is then created by the operator an animator presses, and
+`DescribeRig { session }` answers the **armature's own 159 joints**, in the order sent, under its
+own names. Every described head and tail, converted back with the SPEC's rule restated in
+`tests/blender_space.py`, lands on the bone Blender has; the **tail** is the frame arriving, since
+the daemon is sent no tail and rebuilds one from `rest_rotation` and `length`. The payload's own
+byte count is recorded there too, on the character a user actually has.
+
+The roll itself cannot appear in a description -- that is what "a tail cannot carry it" means --
+so it is measured where it does appear: two further sessions whose payloads are identical bone
+for bone **except** `rest_rotation` (asserted field by field before either is sent) answer the
+same pushed frame with poses **0.671** apart. The pair is the metarig with its face chain
+deleted, 67 bones, and the reason is cost rather than taste: the retarget's per-frame work grows
+with the bone count (10.2 s for 159 bones against 1.7 s for 67, debug build), while the
+description the criterion rests on costs 0.2 s at either size. Whole session: **3.9 s**.
+
+**What this does not do, named rather than implied.** It says which character the *daemon*
+drives. It does not decide which of the armature's bones the *addon* keys when those poses come
+back: the applier and the bake writer still index by the joint order unless the bone map is
+turned on, and wiring either to `runtime.rig` is `ADD-10`, behind `ADD-6`. A session driving its
+own armature is the case that makes that wiring worth having, and it is deliberately still
+outstanding.
 
 ### The deformation-channel declaration
 The "Data mapping" line above puts the mapping of deformation channels onto shape keys and
@@ -910,7 +1041,6 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 | `ADD-2` | **One of the three things this row carried is left, and it is not effort.** The **deformation-channel declaration** landed, the **overlays** draw, and the **proportion fit** has now landed too: `CORE-12` put `RigJoint.rest` on the description, `proportions.fit` compares it group by group with the character's own `armature.data.bones`, the Proportions panel shows each ratio and each decline, and `protocol.target_character` sends it on `SessionOptions::target`. Asserted on a non-baseline rig (the UI session's Mixamo armature: `torso 1.2500000186264504`, `hand 2.000000029802323`, `face` declined for want of a jaw bone) and closed against the real daemon, which applies the fit and describes it back as `1.25x` legs -- see "The proportion fit". What remains is the **Physical Body overlay**, and it cannot draw for a reason no work here changes: no stream carries a simulated body (`StreamKind` is `Frames|Poses|Engine|Governor`), so the toggle stays and the panel draws the reason. The one ordinary remainder is `GPUBatch.draw` itself -- a single call needing a region and a view matrix -- with both guards above it exercised. | A stream carries a simulated body and the third overlay draws it. | a body-state stream | P4 |
 | `ADD-6` | **Which bones are keyed** — Rigify control bones, the underlying deform bones, or both. The applier and the bake writer now agree on a bone *list*, which the character setup's map can supply by name, but the default is still the meta-rig bone at the joint's index and nothing decides which bones of a Rigify rig mocap *should* drive. | Decided (recommendation: deform bones as the contract, with an optional pass onto the FK controls so animators can refine) and asserted in the bake test. | decision | P2 |
 | `ADD-10` | **The bone map follows the canonical name list in the UI.** `ADD-9` landed the module half: `rigmap.map_bones(names, rig=...)` matches against whichever joint list it is handed, so a 53-joint session's map has 53 entries at that rig's indices and the armature's toe bones are reported *unused* rather than mapped onto the joints that moved up. What did **not** change is the UI: the Map bones operator, the Conformance panel and `_bone_names` all call `map_bones` with no `rig`, so a connected session's own rig is still not what the panel, the applier or the bake writer index by. The blocker is a **fixture**, and it was measured rather than guessed: the wiring was written, run and reverted, because `tests/test_headless_ui.py` describes a deliberately artificial **4-joint** rig and the one long Blender session connects to it *before* character setup, so the wiring correctly produced `2/4 joints mapped` and failed the session's `len(rows) == len(rigmap.CANONICAL_NAMES)`. Making it pass means rewriting that session around a plausible character rig -- which would also have to re-express `ADD-2`'s non-baseline-rig conformance coverage and the proof that the applier follows the map rather than an index zip, and which decides what the bake writer indexes by. That last part is `ADD-6`'s question, so this waits on a decision rather than on effort. The coverage it would have to re-express now exists -- `ADD-2`'s channel declaration, conformance and proportion-fit assertions have all landed -- so this no longer waits on `ADD-2`. The fit is deliberately *not* what unblocks it either: `properties.proportion_fit` looks a described joint's name up in a map built against the canonical list, so it needed no `rig=` argument anywhere and decided nothing here. | The UI passes `runtime.rig` when a session has described one, with the headless session's described rig a plausible character rig rather than 4 diagnostic joints, and the applier and bake assertions expressed in that rig's indices. | `ADD-6` | P4 |
-| `ADD-12` | **The addon cannot send the armature it is standing on.** `CORE-13` put an inline armature in `SessionOptions::target` (`TargetSpec::Armature`) and the daemon advertises `session_armature`; this addon knows the capability name and sends nothing but the `CORE-10` diff a proportion fit produces. So a Blender character whose differences the diff cannot express can be *baked* by `mocap bake --target` and still not *streamed* from the scene it lives in -- which is the gap `CORE-13` closed on the wire and nobody has closed in a client. What it needs is the bones themselves: head, the bone **frame including roll** (a tail cannot express roll, which is why `ArmatureBone` carries a rotation and not a tail), length, a canonical `like` hint, and Z-up to Y-up at the edge. The measurement that makes it worth doing is `IO-6`'s: a BVH hierarchy loses 5 of 55 bone frames, and `bpy` has the roll the file format does not -- so the addon is the one client that can send a *complete* armature. | The Blender armature is read into `TargetSpec::Armature`, a session created with it, and the session's own `DescribeRig` answers that armature's joints -- asserted against a real `mocap serve` on a rig whose bone frames are rolled, so the roll a tail cannot carry is shown to survive the wire. | `CORE-13` (landed) | P3 |
 | `ADD-5` | **Camera sources.** Launching a daemon and pushing a calibration have landed (see "Launching the daemon" and "The camera the addon can honestly offer"), but the *source* list is still a plain text field with no thumbnails, because the external capture system has no listing to read. A scene camera *can* stage now -- `ADD-11` sends its geometry as `Style::view` -- so what is left in this row is only the source list. | Camera sources are listed and previewed from the capture system's own enumeration. | capture system | P4 |
 
 ## Decided: the minimum Blender version (DEC-10)

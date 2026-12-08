@@ -23,6 +23,7 @@ from __future__ import annotations
 import bpy
 
 from .. import calibration as calibration_mod
+from .. import protocol
 from .. import rigmap
 from ..runtime import runtime
 from . import bake as bake_mod
@@ -184,6 +185,34 @@ class MOCAP_PT_character(_Base):
         layout.operator("mocap.check_character")
         layout.operator("mocap.map_bones")
         layout.prop(s, "use_bone_map")
+        # `ADD-12`: the whole armature as the session's character, for a character the
+        # Canonical Rig diff cannot express. The summary is what will be sent -- bone count,
+        # how many carry a `like` hint, and the root count the daemon wants to be one -- and
+        # it is drawn whether the toggle is on or not, because "what would be sent" is the
+        # question a user answers the toggle with.
+        read = properties.scene_armature(context)
+        if read is not None:
+            layout.label(text=read.summary())
+            if len(read.roots) != 1:
+                layout.label(
+                    text=(
+                        "an armature with one root is what a rig is built from; the daemon "
+                        "will refuse this one"
+                    ),
+                    icon="ERROR",
+                )
+        layout.prop(s, "send_armature")
+        # Said only where it is a fact: before a handshake there is no capability list to
+        # read, and a panel that warned anyway would warn about every unconnected scene.
+        if (
+            s.send_armature
+            and runtime.client is not None
+            and runtime.client.connected
+            and not runtime.client.supports(protocol.CAPABILITY_SESSION_ARMATURE)
+        ):
+            layout.label(
+                text="this daemon does not advertise session_armature", icon="ERROR"
+            )
 
 
 class MOCAP_PT_conformance(_Base):

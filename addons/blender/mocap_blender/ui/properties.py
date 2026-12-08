@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import bpy
 
+from .. import armature as armature_mod
 from .. import client as client_mod
 from .. import daemon as daemon_mod
 from .. import proportions as proportions_mod
@@ -37,6 +38,7 @@ __all__ = [
     "bone_names",
     "channel_targets",
     "proportion_fit",
+    "scene_armature",
     "session_target",
     "CLASSES",
 ]
@@ -244,6 +246,17 @@ class MocapSettings(bpy.types.PropertyGroup):
         ),
         default=False,
     )
+    send_armature: bpy.props.BoolProperty(
+        name="Send the whole armature",
+        description=(
+            "Create the session with this armature inline (SessionOptions::target as a "
+            "TargetArmature) instead of a diff against the Canonical Rig, so a character the "
+            "diff cannot express can be streamed and not only baked (ADD-12). Needs a daemon "
+            "advertising session_armature; it wins over the fitted proportions, which describe "
+            "a rig this character is not"
+        ),
+        default=False,
+    )
     deform_channels: bpy.props.CollectionProperty(type=MocapDeformChannel)
     show_mapped_joints: bpy.props.BoolProperty(
         name="Show mapped joints",
@@ -428,17 +441,80 @@ def proportion_fit(context):
     )
 
 
-def session_target(context):
-    """`SessionOptions::target` for a new session: the fit, or `None` (`ADD-2`, `CORE-10`).
+def scene_armature(context):
+    """The target armature read for the wire (`armature.Armature`), or `None` (`ADD-12`).
+
+    `None` for the two honest absences -- no armature, or an object that is not one. Everything
+    else is read: every bone, with the `like` hints `rigmap`'s name match supports, in metres.
+
+    This needs no daemon and asks for none. An armature is a statement about the character,
+    not a difference from something the daemon described, which is exactly what makes it the
+    form for a character the `CORE-10` diff cannot express -- so unlike `proportion_fit` it is
+    available in Character setup with nothing connected.
+    """
+    settings = context.scene.mocap
+    armature = settings.target_armature
+    if armature is None or armature.type != "ARMATURE":
+        return None
+    bones = list(armature.data.bones)
+    return armature_mod.read(
+        bones,
+        unit_scale=context.scene.unit_settings.scale_length,
+        name=armature.name,
+        source=f"{armature_mod.SOURCE} '{armature.name}'",
+        like=armature_mod.like_hints([bone.name for bone in bones], bone_overrides(settings)),
+    )
+
+
+def session_target(context, supports=None):
+    """`SessionOptions::target` for a new session: the armature, the fit, or `None`.
 
     `None` -- the default -- means the session's poses stay canonical, which is what every
-    session before this one asked for. A target is only built when the user turned
-    `send_proportions` on *and* there is a fit with at least one measured group, because a
-    `TargetCharacter` whose proportions are all 1.0 renames the session's skeleton for no
-    change: the poses would arrive under the armature's name claiming a character nothing was
-    measured for.
+    session before this one asked for.
+
+    **The armature wins over the fit**, and the precedence is a decision rather than an
+    ordering: the two forms are one field because a session drives exactly one character
+    (`CORE-13`), and of the two the armature is the character itself while the fit is a diff
+    against a rig this character has already been said not to be. A user with both toggles on
+    has asked for their own armature and a scaling of someone else's; sending the armature is
+    the one of those two that cannot be a surprise. The panel says so on the toggle.
+
+    A target is only built from a fit when `send_proportions` is on *and* the fit measured at
+    least one group, because a `TargetCharacter` whose proportions are all 1.0 renames the
+    session's skeleton for no change: the poses would arrive under the armature's name claiming
+    a character nothing was measured for. An armature carries no such emptiness -- it is the
+    bones -- so `send_armature` needs only an armature to read.
+
+    `supports` is the handshake test, `DaemonClient.supports`, and the armature form is
+    **gated** on it: an older daemon's `target` is a `TargetCharacter` with
+    `deny_unknown_fields`, so an armature's keys make the whole `CreateSession` undecodable
+    rather than quietly canonical (`CORE-8`'s rule, `CAPABILITY_SESSION_ARMATURE`). So a caller
+    that would send is refused with `client.Unsupported` and **nothing is sent** -- not the
+    armature, and not a canonical session either, because a user who asked to stream their own
+    character must not silently get somebody else's. `None` means no handshake is in hand (a
+    panel preview, a test of the builder), which is not a licence to skip the check: the
+    operator that sends always passes the client's own.
+
+    An armature asked for where the scene has none is `None` here and a refusal in the
+    operator, which is where a missing scene object is reported (`mocap.bake` says "no target
+    armature" the same way). It is deliberately *not* the fit: the toggle said which form, and
+    answering a missing armature with a diff against the Canonical Rig would be the silent
+    substitution the gate above exists to prevent.
     """
-    if not context.scene.mocap.send_proportions:
+    settings = context.scene.mocap
+    if settings.send_armature:
+        if supports is not None and not supports(protocol.CAPABILITY_SESSION_ARMATURE):
+            raise client_mod.Unsupported(
+                "this daemon does not advertise 'session_armature', so a session cannot be "
+                "handed this armature; its target would be read as a character description "
+                "and the whole CreateSession refused. Update the daemon, or turn off "
+                "\"Send the whole armature\""
+            )
+        read = scene_armature(context)
+        if read is not None:
+            return read.payload()
+        return None
+    if not settings.send_proportions:
         return None
     fit = proportion_fit(context)
     return fit.target() if fit is not None and fit.fitted else None

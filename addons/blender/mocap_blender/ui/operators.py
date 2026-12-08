@@ -12,6 +12,7 @@ import os
 import bpy
 
 from .. import calibration as calibration_mod
+from .. import client as client_mod
 from .. import clip, convert, faceit, protocol, rigmap
 from .. import daemon as daemon_mod
 from ..runtime import runtime
@@ -207,6 +208,18 @@ class MOCAP_OT_create_session(bpy.types.Operator):
             )
         else:
             source = protocol.source_push()
+        # The session's character: this armature inline (`ADD-12`), the proportion fit
+        # (`ADD-2`), or `None` -- which is every session before those two: canonical poses.
+        # `session_target` holds the precedence and the capability gate; what belongs here is
+        # the refusal a user reads, because a session that was not created has to say why.
+        if settings.send_armature and properties.scene_armature(context) is None:
+            self.report({"ERROR"}, "no target armature to send; pick one in Character setup")
+            return {"CANCELLED"}
+        try:
+            target = properties.session_target(context, runtime.client.supports)
+        except client_mod.Unsupported as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
         runtime.client.request(
             protocol.Commands.create_session(
                 protocol.session_options(
@@ -216,9 +229,7 @@ class MOCAP_OT_create_session(bpy.types.Operator):
                     engine_rate_hz=(
                         settings.engine_rate_hz if settings.mode == protocol.Mode.LIVE else None
                     ),
-                    # The proportion fit, when the user asked for it (`ADD-2`). `None`
-                    # otherwise, which is every session before this one: canonical poses.
-                    target=properties.session_target(context),
+                    target=target,
                 )
             )
         )

@@ -15,6 +15,8 @@ Layout
 * `faceit`   -- ARKit-52 / Faceit shape-key name matching
 * `clip`     -- the clip curve set and the four-layer partition, mirroring `mocap-retarget`
 * `rigmap`   -- Canonical Rig joint / armature bone name matching, and the conformance report
+* `proportions` -- the proportion fit: a character's bones against a described rig's geometry
+* `armature` -- the character's own armature, read onto `SessionOptions::target` (`ADD-12`)
 * `calibration` -- the capture system's calibration file, as `PushCalibration` carries it
 * `daemon`   -- launching the daemon as a subprocess, with bounded waits
 * `runtime`  -- the process-wide connection state the UI reads

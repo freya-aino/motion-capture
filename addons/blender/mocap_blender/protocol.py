@@ -65,6 +65,9 @@ __all__ = [
     "TARGET_SCHEMA",
     "target_proportions",
     "target_character",
+    "ARMATURE_SCHEMA",
+    "armature_bone",
+    "target_armature",
     "source_push",
     "source_take",
     "source_bvh",
@@ -515,6 +518,81 @@ def target_character(
         "proportions": target_proportions() if proportions is None else proportions,
         "names": dict(names or {}),
         "mapping": dict(mapping or {}),
+    }
+
+
+#: `protocol::ARMATURE_SCHEMA`: the schema a `target_armature` payload is at (`CORE-13`).
+#:
+#: Read the way `TARGET_SCHEMA` is and kept separate from it, because they version two field
+#: sets: an armature a build cannot read is refused whole rather than half-imported. The two
+#: happen to be 1 at the same time and nothing may assume they move together.
+ARMATURE_SCHEMA = 1
+
+
+def armature_bone(
+    name: str,
+    rest_head,
+    rest_rotation,
+    length: float,
+    parent: int | None = None,
+    like: str | None = None,
+) -> Any:
+    """`protocol::ArmatureBone`: one bone of an armature sent inline (`CORE-13`).
+
+    **In mocap-core's conventions** -- right-handed, Y-up, metres, `[x, y, z, w]` -- so a
+    Blender caller converts first; `armature.read` is the caller that does, and this builder
+    converts nothing, exactly as `camera_view` and `target_character` do not.
+
+    `rest_rotation` is the bone's **frame**, local +Y along the bone, and the field exists
+    because `tail - head` cannot express roll (`CORE-13`); `length` is beside it rather than a
+    tail for that reason. `parent` is an index into the same bone list and must come *before*
+    this bone; `None` is the single root, not "unknown".
+
+    `like` names the **canonical** bone this one takes its per-bone parameters from -- group,
+    limits, rotation order, optionality -- and is a hint from whoever read the armature, not an
+    identity claim and not a mapping (`IO-6`). `None` inherits them from the nearest templated
+    ancestor.
+
+    **Every field is spelled, including the empty ones**, for the reason `target_character`
+    spells its seven: `ArmatureBone` is `#[serde(deny_unknown_fields)]`, so a key this builder
+    gets wrong is a refused session naming that key rather than a bone silently missing a
+    difference.
+    """
+    return {
+        "name": str(name),
+        "parent": None if parent is None else int(parent),
+        "rest_head": [float(c) for c in rest_head],
+        "rest_rotation": [float(c) for c in rest_rotation],
+        "length": float(length),
+        "like": None if like is None else str(like),
+    }
+
+
+def target_armature(name: str, source: str, bones=()) -> Any:
+    """`protocol::TargetArmature`: the session's output character as a whole armature.
+
+    The second form `SessionOptions::target` takes (`CORE-13`), and the one a character the
+    Canonical Rig diff cannot express needs: `target_character` states differences, this states
+    the bones. `name` becomes the skeleton id of the session's poses either way.
+
+    `source` is provenance for the receiver -- a file name and a format -- not a path the daemon
+    opens: the armature travels inline precisely because nothing else in this protocol assumes
+    a shared filesystem.
+
+    `bones` is `armature_bone(...)` values, **root first, every parent before its children**.
+    The ordering is the wire's requirement, not this builder's taste, and `armature.order` is
+    where it is produced; nothing is sorted here, so a caller that hands over a scrambled list
+    is refused by the daemon rather than silently reordered into a different hierarchy.
+
+    **Gated on `CAPABILITY_SESSION_ARMATURE`.** An older daemon's `target` is a
+    `TargetCharacter` with `deny_unknown_fields`, so `bones` and `source` do not make it a
+    canonical session, they make the whole `CreateSession` undecodable. Ask `supports()` first.
+    """
+    return {
+        "schema": ARMATURE_SCHEMA,
+        "name": str(name),
+        "source": str(source),
+        "bones": list(bones),
     }
 
 

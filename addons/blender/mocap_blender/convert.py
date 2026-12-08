@@ -36,6 +36,10 @@ __all__ = [
     "position_to_blender",
     "rotation_from_blender",
     "rotation_to_blender",
+    "basis_quaternion",
+    "frame_from_blender",
+    "frame_from_blender_wxyz",
+    "frame_from_blender_matrix",
     "quat_mul",
     "quat_conjugate",
     "quat_rotate",
@@ -132,6 +136,96 @@ def rotation_to_blender(q: Quat) -> Quat:
     """A world orientation given in the daemon's axes, re-expressed in Blender's."""
     c = AXIS_ROTATION
     return quat_mul(quat_mul(quat_conjugate(c), q), c)
+
+
+# --------------------------------------------------------------------------------------
+# Rest frames (`ADD-12`)
+# --------------------------------------------------------------------------------------
+
+
+def basis_quaternion(matrix) -> Quat:
+    """The rotation of a Blender rest matrix, as a wire-ordered ``[x, y, z, w]``.
+
+    `matrix` is anything indexable as ``matrix[row][col]`` with at least three of each -- a
+    `mathutils.Matrix` is, and so is a list of rows, which is what keeps this testable without
+    Blender (the same contract `camera_position_and_look_at` takes a camera's matrix under).
+
+    The three **columns** are the frame's own axes, and each is normalised before the
+    quaternion is read, so a matrix carrying an object's scale still yields a rotation. A
+    degenerate column -- a zero axis, which a flattened object has -- leaves that axis at the
+    identity's, because a basis with no direction has no rotation to report and raising here
+    would make a flattened bone a failed session rather than a bone with no frame.
+
+    Shepperd's branch on the largest diagonal term rather than the trace alone: the
+    trace-only form divides by a quantity that vanishes for a 180-degree rotation, and a bone
+    pointing straight down a parent's axis is exactly that.
+    """
+    cols = []
+    for c in range(3):
+        axis = [float(matrix[r][c]) for r in range(3)]
+        norm = math.sqrt(sum(v * v for v in axis))
+        if norm == 0.0:
+            axis = [1.0 if r == c else 0.0 for r in range(3)]
+            norm = 1.0
+        cols.append([v / norm for v in axis])
+    # m[r][c] with the normalised columns: m[r][c] = cols[c][r].
+    m = [[cols[c][r] for c in range(3)] for r in range(3)]
+    trace = m[0][0] + m[1][1] + m[2][2]
+    if trace > 0.0:
+        s = math.sqrt(trace + 1.0) * 2.0
+        return (
+            (m[2][1] - m[1][2]) / s,
+            (m[0][2] - m[2][0]) / s,
+            (m[1][0] - m[0][1]) / s,
+            0.25 * s,
+        )
+    i = max(range(3), key=lambda k: m[k][k])
+    j, k = (i + 1) % 3, (i + 2) % 3
+    s = math.sqrt(1.0 + m[i][i] - m[j][j] - m[k][k]) * 2.0
+    q = [0.0, 0.0, 0.0, (m[k][j] - m[j][k]) / s]
+    q[i] = 0.25 * s
+    q[j] = (m[j][i] + m[i][j]) / s
+    q[k] = (m[k][i] + m[i][k]) / s
+    return (q[0], q[1], q[2], q[3])
+
+
+def frame_from_blender(q: Quat) -> Quat:
+    """A rest **frame** given in Blender axes, re-expressed in the daemon's: the axis map on
+    the left, and **not** a conjugation.
+
+    The distinction is the one `ArmatureBone.rest_rotation` lives or dies by, so it is stated
+    here rather than inferred at each call. `rotation_from_blender` converts a *delta* -- a
+    rotation away from a rest pose, which is read in the same local frame on both sides, so the
+    local axes have to be relabelled as well and the map appears twice, ``c q c*``. A frame is
+    an orientation whose three columns *are* the bone's own axes, in the convention both sides
+    already share (local +Y along the bone, `mocap_rig::rig::ArmatureBone`): nothing is
+    relabelled, each axis is simply re-expressed, and ``(c R) e = c (R e)`` is one
+    multiplication on the left.
+
+    Measured, because getting it wrong is silent and plausible: conjugating a Blender bone's
+    rest matrix sends the daemon a frame whose local +Y is the image of the bone's local *Z*,
+    so the rig it builds has the bone pointing somewhere else. On the 159-bone Rigify metarig
+    of `tests/test_headless_blender.py` the worst bone's **tail** then lands 0.55 m from where
+    Blender has it (`thigh.R`), which is most of a thigh. Left-multiplied, the tail `DescribeRig`
+    answers with is Blender's own tail to 1.9e-07 m -- `ADD-12`'s session asserts that against a
+    real `mocap serve`, which is why these are measurements and not an opinion.
+    """
+    return quat_mul(AXIS_ROTATION, q)
+
+
+def frame_from_blender_wxyz(q) -> Quat:
+    """`frame_from_blender` for a `mathutils`-ordered ``(w, x, y, z)`` rotation."""
+    return frame_from_blender(wxyz_to_xyzw(q))
+
+
+def frame_from_blender_matrix(matrix) -> Quat:
+    """A Blender bone's rest matrix (`bone.matrix_local`) as a wire `rest_rotation`.
+
+    The one call `armature.read` makes, so the matrix and the axis map meet in exactly one
+    place: `basis_quaternion` reads the frame Blender holds, `frame_from_blender` re-expresses
+    it in the daemon's axes.
+    """
+    return frame_from_blender(basis_quaternion(matrix))
 
 
 # --------------------------------------------------------------------------------------
