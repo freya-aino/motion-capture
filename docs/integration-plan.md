@@ -426,6 +426,7 @@ is this document's.
 | `PHY-3` | A self-penetration metric next to the body it measures | [`mocap-physics`](../crates/mocap-physics/SPEC.md) | — | P1 |
 | `PHY-10` | The de Leva female column `PHY-5` measured against, checked against the paper | [`mocap-physics`](../crates/mocap-physics/SPEC.md) | the paper | P4 |
 | `PHY-4` | The Rapier backend | [`mocap-physics`](../crates/mocap-physics/SPEC.md) | solver | P4 |
+| `PHY-9` / `RL-11` | No backend answers that a fall *is* reachable, so `Evaluation::fall_rate` is `NotMeasurable` on every backend in the workspace and the `Reachable` arm has never run outside a replay | [`mocap-physics`](../crates/mocap-physics/SPEC.md) | `PHY-4` | P4 |
 | `PHY-6` | Collision shapes fitted to the character mesh | [`mocap-physics`](../crates/mocap-physics/SPEC.md) | corpus / meshes | P4 |
 | `RL-1` | The rotation-unit noise profile on the consumer side | [`mocap-rl`](../crates/mocap-rl/SPEC.md) | `VIS-3`, DEC-6 | P1 |
 | `RL-7` | Rollout export for inspection | [`mocap-rl`](../crates/mocap-rl/SPEC.md) | — | P2 |
@@ -502,7 +503,6 @@ is this document's.
 
 | `CLI-4` | A timing race in `record`'s own test (23 of 24 frames under load) | [`mocap-cli`](../crates/mocap-cli/SPEC.md) | — | P3 |
 | `CLI-5` | **There is no daemon binary**: no `serve` subcommand, so nothing starts a daemon a client can connect to | [`mocap-cli`](../crates/mocap-cli/SPEC.md) | `ADD-5` | P3 |
-| `CLI-11` | `--target` cannot read a `.glb`, so the import route that keeps all 55 bone **frames** — against the hierarchy's 12 — is unreachable from the command line | [`mocap-cli`](../crates/mocap-cli/SPEC.md) | `IO-7` (landed) | P3 |
 | `CLI-7` | No clean way to stop a daemon: nothing sends `Shutdown` and SIGTERM is unhandled — **needs a dependency decision** | [`mocap-cli`](../crates/mocap-cli/SPEC.md) | `CLI-5` | P3 |
 | `ADD-10` | The addon's UI maps bones against the canonical name list, so a connected session's own rig is not what the panel, the applier or the bake writer index by | [blender addon](../addons/blender/SPEC.md) | `ADD-6` | P4 |
 | `PHY-8` | Action parameterisation: `normalise`/`denormalise` non-injective at the shoulders (D4's surviving half) | [`mocap-physics`](../crates/mocap-physics/SPEC.md) | `RIG-2` | P3 |
