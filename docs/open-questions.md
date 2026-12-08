@@ -1,12 +1,13 @@
 # 09 Open Questions
 
-Status: draft · Owner: freya · Last revised: 2026-12-07
+Status: draft · Owner: freya · Last revised: 2026-12-08
 
 Consolidated list; each item links to the spec that owns it. Move answers into the owning spec and delete from here.
 
 **Most of what follows is a decision, not a bug.** The [integration plan](integration-plan.md)
 phase P0 turns the defects and the blocking questions below into eleven numbered decisions
-(`DEC-1`…`DEC-11`), each with a recommendation and the consequence of taking it, and every
+(`DEC-1`…`DEC-11`), each with a recommendation and the consequence of taking it; `DEC-12`…`DEC-14`
+were added later, by work that ran into them, and every
 component's SPEC now carries a **Missing work** table whose items cite them. Nothing in phase P1
 can start until these are settled, because P1 re-measures against them.
 
@@ -23,6 +24,9 @@ can start until these are settled, because P1 re-measures against them.
 | `DEC-9` | the process model and the async-runtime choice | [architecture](architecture.md), [mocap-daemon](../crates/mocap-daemon/SPEC.md) (`DMN-3`) |
 | `DEC-10` | the minimum supported Blender version — **taken**: 5.2.2, the version the baseline was measured on | [blender addon](../addons/blender/SPEC.md) (`ADD-1`, landed) |
 | `DEC-11` | the reference machine for a Live verdict | [modes](modes.md), [mocap-cli](../crates/mocap-cli/SPEC.md) (`CLI-2`) |
+| `DEC-12` | **the two misplaced contact slots** — `RL-12` measured that a capsule's contact spheres sit at its bone's head *and tail*, so a kneeling leg rests on the **thigh's** distal sphere (r = 0.09038955 m) while `shin_l/r` is the only knee slot, 0.03398815 m up; and a hand rests on `middle_3_l`, not the `hand_l` palm, 0.080141 m up. There is **no knee height at which both the slot and the capsule are legal**. Recommendation: **fix the slots**. It is correct, it is a slot change at unchanged width, and it bumps `OBS_SCHEMA` 2 → 3, which **invalidates every checkpoint** — free today, because there is no corpus and no trained policy, and expensive the moment there is one. Rejected alternatives, both measured: shrinking the thigh capsule is anatomically wrong, since a kneeling human's lowest point *is* the distal femur; widening the contact band changes `mocap-core`'s number for every foot in the workspace to buy 4 mm | [mocap-rl](../crates/mocap-rl/SPEC.md) (`RL-12`) |
+| `DEC-13` | **which bones of a Rigify rig mocap should drive** — control bones, the underlying deform bones, or both. This was `ADD-6` from the start and `ADD-12` has made it bite: a session can now drive its **own** armature over the socket while the applier and the bake writer still index by the canonical name list, so `ADD-10` cannot be wired until this is answered. Recommendation unchanged from `ADD-6`'s own row: deform bones as the contract, with an optional pass onto the FK controls so animators can refine | [blender addon](../addons/blender/SPEC.md) (`ADD-6`, `ADD-10`) |
+| `DEC-14` | **an inline armature versus a path in `SessionOptions::target`** — `CORE-13` is **implemented inline and the ruling was taken without an owner**, so this records it rather than asks it. The argument: a path assumes the daemon shares a filesystem with the client, which nothing else in this protocol assumes. Measured: 6,709 bytes of CBOR for a 55-bone armature, 6,800 for the whole `CreateSession`, which is 0.65 of one reference frame and sent once per session. `CORE-4`'s inline budget deliberately does **not** extend to it — that caps latents because a latent rides in every frame — so no cap is declared, and an armature in a per-frame message would reopen it. Overturn this and the wire format changes; it is cheap now and expensive once a client outside this repository speaks it | [mocap-core](../crates/mocap-core/README.md) (`CORE-13`) |
 
 D6, D7, D10, D11 and D12 were not decisions — they are work with an owner and an acceptance
 criterion: `IO-1`, `IO-2`, `PHY-3`, `BURN-1` and `DATA-2` respectively. D9 is a consequence of
