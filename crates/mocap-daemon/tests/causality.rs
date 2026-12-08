@@ -17,7 +17,8 @@ use mocap_daemon::pipeline::{
     default_stages,
 };
 use mocap_daemon::stages::{
-    PostMapper, StyledMapper, session_post_options, stages_for, stages_retargeting_onto,
+    MAX_REAPPLY_IK_SOURCE_HZ, PostMapper, StyledMapper, session_post_options, stages_for,
+    stages_reapplying_ik, stages_retargeting_onto,
 };
 use mocap_retarget::TargetRig;
 use mocap_rig::Rig;
@@ -417,4 +418,83 @@ fn causality_holds_with_several_tracks_in_one_frame() {
     );
     assert!(report.outputs >= 3 * 20 - 3, "{} outputs", report.outputs);
     report.assert_holds();
+}
+
+/// `DMN-15`: the gate at tolerance **exactly zero** over the factory that switches `post`'s
+/// step 1 on for a 30 Hz source.
+///
+/// The step is one `solver::WholeBody` solve per contact-carrying frame over the pose the pass
+/// was handed and the locks it carried out of its own previous output, so it claims the same
+/// zero lookahead as the rest of the pass — and `DMN-17`'s guard, which the step can now reach,
+/// restores the *prior* pose rather than anything from the future. This is where both claims
+/// are checked instead of asserted.
+///
+/// It is **not** in `factories()`, deliberately: that matrix asserts every factory's mapper is
+/// bitwise `default_stages`' mapper, which this one must not be — it has a step the shipped path
+/// does not. So it gets the same three styles and both lookaheads here, over a clip that
+/// **plants contacts**, because `clip`'s random poses never touch the ground and the step would
+/// be inert on them.
+#[test]
+fn the_ik_re_apply_at_thirty_hertz_is_causal() {
+    let rig = Rig::canonical();
+    // The pass's own planted fixture: the root drifts 4 mm a frame with all four contacts down,
+    // which is what makes step 1 run on every frame. Short, because a planted clip pays for a
+    // solve per frame and the gate reruns the whole clip per perturbation.
+    let rest = mocap_rig::kinematics::rest_pose(&rig);
+    let frames: Vec<Frame> = (0..8u64)
+        .map(|i| {
+            let mut p = rest.clone();
+            p.root_position[0] += 0.004 * i as f32;
+            let mut f = Frame::new("planted", i, i as f64 / 30.0);
+            let mut s = Subject::new(1);
+            s.body = Some(mocap_rig::canonical::observe(&rig, &p, true));
+            f.subjects.push(s);
+            f
+        })
+        .collect();
+    let factory = stages_reapplying_ik(MAX_REAPPLY_IK_SOURCE_HZ).expect("30 Hz is honoured");
+    let opts = options(None);
+
+    // Non-vacuity first: the step really runs on this clip, and it really changes the poses.
+    let mut on = factory(&opts, &rig);
+    let mut off = default_stages(&opts, &rig);
+    let hot = Style {
+        s: 1.0,
+        squash_stretch: true,
+        ..Style::default()
+    };
+    let mut differed = false;
+    for f in &frames {
+        let a = on.mapper.map(f, &hot);
+        let b = off.mapper.map(f, &hot);
+        assert_eq!(a.len(), 1, "one subject per frame");
+        assert_eq!(a[0].contacts.len(), 4, "the fixture must stay planted");
+        differed |= a != b;
+    }
+    assert!(differed, "the step never fired, so the gate would be inert");
+
+    let mut configurations = 0;
+    for style in [Style::default(), hot.clone()] {
+        for lookahead in [0, LiveBudget::default().max_lookahead_frames] {
+            let report = check(
+                &|| factory(&opts, &rig),
+                &frames,
+                &style,
+                &nudge_body(0.05),
+                &CausalityOptions {
+                    perturb_at: vec![1, 4, 7],
+                    ..CausalityOptions::with_lookahead(lookahead)
+                },
+            );
+            assert_eq!(CausalityOptions::default().tolerance, 0.0);
+            assert!(
+                report.comparisons > 0,
+                "nothing was compared at lookahead {lookahead}"
+            );
+            configurations += 1;
+            // Any violation here is a model bug, not a tolerance to relax.
+            report.assert_holds();
+        }
+    }
+    assert_eq!(configurations, 2 * 2, "the whole matrix must have run");
 }

@@ -179,8 +179,8 @@ impl<M: Mapper> Mapper for StyledMapper<M> {
 /// [`RetargetStage`] (see that type and this crate's SPEC). It carries what the Live path had
 /// nothing of at all: the temporal cleanup (jitter smoothing, the pop slew-rate limit, the
 /// limit clamp) and the style-dependent deformation channels. `post`'s step 1 — the IK
-/// re-application with contact locks — is excluded for cost, which is argued and measured
-/// below.
+/// re-application with contact locks — is **off by default and available per session**
+/// ([`session_post_options_with`], `DMN-15`), which is argued and measured below.
 ///
 /// # The style is per frame
 ///
@@ -206,30 +206,38 @@ impl<M: Mapper> Mapper for StyledMapper<M> {
 ///
 /// # What is left out, and why
 ///
-/// Nothing is left out for causality. Two steps are left out for **cost**, both measured:
+/// Nothing is left out for causality — including the IK re-apply, which is causal with zero
+/// lookahead whether it is on or off, and gated at tolerance zero both ways. One step is left
+/// out for **cost**, and one is **off by default**:
 ///
-/// 1. **The IK re-apply (step 1), with its contact locks.** It is one
-///    `mocap_rig::solver::WholeBody` solve per frame on every frame that carries a contact, and
-///    on a clip the canonical solver plants it costs **415 ms per frame** in a debug build
-///    against **1.2 ms** for the whole of the rest of this mapper. Left in, a Live session's
-///    back-pressure collapses: the engine feed of `tests/protocol.rs`'
-///    `a_live_session_records_an_engine_clip` arrived with **zero** samples, drop-oldest having
-///    thrown away everything the pipeline could not keep up with. And it would buy almost
-///    nothing here: `mocap-rig`'s canonical solver already pins its own contacts causally, so
-///    the residual skate reaching this pass is ~1e-5 m. So the de-skate `post` is specified to
-///    perform is **excluded from the Live path**, the skate is still *reported* — honest about
+/// 1. **The IK re-apply (step 1), with its contact locks** — off by default, available per
+///    session for a source at or below [`MAX_REAPPLY_IK_SOURCE_HZ`]. It is one
+///    `mocap_rig::solver::WholeBody` solve per frame on every frame that carries a contact.
+///    `DMN-11` excluded it on two figures — **415 ms per frame** and an engine feed that came
+///    back with **zero** samples — and `DMN-15` re-measured both in **release** and found both
+///    to be debug artefacts: **4.52 ms p50** (about 90× less, `post_cost_of_the_ik_re_apply`)
+///    and back-pressure *unchanged* at the source's own rate — 30 frames in, 30 out, 0 dropped,
+///    the same 59 engine samples (`post_back_pressure_with_the_ik_re_apply` in
+///    `tests/protocol.rs`). Nor does it buy almost nothing: the ~1e-5 m residual was a static
+///    fixture, and on a subject whose root moves the step takes **35.7 mm of skate to 4.0 mm**.
+///    What is left is a **rate** — 4.52 ms of a 33.333 ms budget at 30 Hz against an
+///    [18.0 ms p95](REAPPLY_IK_P95_MS) that does not fit 60 Hz's 16.667 ms — and a **machine**,
+///    which is `DEC-11`'s open question and not this crate's to answer. So the default is off
+///    *pending `DEC-11`*, the skate is still *reported* where the step is off — honest about
 ///    what is not being corrected — and a bake keeps the step, since
-///    [`PostOptions::reapply_ik`] defaults to on. Both halves are measured:
-///    `the_live_profile_leaves_the_ik_re_apply_out` and
-///    `the_ik_re_apply_does_remove_the_residual_when_it_is_switched_on`.
+///    [`PostOptions::reapply_ik`] defaults to on. Measured and asserted:
+///    `the_live_profile_leaves_the_ik_re_apply_out`,
+///    `the_ik_re_apply_does_remove_the_residual_when_it_is_switched_on`,
+///    `the_ik_re_apply_is_off_by_default_and_available_at_thirty_hertz` and
+///    `a_source_faster_than_the_rate_bound_is_refused_by_name`.
 /// 2. **The two penetration checks**, which are measurement and not correction: `Post` records
 ///    ground and self-penetration in its report and changes nothing, and the self-penetration
 ///    measure walks every collidable sphere pair of the body on every frame (`PHY-1`'s 1263
 ///    pairs for the canonical rig) for a number no session reads. Switching them off cannot
 ///    change an output, which is asserted here and in `mocap-retarget`.
 ///
-/// So a session runs the temporal cleanup and the deformation channels, with the contacts
-/// passed through as the canonical solver produced them.
+/// So a session runs, by default, the temporal cleanup and the deformation channels, with the
+/// contacts passed through as the canonical solver produced them.
 ///
 /// # What is missing underneath
 ///
@@ -289,20 +297,233 @@ impl<M: Mapper> PostMapper<M> {
     }
 }
 
-/// The post-processing profile a session in `mode` runs: `mocap-retarget`'s own profile for the
-/// mode, with the IK re-apply and the two report-only penetration checks switched off — both for
-/// cost, both measured, both argued in [`PostMapper`].
+/// The post-processing profile a session in `mode` runs **by default**: `mocap-retarget`'s own
+/// profile for the mode, with the IK re-apply and the two report-only penetration checks
+/// switched off.
+///
+/// The checks are off for a cost that cannot change an output, which is argued in [`PostMapper`]
+/// and asserted bitwise in both crates. The IK re-apply is off **pending `DEC-11`**, not because
+/// the step is bad: `DMN-15` re-measured both figures the `DMN-11` exclusion rested on and both
+/// were debug artefacts (4.52 ms/frame p50 in release, not 415 ms; 35.7 mm → 4.0 mm of foot
+/// skate on a moving subject, not ~1e-5 m; 30 frames in, 30 out, 0 dropped at the source's own
+/// rate, not zero engine samples), and `DMN-17` landed the divergence guard that was the
+/// remaining objection. What is left is a per-frame budget on a *machine*, and the machine those
+/// figures were taken on is this development box — `DEC-11` is the open question that names the
+/// reference machine a Live verdict is owed. So the step is **available** rather than default:
+/// [`session_post_options_with`] carries it for a source at or below
+/// [`MAX_REAPPLY_IK_SOURCE_HZ`].
 pub fn session_post_options(mode: Mode) -> PostOptions {
+    // `Off` is refused on no rate, so this cannot fail; the default profile stays infallible so
+    // that every existing caller keeps its signature and the default keeps being the default.
+    session_post_options_with(mode, ReapplyIk::Off).expect("ReapplyIk::Off is never refused")
+}
+
+/// The highest source rate at which a session may run `post`'s step 1, the IK re-apply:
+/// **30 Hz**.
+///
+/// **30 Hz is the rate the step was measured at, which is a different claim from the rate the
+/// arithmetic allows**, and the bound is deliberately the former.
+///
+/// `DMN-15`'s release figures for the step, on the hopping fixture — the one that is a cost case
+/// rather than a divergence case — are **4.52 ms p50** and
+/// **[18.0 ms p95](REAPPLY_IK_P95_MS)** per frame. Against the per-frame budget that is 4.52 of
+/// 33.333 ms at 30 Hz, and 18.0 against **16.667 ms** at 60 Hz: the step fits a 30 Hz budget at
+/// p95 with 15 ms to spare and fits 60 Hz at p50 only. The p95 frames are the ones where a
+/// contact re-plants after a hop and the solve is not already at its answer, so they are the
+/// frames a moving subject produces, not a tail of noise.
+///
+/// Divide that p95 into a budget and you get 55.6 Hz, and **the bound is not there**, for two
+/// reasons. The 18.0 ms is one percentile of one fixture on one machine, so a bound sitting
+/// exactly on it would have no margin at all and would move with the machine — which is
+/// `DEC-11`'s question, not an arithmetic one. And 30 Hz is the only rate at which the step has
+/// been run end to end: `post_back_pressure_with_the_ik_re_apply` measured a source at its own
+/// 30 Hz with 30 frames in, 30 out, 0 dropped and the same 59 engine samples as without it. No
+/// session has ever been run at 45 Hz with this step on, so a bound above 30 Hz would be
+/// extrapolation presented as a limit. 30 Hz is also what capture delivers and what every
+/// fixture in this crate is timestamped at.
+pub const MAX_REAPPLY_IK_SOURCE_HZ: f32 = 30.0;
+
+/// The IK re-apply's measured p95 cost per frame, **18.0 ms**: the figure the 60 Hz limit is
+/// stated from (it does not fit 16.667 ms) and the figure a refusal quotes.
+///
+/// `DMN-15`, `post_cost_of_the_ik_re_apply` in **release** on the hopping fixture, measured on
+/// this development box. It is a constant here so that the bound and the refusal cannot quote
+/// two different numbers, not because 18.0 ms is a property of the step on every machine —
+/// `DEC-11` is the open question that names the machine this would have to be re-measured on.
+pub const REAPPLY_IK_P95_MS: f32 = 18.0;
+
+/// Whether a session runs `post`'s **step 1**, the IK re-apply with its contact locks.
+///
+/// Default [`Off`](ReapplyIk::Off), which is what [`session_post_options`] gives every session
+/// today and why nothing shipped moves. [`On`](ReapplyIk::On) carries the source rate, because
+/// whether the step fits is a question about a rate and nothing in the session's options answers
+/// it: [`SourceSpec`](mocap_core::protocol::SourceSpec) carries no rate at all, and
+/// `SessionOptions::engine_rate_hz` is the *output* grid
+/// ([`crate::pipeline::EngineResampler`]), not the rate frames arrive at, so it cannot stand in.
+/// Whoever builds the stages knows the capture rate and states it, which is `CLI-10`'s rule —
+/// the figure that cannot be derived is named by the caller rather than invented.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ReapplyIk {
+    /// Off: the shipped default, pending `DEC-11`. The skate is still *reported* and not
+    /// corrected, which is what `DMN-11` chose over dropping it quietly.
+    #[default]
+    Off,
+    /// On, for a source delivering `source_rate_hz` frames a second. Refused above
+    /// [`MAX_REAPPLY_IK_SOURCE_HZ`].
+    On { source_rate_hz: f32 },
+}
+
+/// A source too fast for the IK re-apply: [`ReapplyIk::On`] above [`MAX_REAPPLY_IK_SOURCE_HZ`],
+/// refused **by name** rather than honoured or dropped.
+///
+/// # Why refuse, and what was rejected
+///
+/// Three answers were available for a 60 Hz source that asks for the step, and two of them are
+/// failure modes this workspace has already named:
+///
+/// - **Honour it silently** ships the overrun. The step's p95 is [`REAPPLY_IK_P95_MS`] against
+///   a 16.667 ms budget at 60 Hz, and in Live a frame that misses its budget is not a slower
+///   frame, it is a dropped one — the queue's policy is drop oldest. A note in a report does not
+///   give the frames back. Between the bound and 55.6 Hz it would instead ship an
+///   extrapolation: the arithmetic allows those rates and no measurement covers them, which is
+///   the kind of figure `DMN-15` exists to have stopped believing.
+/// - **Drop the step silently** is `CLI-10`'s failure mode exactly: an option that reads as
+///   applied and is not. `CLI-10` refuses importer options by name where they cannot apply, in
+///   both directions, rather than ignoring them.
+/// - **Refuse by name** is `CLI-8`'s rule for the bound that would otherwise be *clamped*: a
+///   value that would still produce output, all of it legal, but not the output the flag asked
+///   for and nothing on the way saying so. A 60 Hz Live session carrying an 18.0 ms p95 step is
+///   that case — it would still stream, every pose would be legal, and it would not be the
+///   60 Hz feed that was asked for.
+///
+/// `CLI-8`'s other half is what keeps this from being the wrong rule: a bound that is only
+/// **recorded** gets reported instead, and that is the 60 Hz p95 itself when the step is *not*
+/// asked for — this crate's SPEC states it as the limit, which is the report.
+///
+/// The refusal is reversible and the measurement is the only thing holding it: raise
+/// [`MAX_REAPPLY_IK_SOURCE_HZ`] when `DEC-11` has a reference machine whose p95 fits. Shipping
+/// the overrun is the direction that cannot be taken back by a measurement.
+///
+/// A rate that is not a positive, finite number of Hz is refused the same way, which is
+/// `CLI-10`'s rule for a `--target-leaf-length` that is not a positive, finite multiple: it is
+/// not a rate at or below the bound, it is not a rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceTooFastForReapplyIk {
+    /// The rate the caller stated.
+    pub source_rate_hz: f32,
+    /// [`MAX_REAPPLY_IK_SOURCE_HZ`], so a reader of the error does not have to look it up.
+    pub max_source_rate_hz: f32,
+    /// [`REAPPLY_IK_P95_MS`]: what the step costs at p95.
+    pub step_p95_ms: f32,
+    /// The per-frame budget at `source_rate_hz`, milliseconds — `None` when the stated rate is
+    /// not a positive, finite number and so bounds nothing.
+    pub frame_budget_ms: Option<f32>,
+}
+
+impl std::fmt::Display for SourceTooFastForReapplyIk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the IK re-apply (post step 1) is refused for a {} Hz source: \
+             MAX_REAPPLY_IK_SOURCE_HZ is {} Hz",
+            self.source_rate_hz, self.max_source_rate_hz
+        )?;
+        match self.frame_budget_ms {
+            // The overrun the SPEC states as the limit: 60 Hz and above.
+            Some(budget) if self.step_p95_ms > budget => write!(
+                f,
+                ", and the step's measured {:.1} ms p95 does not fit the {:.3} ms per-frame \
+                 budget at that rate (DMN-15, release)",
+                self.step_p95_ms, budget
+            ),
+            // Between the bound and 55.6 Hz the arithmetic would allow it and no measurement
+            // does, which the refusal says rather than implying an overrun it cannot show.
+            Some(budget) => write!(
+                f,
+                "; the step's {:.1} ms p95 would fit this rate's {:.3} ms budget arithmetically, \
+                 but it has only been measured end to end at the bound (DMN-15; DEC-11 names \
+                 the machine a higher bound would have to be measured on)",
+                self.step_p95_ms, budget
+            ),
+            None => write!(f, ", and that is not a positive, finite rate"),
+        }
+    }
+}
+
+impl std::error::Error for SourceTooFastForReapplyIk {}
+
+/// The post-processing profile for a session in `mode` that asks for `reapply_ik`.
+///
+/// [`ReapplyIk::Off`] is [`session_post_options`] and never fails. [`ReapplyIk::On`] is honoured
+/// for a source at or below [`MAX_REAPPLY_IK_SOURCE_HZ`] and refused above it
+/// ([`SourceTooFastForReapplyIk`] has the argument for refusing rather than reporting).
+///
+/// The step comes on **with its contact locks**, because that is the step: `post`'s step 1 is the
+/// IK re-apply *with* `lock_contacts`, it is what every figure in this crate's SPEC was measured
+/// with, and `DMN-15` measured the unlocked column as identical on all three fixtures — so
+/// splitting them here would offer a knob no measurement distinguishes. The two penetration
+/// checks stay off: they are measurement, not correction, and no session reads the number.
+pub fn session_post_options_with(
+    mode: Mode,
+    reapply_ik: ReapplyIk,
+) -> Result<PostOptions, SourceTooFastForReapplyIk> {
     let base = match mode {
         Mode::Live => post::live_options(),
         Mode::Transfer => post::transfer_options(),
     };
-    PostOptions {
-        reapply_ik: false,
-        lock_contacts: false,
+    let step = match reapply_ik {
+        ReapplyIk::Off => false,
+        ReapplyIk::On { source_rate_hz } => {
+            let positive = source_rate_hz > 0.0 && source_rate_hz.is_finite();
+            if !positive || source_rate_hz > MAX_REAPPLY_IK_SOURCE_HZ {
+                return Err(SourceTooFastForReapplyIk {
+                    source_rate_hz,
+                    max_source_rate_hz: MAX_REAPPLY_IK_SOURCE_HZ,
+                    step_p95_ms: REAPPLY_IK_P95_MS,
+                    frame_budget_ms: positive.then(|| 1000.0 / source_rate_hz),
+                });
+            }
+            true
+        }
+    };
+    Ok(PostOptions {
+        reapply_ik: step,
+        lock_contacts: step,
         checks: false,
         ..base
-    }
+    })
+}
+
+/// [`default_stages`] with `post`'s step 1 switched on for a source delivering at
+/// `source_rate_hz` (`DMN-15`).
+///
+/// Refused here, once, rather than per session: a daemon configured for a source faster than
+/// [`MAX_REAPPLY_IK_SOURCE_HZ`] fails to be configured instead of failing a session at a time.
+/// Everything else is [`crate::pipeline::stages_with_post_options`], so this factory is
+/// `default_stages` with one step added and nothing else — asserted bitwise, not by inspection.
+///
+/// The mode comes from the session's own options, like [`stages_retargeting_onto`]'s: a Transfer
+/// session on a step-on daemon gets Transfer's profile with the step, and the rate bound applies
+/// to it too, because `stages_with_post_options` is a Live-shaped per-frame path either way.
+///
+/// **This is as per-session as the step gets today.** A client cannot ask for it over the
+/// socket: that needs a field on `SessionOptions`, which lives in `mocap-core` and is a protocol
+/// and capability question this item does not own. What a stage factory *can* do is decide per
+/// session — it is handed the session's own [`SessionOptions`] — so an embedder that knows which
+/// of its sources run at 30 Hz can call [`session_post_options_with`] per session directly.
+pub fn stages_reapplying_ik(
+    source_rate_hz: f32,
+) -> Result<Arc<StageFactory>, SourceTooFastForReapplyIk> {
+    let on = ReapplyIk::On { source_rate_hz };
+    let live = session_post_options_with(Mode::Live, on)?;
+    let transfer = session_post_options_with(Mode::Transfer, on)?;
+    Ok(Arc::new(move |opts, rig| {
+        let post = match opts.mode {
+            Mode::Live => live.clone(),
+            Mode::Transfer => transfer.clone(),
+        };
+        crate::pipeline::stages_with_post_options(opts, rig, post)
+    }))
 }
 
 impl<M: Mapper> Mapper for PostMapper<M> {
@@ -1321,6 +1542,233 @@ mod tests {
         );
     }
 
+    /// `DMN-15`: the step is **off by default and available at or below
+    /// [`MAX_REAPPLY_IK_SOURCE_HZ`]**, which is what the item built. The default being off is
+    /// `DEC-11`'s to change, not this crate's — the measurements say the step works.
+    #[test]
+    fn the_ik_re_apply_is_off_by_default_and_available_at_thirty_hertz() {
+        // Off by default, in both modes, which is the path every shipped factory takes and the
+        // reason nothing bitwise or causal moves.
+        for mode in [Mode::Live, Mode::Transfer] {
+            let default = session_post_options(mode);
+            assert!(!default.reapply_ik, "{mode:?}: off pending DEC-11");
+            assert!(!default.lock_contacts);
+            assert_eq!(
+                default,
+                session_post_options_with(mode, ReapplyIk::Off).expect("Off never refuses")
+            );
+            assert_eq!(
+                session_post_options_with(mode, ReapplyIk::default()).expect("the default is Off"),
+                default,
+                "ReapplyIk::default must be Off"
+            );
+        }
+        // Honoured at the bound and under it, with its contact locks, in both modes.
+        assert_eq!(MAX_REAPPLY_IK_SOURCE_HZ, 30.0);
+        for mode in [Mode::Live, Mode::Transfer] {
+            for rate in [MAX_REAPPLY_IK_SOURCE_HZ, 25.0, 24.0, 1.0] {
+                let opts = session_post_options_with(
+                    mode,
+                    ReapplyIk::On {
+                        source_rate_hz: rate,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{mode:?} at {rate} Hz must be honoured: {e}"));
+                assert!(
+                    opts.reapply_ik,
+                    "{mode:?} at {rate} Hz: the step must be on"
+                );
+                assert!(opts.lock_contacts, "the step comes with its locks");
+                // And only that step: the report-only checks stay off, so the profile is still
+                // the default one plus step 1.
+                assert!(!opts.checks);
+                assert_eq!(
+                    opts,
+                    PostOptions {
+                        reapply_ik: true,
+                        lock_contacts: true,
+                        ..session_post_options(mode)
+                    }
+                );
+            }
+        }
+    }
+
+    /// Above the bound the step is **refused by name**, which is `CLI-8`'s rule rather than
+    /// `CLI-10`'s: at 60 Hz honouring it would ship an 18.0 ms p95 into a 16.667 ms budget, and
+    /// dropping it would be an option that reads as applied and is not.
+    /// [`SourceTooFastForReapplyIk`] carries the argument.
+    ///
+    /// Two cases, and the refusal distinguishes them rather than claiming one figure for both:
+    /// 60 Hz is a measured overrun, 40 Hz is a rate the arithmetic would allow and no
+    /// measurement has.
+    #[test]
+    fn a_source_faster_than_the_rate_bound_is_refused_by_name() {
+        for rate in [60.0, 59.94, 30.5, 120.0, f32::INFINITY] {
+            let refused = session_post_options_with(
+                Mode::Live,
+                ReapplyIk::On {
+                    source_rate_hz: rate,
+                },
+            )
+            .expect_err("a rate above the bound must be refused");
+            assert_eq!(refused.max_source_rate_hz, MAX_REAPPLY_IK_SOURCE_HZ);
+            assert_eq!(refused.step_p95_ms, REAPPLY_IK_P95_MS);
+            // The constant is named in the message, so a caller is told which bound it hit and
+            // not merely that it hit one.
+            let said = refused.to_string();
+            assert!(
+                said.contains("MAX_REAPPLY_IK_SOURCE_HZ"),
+                "the refusal must name the constant: {said}"
+            );
+            if rate.is_finite() {
+                let budget = refused.frame_budget_ms.expect("a finite rate has a budget");
+                assert!(
+                    (budget - 1000.0 / rate).abs() < 1e-3,
+                    "the budget it quotes must be the rate's: {budget}"
+                );
+            } else {
+                assert!(refused.frame_budget_ms.is_none(), "infinity bounds nothing");
+            }
+        }
+
+        // The 60 Hz case is the one the SPEC states as the limit, and the refusal claims an
+        // overrun there because there is one: 18.0 ms of p95 against a 16.667 ms budget.
+        let at_sixty = session_post_options_with(
+            Mode::Live,
+            ReapplyIk::On {
+                source_rate_hz: 60.0,
+            },
+        )
+        .expect_err("60 Hz is refused");
+        let budget = at_sixty.frame_budget_ms.expect("60 Hz has a budget");
+        assert!((budget - 16.667).abs() < 1e-2, "{budget} ms at 60 Hz");
+        assert!(
+            at_sixty.step_p95_ms > budget,
+            "{} ms p95 must not fit {budget} ms",
+            at_sixty.step_p95_ms
+        );
+        assert!(at_sixty.to_string().contains("does not fit"));
+
+        // And between the bound and 55.6 Hz the refusal does **not** claim an overrun, because
+        // the arithmetic allows it and no measurement does. Saying otherwise here would be a
+        // figure the crate cannot show.
+        let at_forty = session_post_options_with(
+            Mode::Live,
+            ReapplyIk::On {
+                source_rate_hz: 40.0,
+            },
+        )
+        .expect_err("40 Hz is above the bound");
+        let budget = at_forty.frame_budget_ms.expect("40 Hz has a budget");
+        assert!(
+            at_forty.step_p95_ms < budget,
+            "40 Hz is the arithmetically-allowed case: {} ms p95 vs {budget} ms",
+            at_forty.step_p95_ms
+        );
+        let said = at_forty.to_string();
+        assert!(
+            said.contains("would fit this rate's") && said.contains("measured end to end"),
+            "the refusal must say which case it is: {said}"
+        );
+        // A rate that is not a positive, finite number of Hz is refused the same way — it is
+        // not a rate at or below the bound, it is not a rate (`CLI-10`'s rule for a
+        // non-positive multiple).
+        for rate in [0.0, -30.0, f32::NAN, f32::NEG_INFINITY] {
+            let refused = session_post_options_with(
+                Mode::Transfer,
+                ReapplyIk::On {
+                    source_rate_hz: rate,
+                },
+            )
+            .expect_err("not a rate");
+            assert!(refused.frame_budget_ms.is_none(), "{rate} bounds nothing");
+            assert!(refused.to_string().contains("not a positive, finite rate"));
+        }
+        // And the refusal is the *only* way it fails: nothing half-applies. A refused request
+        // leaves the caller with no profile at all rather than a step-off one that reads as
+        // honoured.
+        assert!(
+            stages_reapplying_ik(60.0).is_err(),
+            "the factory refuses at configuration time, not per session"
+        );
+    }
+
+    /// The step-on factory is `default_stages` **plus that one step** — asserted bitwise in both
+    /// directions, so it can neither drift from the shipped mapper nor pass for it.
+    #[test]
+    fn the_step_on_factory_is_the_shipped_mapper_with_only_the_step_added() {
+        let rig = Rig::canonical();
+        let frames = planted_clip(&rig, 10);
+        let cold = Style::default();
+        assert_eq!(cold.s, 0.0);
+        let hot = Style {
+            s: 1.0,
+            squash_stretch: true,
+            ..Style::default()
+        };
+        let step_on = stages_reapplying_ik(MAX_REAPPLY_IK_SOURCE_HZ).expect("30 Hz is honoured");
+
+        for style in [&cold, &hot] {
+            // The same factory at the default profile is bitwise `default_stages`: one function
+            // builds the shipped mapper, so the only difference between them is the step.
+            let mut named = crate::pipeline::stages_with_post_options(
+                &session_options(),
+                &rig,
+                session_post_options(Mode::Live),
+            );
+            let mut default = default_stages(&session_options(), &rig);
+            let mut on = step_on(&session_options(), &rig);
+            let mut differed = false;
+            for f in &frames {
+                let d = default.mapper.map(f, style);
+                assert_eq!(named.mapper.map(f, style), d, "naming the default profile");
+                differed |= on.mapper.map(f, style) != d;
+            }
+            assert!(
+                differed,
+                "the step must change the output of a planted clip at s = {}",
+                style.s
+            );
+        }
+
+        // And `s = 0` still means *no style* rather than *no post*: with the step on, the
+        // factory at `s = 0` is bitwise the same profile with no style stack over it, and no
+        // deformation channel is written.
+        let mut on = step_on(&session_options(), &rig);
+        let mut unstyled_on = PostMapper::with_options(
+            CanonicalMapper::new(rig.clone()),
+            rig.clone(),
+            session_post_options_with(
+                Mode::Live,
+                ReapplyIk::On {
+                    source_rate_hz: MAX_REAPPLY_IK_SOURCE_HZ,
+                },
+            )
+            .expect("30 Hz is honoured"),
+        );
+        let mut solves = 0usize;
+        for f in &frames {
+            let out = on.mapper.map(f, &cold);
+            assert_eq!(out, unstyled_on.map(f, &cold), "s = 0 is the unstyled path");
+            for p in &out {
+                for (k, v) in &p.pose.channels {
+                    assert_eq!(*v, 0.0, "{k} must be exactly zero at s = 0");
+                }
+            }
+            let r = unstyled_on.report(1).expect("processed");
+            solves += usize::from(r.solve.iterations > 0);
+            assert!(
+                !r.solve_refused,
+                "the fixture must not diverge in 10 frames"
+            );
+        }
+        assert!(
+            solves > 0,
+            "the step never ran, so the test measures nothing"
+        );
+    }
+
     /// The other half: the profile that *does* re-apply the IK takes that residual out, so the
     /// step is excluded for its cost and not because it does not work.
     #[test]
@@ -1458,14 +1906,18 @@ mod tests {
             s: 1.0,
             ..Style::default()
         };
+        // The profile a session really gets when it asks for the step at 30 Hz (`DMN-15`), not a
+        // hand-built one: the guard is asserted on the option that ships it.
         let mut guarded = PostMapper::with_options(
             CanonicalMapper::new(rig.clone()),
             rig.clone(),
-            PostOptions {
-                reapply_ik: true,
-                lock_contacts: true,
-                ..session_post_options(Mode::Live)
-            },
+            session_post_options_with(
+                Mode::Live,
+                ReapplyIk::On {
+                    source_rate_hz: MAX_REAPPLY_IK_SOURCE_HZ,
+                },
+            )
+            .expect("30 Hz is at the bound"),
         );
         let mut shipped = unstyled_live(&rig);
         let (mut worst_strict, mut before, mut after) = (0.0f32, 0.0f32, 0.0f32);

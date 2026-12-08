@@ -148,16 +148,32 @@ pub type StageFactory = dyn Fn(&SessionOptions, &Rig) -> Stages + Send + Sync;
 /// against a plain `CanonicalMapper` carrying the same post pass rather than against this
 /// factory.
 pub fn default_stages(opts: &SessionOptions, rig: &Rig) -> Stages {
+    stages_with_post_options(opts, rig, crate::stages::session_post_options(opts.mode))
+}
+
+/// [`default_stages`] with the post-processing profile **named** instead of taken from the mode.
+///
+/// One function builds the shipped mapper, so a factory that switches a `post` step on
+/// ([`crate::stages::stages_reapplying_ik`], `DMN-15`) cannot drift from `default_stages` in
+/// anything but that step — which is the trap `tests/causality.rs` warns about, a matrix gating
+/// one factory that is not the shipped path. `default_stages` is this function at
+/// [`crate::stages::session_post_options`], and that equality is asserted bitwise rather than
+/// left to inspection.
+pub fn stages_with_post_options(
+    opts: &SessionOptions,
+    rig: &Rig,
+    post: mocap_retarget::post::PostOptions,
+) -> Stages {
     Stages {
         extraction: Box::new(PassThrough),
-        mapper: Box::new(crate::stages::PostMapper::new(
+        mapper: Box::new(crate::stages::PostMapper::with_options(
             crate::stages::StyledMapper::new(
                 CanonicalMapper::new(rig.clone()),
                 rig.clone(),
                 crate::stages::DEFAULT_STYLE_RATE_HZ,
             ),
             rig.clone(),
-            opts.mode,
+            post,
         )),
         retarget: Box::new(Identity),
         engine: Box::new(EngineResampler::new(

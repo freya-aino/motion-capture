@@ -1383,40 +1383,26 @@ fn a_client_that_supplied_a_character_reads_back_its_joints_and_groups() {
 /// stages, once with the step switched on — and prints what each got through, so the exclusion
 /// can rest on a release measurement or be lifted.
 ///
-/// It changes nothing: the step-on factory is built here, not in `session_post_options`.
+/// The step-on side is the **shipped** option, `stages::stages_reapplying_ik` at
+/// `MAX_REAPPLY_IK_SOURCE_HZ` (`DMN-15`), which is exactly the Take's own rate: the figures below
+/// are the ones a session that asks for the step would get, not a factory assembled in a test.
+/// It still changes nothing by default — `session_post_options` leaves the step off.
 ///
 /// `cargo test --release -p mocap-daemon --test protocol -- --ignored --nocapture back_pressure`
 #[test]
 #[ignore = "measurement; run with --release --ignored --nocapture"]
 fn post_back_pressure_with_the_ik_re_apply() {
-    use mocap_daemon::stages::{PostMapper, StyledMapper, session_post_options};
-    use mocap_retarget::post::PostOptions;
+    use mocap_daemon::stages::{MAX_REAPPLY_IK_SOURCE_HZ, stages_reapplying_ik};
 
     fn run(step: bool, realtime: bool, src: &std::path::Path) -> (u64, u64, u64, usize, f64) {
         let d = start(|c| {
             if !step {
                 return;
             }
-            c.stages = Arc::new(|opts: &SessionOptions, rig: &Rig| Stages {
-                extraction: Box::new(PassThrough),
-                mapper: Box::new(PostMapper::with_options(
-                    StyledMapper::new(
-                        mocap_daemon::pipeline::CanonicalMapper::new(rig.clone()),
-                        rig.clone(),
-                        mocap_daemon::stages::DEFAULT_STYLE_RATE_HZ,
-                    ),
-                    rig.clone(),
-                    PostOptions {
-                        reapply_ik: true,
-                        lock_contacts: true,
-                        ..session_post_options(opts.mode)
-                    },
-                )),
-                retarget: Box::new(Identity),
-                engine: Box::new(mocap_daemon::pipeline::EngineResampler::new(
-                    opts.engine_rate_hz.unwrap_or(60.0),
-                )),
-            });
+            // The Take is written at 30 Hz, which is the bound, so this is the option honoured
+            // rather than refused.
+            c.stages = stages_reapplying_ik(MAX_REAPPLY_IK_SOURCE_HZ)
+                .expect("30 Hz is at the bound the option carries");
         });
         let mut c = connect(&d);
         let Reply::SessionCreated { session } = c

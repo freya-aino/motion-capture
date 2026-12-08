@@ -226,7 +226,7 @@ only client that can stage today is one whose camera is a capture camera (`DMN-6
 ## The post-processing pass (`DMN-11`)
 `stages::PostMapper` runs `mocap_retarget::post` over the styled mapper's canonical poses, inside
 `pipeline::default_stages`, so **every** session gets it and every factory below inherits it. Not
-all of it: two steps are excluded for measured cost, named below.
+all of it: one step is excluded for measured cost and one is off by default, both named below.
 [modes](../../docs/modes.md) puts post-processing between physics alignment and export in both
 modes, and the Live path had none of it: no contact locking, no residual-skate removal, no jitter
 smoothing, no pop slew-rate limit, no limit clamp, no physical deformation channels.
@@ -235,8 +235,9 @@ smoothing, no pop slew-rate limit, no limit clamp, no physical deformation chann
 processed frame, a per-joint slew-rate limit for pops, and the clamp to the Canonical Rig's
 limits — and then the style-dependent deformation channels: axial stretch and squash from root
 acceleration, the smear vector, and overlap/follow-through as `deformation::OverlapState`
-spring-damper offsets. `post`'s step 1, the IK re-application with contact locks, is **excluded**
-(below); its skate measurement still runs, so a session reports the residual it does not correct.
+spring-damper offsets. `post`'s step 1, the IK re-application with contact locks, is **off by
+default** and available per session at or below 30 Hz (`DMN-15`, below); where it is off its skate
+measurement still runs, so a session reports the residual it does not correct.
 The profile comes from the session's `mode`, the same way the retarget stage's does: Live is
 causal at the smaller iteration budget. State is **per track** — previous frame, previous
 velocity, overlap springs — so two performers in one frame do not share a take, which is asserted
@@ -269,8 +270,8 @@ carried out of its own previous output, so the declared lookahead stays zero and
 tolerance zero across the whole matrix, including a clip that plants contacts so the stateful half
 is gated rather than left inert.
 
-**Two things are excluded for cost, both measured.** First, **the IK re-apply with its contact
-locks** — `post`'s step 1, and the step the `DMN-11` row expected to be the point of the item. It
+**Two things the Live path does not run by default, both measured.** First, **the IK re-apply
+with its contact locks** — `post`'s step 1, and the step the `DMN-11` row expected to be the point of the item. It
 is one `solver::WholeBody` solve per frame on every frame that carries a contact. Left in, Live
 back-pressure collapses: `tests/protocol.rs`' `a_live_session_records_an_engine_clip` came back
 with **zero** engine samples, drop-oldest having thrown away everything the pipeline could not
@@ -330,12 +331,13 @@ with no ordering between them, because which events survive drop-oldest on a flo
 race. Only the `realtime` row is stable, and it is also the only one that corresponds to a
 capture.
 
-So **nothing measured now supports the exclusion**, and what is left is a judgement, recorded in
-the `DMN-15` row rather than acted on here: the step goes into Live only with a divergence guard
-in front of it, because enabling a solve that answers an unreachable task with metres of nonsense,
-by default, on every session, is worse than the skate it removes. That guard is `DMN-17`, and it
-has landed (below). The rate matters too — 4.52 ms of a 33.3 ms budget at 30 Hz is comfortable,
-while the 18.0 ms p95 does not fit 60 Hz.
+So **nothing measured supported the exclusion**, and what was left was a judgement: the step goes
+into Live only with a divergence guard in front of it, because enabling a solve that answers an
+unreachable task with metres of nonsense, by default, on every session, is worse than the skate it
+removes. That guard is `DMN-17`, and it has landed (below). The rate is what remained — 4.52 ms of
+a 33.3 ms budget at 30 Hz is comfortable, while the 18.0 ms p95 does not fit 60 Hz — and that is
+what `DMN-15` acted on: the step is now **available per session and off by default**, two sections
+below.
 
 Second, the two **penetration checks**, which are measurement and not correction: `post` records
 ground and self-penetration in its report and corrects neither, and the self-penetration measure
@@ -343,9 +345,10 @@ walks every collidable sphere pair of the body on every frame (`PHY-1`'s 1263 pa
 canonical rig) for a number no session reads.
 `PostOptions::checks` and `PostOptions::reapply_ik` make both optional,
 `stages::session_post_options` switches both off, and the checks being off is asserted — in both
-crates — to leave the output bitwise identical.
+crates — to leave the output bitwise identical. The checks have no switch of their own and are not
+getting one: they are a number no session reads. The IK re-apply does, below.
 
-**So what a session actually runs** is the temporal cleanup — jitter smoothing, the pop
+**So what a session actually runs by default** is the temporal cleanup — jitter smoothing, the pop
 slew-rate limit, the limit clamp — and the deformation channels, with the contacts passed through
 as the solver produced them. That is less than `post` is specified to do, and it is the part that
 fits a causal per-frame budget at all.
@@ -404,6 +407,100 @@ in `session_post_options`, so there is no solve for the guard to refuse —
 `the_live_profile_leaves_the_ik_re_apply_out` asserts `solve_refused` is false there alongside the
 empty `SolveReport` — and the bitwise `s = 0` assertions and the causality gate at tolerance
 **exactly zero**, including the clip that plants contacts, are untouched.
+
+### The IK re-apply is available per session, and off by default (`DMN-15`)
+`stages::session_post_options_with(mode, ReapplyIk::On { source_rate_hz })` carries `post`'s
+step 1 — the IK re-apply **with its contact locks** — for a source at or below
+`stages::MAX_REAPPLY_IK_SOURCE_HZ` (**30 Hz**), and `stages::stages_reapplying_ik(rate)` is
+`default_stages` with it switched on. `session_post_options(mode)` is unchanged and still has the
+step **off**, so every shipped factory, every session and every byte of the `s = 0` path is where
+it was.
+
+**Off by default pending `DEC-11`, not because the step is bad.** Every measurement says the
+opposite: 4.52 ms p50 against a 33.3 ms budget, 35.7 mm of skate taken to 4.0 mm on a moving
+subject, back-pressure indistinguishable from the step's absence at the source's own rate, and
+`DMN-17`'s guard in front of the one fixture where the solve diverges. What is not settled is the
+*machine*: those figures were taken in release on this development box, and
+[`DEC-11`](../../docs/open-questions.md) is the open question that names the reference machine a
+Live verdict is owed. A verdict is a claim about a machine, so the default is the owner's to
+move and this crate does not move it.
+
+**The 60 Hz p95 overrun is the stated limit.** The step's p95 on the hopping fixture —
+the cost case, where a contact re-plants after a hop and the solve is not already at its answer —
+is **18.0 ms**, against a per-frame budget of **16.667 ms at 60 Hz**. That does not fit, and at
+60 Hz a frame that misses its budget is not a slower frame: Live's queue policy is drop oldest, so
+it is a lost one. At 30 Hz the same p95 has 15.3 ms of the 33.333 ms budget left over. Both halves
+of the figure are `stages::REAPPLY_IK_P95_MS` and the 30 Hz bound, as constants, so the bound and
+the refusal cannot quote two different numbers. Re-run in release on 2026-12-08 the measurement
+reproduces: hopping **4.409 ms p50 / 17.540 ms p95**, `strict_max` 6.955e-7 m, skate
+3.569e-2 → 4.000e-3 m, 0 frames refused — and the back-pressure half, now driven through the
+shipped option rather than a factory assembled in the test, reproduces exactly: **30 frames in,
+30 out, 0 dropped, 59 engine samples**, 1.477 s against 1.486 s.
+
+**A source above the bound is refused by name, not quietly honoured and not quietly dropped.**
+`session_post_options_with` returns `SourceTooFastForReapplyIk`, whose message names
+`MAX_REAPPLY_IK_SOURCE_HZ`, the rate asked for, the step's p95 and that rate's own budget;
+`stages_reapplying_ik` refuses at configuration time, so a daemon configured for a faster source
+fails to be configured rather than failing one session at a time. That is `CLI-8`'s rule for a
+bound that would otherwise be **clamped** — a value that still produces output, all of it legal,
+but not the output the option asked for, with nothing on the way saying so. A 60 Hz Live session
+carrying an 18.0 ms p95 step is exactly that: it would still stream, every pose would be legal,
+and it would not be the 60 Hz feed that was asked for.
+`a_source_faster_than_the_rate_bound_is_refused_by_name` asserts the refusal, that it names the
+constant, that the 60 Hz case really is the overrun it claims, and that the 40 Hz case is not;
+`the_ik_re_apply_is_off_by_default_and_available_at_thirty_hertz` asserts the two ends of the
+switch, in both modes. **Honouring it with a report was rejected**
+— a note does not give the dropped frames back, and `CLI-8` reserves reporting for a bound it only
+*records*, which here is the 60 Hz p95 itself, stated in this section. **Dropping the step
+silently was rejected too**, as `CLI-10`'s failure mode: an option that reads as applied and is
+not. The refusal is also the reversible direction — raise the constant when `DEC-11` has a machine
+whose p95 fits; shipping the overrun cannot be taken back by a later measurement.
+
+**30 Hz is the rate the step was measured at, which is a weaker claim than the rate the arithmetic
+allows, and the bound is deliberately the weaker one.** Divide 18.0 ms into a budget and 55.6 Hz
+comes out; the bound is not there. That p95 is one percentile of one fixture on one machine, so a
+bound sitting on it would have no margin and would move with the machine — `DEC-11`'s question,
+not an arithmetic one — and 30 Hz is the only rate at which the step has been run end to end
+(30 in, 30 out, 0 dropped, 59 engine samples), which is also what capture delivers and what every
+fixture in this crate is timestamped at. A bound above 30 Hz would be extrapolation presented as a
+limit, which is the kind of figure `DMN-15` exists to have stopped believing. So a 40 Hz request
+is refused as well, and the refusal **says which case it is**: that the step would fit that rate's
+budget arithmetically and has not been measured there, rather than claiming an overrun the crate
+cannot show.
+
+**The rate has to be stated by the caller, because nothing in the session's options carries it.**
+`SourceSpec` has no rate at all — `Push`, `Take` and `Bvh` name a path and a `realtime` flag — and
+`SessionOptions::engine_rate_hz` is the *output* grid the resampler runs on, not the rate frames
+arrive at, so it cannot stand in. Whoever builds the stages knows the capture rate and names it,
+which is `CLI-10`'s rule for a figure that cannot be derived. **A client cannot ask for the step
+over the socket**: that needs a field on `SessionOptions`, which lives in `mocap-core` and is a
+protocol-minor and capability question this item does not own. What a stage factory can do is
+decide **per session** — it is handed the session's own `SessionOptions` — so an embedder that
+knows which of its sources run at 30 Hz calls `session_post_options_with` per session.
+
+**`lock_contacts` comes on with the step** rather than as a second knob, because `post`'s step 1
+is the re-apply *with* the locks, every figure above was measured that way, and `DMN-15` measured
+the unlocked column as identical on all three fixtures — a knob no measurement distinguishes.
+
+**The bitwise and causality assertions hold, and are now asserted on the step-on path too.** The
+default path is byte-for-byte where it was, because `session_post_options` is unchanged:
+`at_s_zero_the_live_path_is_bitwise_the_unstyled_post_processed_path` and the whole four-factory
+causality matrix are untouched. For the step-on path,
+`the_step_on_factory_is_the_shipped_mapper_with_only_the_step_added` pins it from both sides —
+`stages_with_post_options` at the default profile is **bitwise** `default_stages` on a planted
+clip at `s = 0` and at `s = 1`, the step-on factory is **not**, and with the step on `s = 0` is
+still
+bitwise the same profile with no style stack over it and no deformation channel written (exactly
+zero, not nearly). `tests/causality.rs`'
+`the_ik_re_apply_at_thirty_hertz_is_causal` runs the gate over the step-on factory at tolerance
+**exactly zero**, at `s = 0` and at `s = 1` with squash/stretch, at both lookaheads, over a clip
+that **plants contacts** — so the solve and the locks are inside the gate rather than inert, which
+the test asserts by checking that the step changes the poses at all. The solve is causal by
+construction: it reads the pose the pass was handed and the locks the pass carried out of its own
+previous output, and `DMN-17`'s guard, which the step can now actually reach, restores the *prior*
+pose rather than anything from the future. One function —
+`pipeline::stages_with_post_options` — builds the shipped mapper for both, so the step-on factory
+cannot drift from `default_stages` in anything but that step.
 
 ### What this does not establish
 **There is no physics alignment for this pass to follow.** `post` is specified to run on a
@@ -771,9 +868,9 @@ them:
 - **The post-processing pass is partial, and runs on a pose nothing has physically aligned**
   (`DMN-11`, which has since landed): the Live path now has the temporal cleanup and the
   deformation channels; it does **not** have the IK re-application or the contact locking, which
-  are excluded for a cost now measured at **4.52 ms a frame** in release (`DMN-15`; the 415 ms
-  that originally excluded them was a debug figure), and there is no physics alignment for any of
-  it to follow — *The post-processing pass* above.
+  are off by default — available per session since `DMN-15` for a source at or below 30 Hz, and
+  off pending `DEC-11` rather than for the 415 ms debug figure that originally excluded them —
+  and there is no physics alignment for any of it to follow — *The post-processing pass* above.
 - **No client's UI follows the rig it has read.** The reading itself landed (`ADD-8`, `ADD-9`,
   above), session-named included; what is left is that the addon's Character setup still matches
   bones against the canonical name list, which is honest while nothing is connected and stale
@@ -787,7 +884,8 @@ them:
   nothing to be checked against. The one per-frame figure it does carry is now a release
   measurement (`DMN-15`: 4.52 ms p50, 18.0 ms p95 for the step it excluded) rather than the debug
   415 ms, but a CPU figure on this machine is still not a budget verdict while the GPU side is
-  unmeasured.
+  unmeasured. `DMN-15` has since made that step an option and left it **off**, for exactly this
+  reason: the option is a measurement this crate can defend, the default is a verdict it cannot.
 
 ## Reduced keys on a bake (`ADD-3`)
 
@@ -900,7 +998,7 @@ than by 10 s. The `Shutdown` test no longer polls a flag for 5 s: it joins the l
 with `Daemon::wait`, which is both deadline-free and the stronger assertion.
 
 ## Verification
-- **Causality gate** (`causality` module, `tests/causality.rs`): the check [modes](../../docs/modes.md) requires of every Live model — perturb frame *t + k* and the output at *t* must not change for *k >* the declared lookahead. It is a reusable harness over `pipeline::Stages`, not a test of one model: a future Live model is covered by pointing `DaemonConfig::stages` at its factory. Outputs are matched by the frame they claim to describe, so added latency is not mistaken for lookahead, and the default tolerance is exactly zero because causality implies identical output, not merely close output. Today's Live path — the default stages, which are `PostMapper` over `StyledMapper` over `CanonicalMapper` over `LiveSolver` — holds at tolerance zero, with one and with several tracks per frame, at `s = 0` and at `s = 1` with squash/stretch, and with a camera named. The post-processing pass (`DMN-11`) is inside every one of those configurations — it is part of `default_stages`, and `camera_staged`, the one hand-built factory in the matrix, carries it too so the matrix gates the shipped path rather than a post-free copy of it — and `src/stages.rs` adds a run over a clip that **plants contacts**, so the contact locks and the IK re-solve are gated rather than left inert (`tests/causality.rs`'s random poses never touch the ground and produce no contacts at all). Every configuration compares a non-zero number of outputs (126 comparisons at lookahead 0 and 110 at lookahead 2, over 30 outputs each, for each of the **four** factories — default, camera-staged, retargeting onto a daemon-configured character, and retargeting onto the character the *session itself* named (`DMN-12`) — at each of the three styles: **twelve** configurations per lookahead, a count the test now asserts so that a factory or a style dropped from the matrix fails rather than quietly narrowing the gate), which the gate asserts rather than trusts. The engine feed is **inside** the harness rather than beside it: the resampler is a stage, so the same run checks its samples.
+- **Causality gate** (`causality` module, `tests/causality.rs`): the check [modes](../../docs/modes.md) requires of every Live model — perturb frame *t + k* and the output at *t* must not change for *k >* the declared lookahead. It is a reusable harness over `pipeline::Stages`, not a test of one model: a future Live model is covered by pointing `DaemonConfig::stages` at its factory. Outputs are matched by the frame they claim to describe, so added latency is not mistaken for lookahead, and the default tolerance is exactly zero because causality implies identical output, not merely close output. Today's Live path — the default stages, which are `PostMapper` over `StyledMapper` over `CanonicalMapper` over `LiveSolver` — holds at tolerance zero, with one and with several tracks per frame, at `s = 0` and at `s = 1` with squash/stretch, and with a camera named. The post-processing pass (`DMN-11`) is inside every one of those configurations — it is part of `default_stages`, and `camera_staged`, the one hand-built factory in the matrix, carries it too so the matrix gates the shipped path rather than a post-free copy of it — and `src/stages.rs` adds a run over a clip that **plants contacts**, so the contact locks and the IK re-solve are gated rather than left inert (`tests/causality.rs`'s random poses never touch the ground and produce no contacts at all). Every configuration compares a non-zero number of outputs (126 comparisons at lookahead 0 and 110 at lookahead 2, over 30 outputs each, for each of the **four** factories — default, camera-staged, retargeting onto a daemon-configured character, and retargeting onto the character the *session itself* named (`DMN-12`) — at each of the three styles: **twelve** configurations per lookahead, a count the test now asserts so that a factory or a style dropped from the matrix fails rather than quietly narrowing the gate), which the gate asserts rather than trusts. The engine feed is **inside** the harness rather than beside it: the resampler is a stage, so the same run checks its samples. The factory that switches the IK re-apply on (`DMN-15`) is gated separately rather than added to that matrix, because the matrix also asserts that every factory in it is bitwise `default_stages`' mapper and this one deliberately is not: `the_ik_re_apply_at_thirty_hertz_is_causal` gives it the same tolerance-zero gate at `s = 0` and at `s = 1` with squash/stretch, at both lookaheads, over a clip that **plants contacts** so the solve and the locks are inside the gate — four configurations, a count that test asserts too, and a check that the step changes the poses at all so the gate cannot pass on an inert step.
 - **Determinism**: a Take through a Transfer job twice gives bit-identical poses, the same poses resample to bit-identical engine samples twice over, and at `s = 0` the mapper's style step is exactly the unstyled path — which since `DMN-11` is the plain solve plus the rig's channel clamp **post-processed at `s = 0`**, with no deformation channel written at all (asserted exactly, not nearly). `s = 0` is physical realism, so the style step must be a no-op rather than a small perturbation; the post pass is not a style step, which is why it is in the baseline on both sides.
 - **Back-pressure**: both policies are asserted at the queue level, including the boundary where the queue is exactly full (Live drops exactly one and stays at capacity; Transfer blocks, preserves order and never drops), and again at the session level through the mode.
 - **Budget governor**: the quality ladder's floor and ceiling, recovery requiring sustained
@@ -1050,7 +1148,7 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `DMN-15` | **Whether Live takes the IK re-apply, now that neither figure that excluded it survives.** Both halves are re-measured in release (*The post-processing pass* above): the step costs **4.52 ms/frame p50** (not 415 ms) and removes **35.7 mm → 4.0 mm** of skate on a moving subject (not ~1e-5 m), and back-pressure at the source's own rate is **unchanged** — 30 frames in, 30 out, 0 dropped, the same 59 engine samples (not zero). The reason not to ship it was `DMN-17`, a solve with no divergence guard; that has landed (*A solve that cannot reach its tasks is refused* above), so what is left is the rate: 4.52 ms of a 33.3 ms budget at 30 Hz against an **18.0 ms p95** that does not fit 60 Hz. | `session_post_options` carries the step for a source at or below 30 Hz, the existing bitwise and causality assertions still hold, and this SPEC records the 60 Hz p95 overrun as the stated limit — or records the measured reason Live still cannot. | — | P3 |
+| `DMN-15` | **Whether Live takes the IK re-apply *by default*, which is a claim about a machine.** The step itself has landed as an option — `session_post_options_with` carries it at or below `MAX_REAPPLY_IK_SOURCE_HZ` (30 Hz), a faster source is refused by name, the bitwise and causality assertions hold on the step-on path too, and the 60 Hz **18.0 ms p95** against a 16.667 ms budget is recorded as the stated limit (*The IK re-apply is available per session* above). What is **not** decided is the default, and it cannot be decided here: every figure holding it off — 4.52 ms p50, 35.7 mm → 4.0 mm of skate, back-pressure unchanged at 30 Hz — was measured in release on this development box, and the GPU side of the same budget is still *unmeasured*. | `DEC-11` names the reference machine, the figures are re-measured there, and `session_post_options` either turns the step on by default for a 30 Hz source or records the machine's own reason not to. | `DEC-11` | P3 |
 | `DMN-3` | **The process model and runtime decided.** One process versus separate extraction and mapper processes, and threads versus an async runtime, are both still open while the implementation has already chosen. | Recorded as decided (recommendation: one process, threads plus bounded channels, matching what landed), with the condition that would reopen it — the shared GPU submission queue. | DEC-9 | P3 |
 | — | **Remote daemon support** and its security implications. | Out of scope until asked for; non-loopback addresses stay refused. | decision | P4 |
 
