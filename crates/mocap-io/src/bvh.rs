@@ -391,8 +391,16 @@ pub struct Mapping {
 
 impl Mapping {
     pub fn by_name(rig: &Rig, bvh: &Bvh) -> Mapping {
-        let names: Vec<String> = bvh.joints.iter().map(|j| normalise(&j.name)).collect();
-        let mut used = vec![false; bvh.joints.len()];
+        let names: Vec<&str> = bvh.joints.iter().map(|j| j.name.as_str()).collect();
+        Mapping::by_names(rig, &names)
+    }
+
+    /// The same match over a bare list of bone names, which the glTF skin reader uses: one
+    /// alias table for both routes rather than a second one written beside it. `names` are raw
+    /// source spellings; the normalisation is here.
+    pub(crate) fn by_names(rig: &Rig, names: &[&str]) -> Mapping {
+        let names: Vec<String> = names.iter().map(|n| normalise(n)).collect();
+        let mut used = vec![false; names.len()];
         let joints = rig
             .joints
             .iter()
@@ -686,10 +694,11 @@ impl Default for ArmatureOptions {
 /// `Rig`, and `mocap-retarget` decides whether that rig is a usable target — this crate is
 /// NEUTRAL and names no mapper crate, which is also why the mapping is not computed here.
 ///
-/// **BVH, not glTF.** The acceptance criterion allows either; BVH is what this crate already
-/// parses, unit-guesses and axis-converts, so the importer is a hierarchy walk over
-/// [`Bvh::world`] rather than a second file format. A glTF *reader* does not exist here (the
-/// glTF side is write-only), so the skin route is still absent — see SPEC.md.
+/// **BVH, not glTF.** `IO-6`'s acceptance criterion allowed either; BVH is what this crate
+/// already parses, unit-guesses and axis-converts, so the importer is a hierarchy walk over
+/// [`Bvh::world`] rather than a second file format. The glTF skin route landed afterwards as
+/// `IO-7` ([`crate::gltf::skin_armature`]), and it recovers the bone frames this one cannot —
+/// while a hierarchy's `End Site` still states a *leaf's* tail, which a skin does not.
 ///
 /// **Deriving what a hierarchy does not carry.** A BVH joint has an offset and no bone frame,
 /// so each bone's frame is the minimal-twist one: local Y along the direction from its head to
@@ -1861,8 +1870,10 @@ Frame Time: 0.04
     ///
     /// None of that makes the import wrong: the retarget's rest alignment is what removes a
     /// rest-frame difference (`mocap_retarget::align`), and conformance reports it as rest
-    /// deviation. It is, however, exactly what a glTF **skin** would not lose, since its
-    /// inverse bind matrices carry each joint's full rest frame -- see SPEC.md.
+    /// deviation. It is, however, exactly what a glTF **skin** does not lose, since each joint
+    /// is a node with a rotation and so states the whole frame:
+    /// [`crate::gltf::skin_armature`] recovers all 55 (`IO-7`), and its own test asserts the
+    /// five pinned here with it.
     #[test]
     fn a_canonical_hierarchy_imports_back_as_the_canonical_skeleton() {
         /// Tolerance on a bone direction, rad: above `Quat::angle_to`'s ~9e-4 noise floor and

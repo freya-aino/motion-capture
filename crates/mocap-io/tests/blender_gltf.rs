@@ -429,3 +429,125 @@ fn blender_reproduces_the_exported_skeleton_and_animation() {
          leaves behind, and Blender's bone shape: {objects:?}"
     );
 }
+
+/// The other direction, and the `IO-7` reader's independent check: **Blender** authors an
+/// armature with deliberate rolls, **Blender's** exporter writes the `.glb`, and
+/// `mocap_io::gltf::skin_armature` reads it back. Nothing this crate writes is in the file, so
+/// this cannot pass by a writer and a reader being wrong in the same way -- which a round trip
+/// through our own exporter could.
+///
+/// The rolls (0.4, -0.7 and 1.1 rad) are the point: a minimal-twist frame, which is all a BVH
+/// hierarchy can state, has none, so a reader that dropped the roll would fail here rather
+/// than quietly agree with itself.
+///
+/// It also measures what a *foreign* skin does not carry. Blender's exporter writes no bone
+/// length -- glTF has no such field, and `extras.boneLength` is this crate's own
+/// (`gltf::BONE_LENGTH`) -- so the two bones with a child at their tail come back exact and
+/// the leaf comes back only as [`LeafLength::FromParent`]'s stand-in, off by the factor pinned
+/// below. That is the honest bound of the route on a file we did not write.
+///
+/// Tolerances as above: 0.1 mm and 2e-3 rad.
+#[test]
+fn a_blender_authored_skin_reads_back_with_its_rolls() {
+    use mocap_io::gltf::{LeafLength, SkinOptions};
+
+    let Some(bin) = blender_binary() else { return };
+    let dir = std::env::temp_dir().join(format!("mocap-io-blender-skin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let glb = dir.join("skin.glb");
+    let report_path = dir.join("skin.json");
+    let _ = std::fs::remove_file(&glb);
+    let _ = std::fs::remove_file(&report_path);
+
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("blender_skin.py");
+    let out = Command::new(&bin)
+        .args(["-b", "--factory-startup", "--python"])
+        .arg(&script)
+        .arg("--")
+        .arg(&glb)
+        .arg(&report_path)
+        .output()
+        .expect("running blender");
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "blender failed:\n{log}");
+    let report: Value = serde_json::from_slice(
+        &std::fs::read(&report_path).unwrap_or_else(|e| panic!("no report ({e}):\n{log}")),
+    )
+    .expect("report json");
+    let want = report["bones"].as_array().expect("bones");
+
+    // A leaf's length is nowhere in the file, so the stand-in is asked for explicitly and its
+    // error measured against what Blender says the bone really is.
+    let opts = SkinOptions {
+        name: "blender".into(),
+        leaf_length: LeafLength::FromParent(1.0),
+        ..SkinOptions::default()
+    };
+    let rig = Rig::canonical();
+    let bytes = std::fs::read(&glb).unwrap_or_else(|e| panic!("no glb ({e}):\n{log}"));
+    let im = mocap_io::gltf::skin_armature(&rig, &bytes, &opts)
+        .unwrap_or_else(|e| panic!("the skin did not read ({e}):\n{log}"));
+    let bones = &im.armature.bones;
+    assert_eq!(
+        bones.len(),
+        want.len(),
+        "one bone per authored bone:\n{log}"
+    );
+    assert_eq!(im.stated_lengths, 0, "Blender states no bone length");
+    assert_eq!(
+        im.derived_lengths, 2,
+        "the two bones with a child at the tail"
+    );
+    assert_eq!(im.assumed_lengths, 1, "the leaf");
+    // Blender's exporter writes inverse bind matrices, and they agree with its node chain.
+    let dev = im.bind_deviation.expect("Blender writes them");
+    assert!(
+        dev.rotation < 2e-3 && dev.head < 1e-4,
+        "Blender's own bind matrices disagree with its own nodes: {dev:?}"
+    );
+
+    let mut leaf_factor = None;
+    for (i, w) in want.iter().enumerate() {
+        let b = &bones[i];
+        let name = w["name"].as_str().unwrap();
+        assert_eq!(b.name, name, "bone order:\n{log}");
+        assert_eq!(
+            b.parent.map(|p| bones[p].name.clone()),
+            w["parent"].as_str().map(str::to_string),
+            "{name}'s parent"
+        );
+        let head = blender::position_from_blender(vec3(&w["head"]));
+        assert!(
+            distance(b.rest_head, head) < 1e-4,
+            "{name}: head {:?} rather than {head:?}\n{log}",
+            b.rest_head
+        );
+        // The bone frame, roll included. A bone's Y runs along the bone in Blender as it does
+        // here, so the coordinate change alone relates them (see SPEC.md).
+        let frame = blender::axis_rotation() * quat(&w["quat"]);
+        let off = b.rest_rotation.angle_to(frame);
+        assert!(off < 2e-3, "{name}: the frame is off by {off} rad\n{log}");
+        let length = w["length"].as_f64().unwrap() as f32;
+        if i + 1 < want.len() {
+            assert!(
+                (b.length - length).abs() < 1e-4,
+                "{name}: length {} rather than {length}\n{log}",
+                b.length
+            );
+        } else {
+            leaf_factor = Some(b.length / length);
+        }
+    }
+    // The leaf: the parent bone's length stood in for a tail the file does not carry.
+    let factor = leaf_factor.expect("the last bone is the leaf");
+    assert!(
+        (factor - 3.1148).abs() < 0.01,
+        "the leaf stand-in is pinned at 3.1148x its real length; got {factor}x\n{log}"
+    );
+}

@@ -1,12 +1,12 @@
 # mocap-io
 
-Status: implemented · Owner: freya · Last revised: 2026-12-07
+Status: implemented · Owner: freya · Last revised: 2026-12-08
 
 Take files and mocap-file import. Camera capture, video decode, calibration and clock sync are provided by the external capture system and are out of scope (see [mocap-vision](../mocap-vision/SPEC.md#input)).
 
 - Takes: header (schema version, topology ids, session info), chunked frame list, optional random-access index. Source video is referenced, not embedded.
-- Importers: BVH first (confidence = 1, so the mapper can be developed on clean data), FBX later. A BVH file's `HIERARCHY` block also imports as an **armature** — a character to retarget *onto* — see *Armature import* below.
-- Exporters: glTF 2.0 (`.glb`) animation clips of the Canonical Rig, for game engines.
+- Importers: BVH first (confidence = 1, so the mapper can be developed on clean data), FBX later. A BVH file's `HIERARCHY` block also imports as an **armature** — a character to retarget *onto* — and so does a glTF **skin**, with the bone rolls a hierarchy cannot state; see *Armature import* below.
+- Exporters: glTF 2.0 (`.glb`) animation clips of the Canonical Rig, for game engines. Clips are write-only: nothing here reads an animation back, only a skeleton.
 - Frame format and validation live in [mocap-core](../mocap-core/README.md).
 
 ## Takes
@@ -74,8 +74,9 @@ lengths; the five it cannot are pinned with their measured deviation in
 
 Everything else is within 2e-3 rad, above `Quat::angle_to`'s ~9e-4 noise floor. None of that makes
 the import wrong — a rest-frame difference is what the retarget's rest alignment removes, and
-conformance reports it as rest deviation — but it is the honest bound on this route: a glTF skin's
-inverse bind matrices carry each joint's full rest frame, and would lose none of it.
+conformance reports it as rest deviation — but it is the honest bound on this route, and the one
+the glTF skin route (`IO-7`, *Skin import* below) exists to lift: a glTF joint is a node with a
+rotation, so it states the whole frame and all 55 come back.
 
 A bone with no child and no `End Site` has no length and is **refused** (`BvhError::NoLength`)
 rather than imported as a point: a zero-length bone has no direction, and every proportion
@@ -118,7 +119,14 @@ both options are supplied together.
 
 ### What is still absent here
 
-- **A glTF skin importer**, and with it the bone roll and the three tails above. Write-only today.
+- **A leaf bone's tail in a skin nobody wrote here.** The frames are all there (*Skin import*
+  below), but glTF has no bone length at all: in a file without this crate's own
+  `extras.boneLength` the 15 leaf bones — fingertips, toes, jaw, eyes — have no tail, where a
+  BVH `End Site` states one. The import refuses them by default and will stand in the parent's
+  length only when asked; that stand-in is **4.6612x** too long on `eye_r`, measured.
+- **The CLI does not take a `.glb` target yet.** `mocap bake --target` dispatches on extension
+  and knows `.bvh` and the diff TOML; the reader is here and nothing is wired to it
+  ([mocap-cli](../mocap-cli/SPEC.md)).
 - **A declared deformation layer or face set**, which no file format in this crate carries.
 
 ## glTF
@@ -131,7 +139,89 @@ The bind bone is resolved against that rig's own joints (`bind_joint`), never wi
 
 **Bone scale is resolved against that same rig**, and for the same reason. The writer takes its scales from `mocap_rig::deformation::bone_scales`, which it hands the rig it is writing — the target — while the deformation channels name *canonical* bones. That resolution is `mocap-rig`'s (see its SPEC, "Which bone a channel means on the rig being written"): it used `Rig::idx`, which a stale name index answered with the canonical index, so a renamed character's scales were written onto whatever bone had moved into it — on `CLI-3`'s foreign character the torso stretch landed on `mixamorig:Neck` and the right leg's on `RightLeg` and `RightFoot`. `RET-10` made the index live, the lookup panicked here instead, and the resolver is now by canonical-bone identity with the spelling as the fallback. A bone the target does not carry takes no scale, so the writer simply emits no `scale` channel for it. Nothing in this crate changed: the writer was right to pass the rig it writes.
 
-Covered without a consumer: four-byte chunk and buffer-view alignment (JSON padded with spaces, BIN with zeros), the JSON document's scene/skin/animation structure, inverse bind matrices against the inverse rest transforms, that exactly one node references the skin and carries a mesh whose `JOINTS_0`/`WEIGHTS_0` are valid per the spec (component types, one tuple per position, joint indices inside the skin's joint list, weights summing to one), that a rig whose `head` moved and one that renamed it away both bind that rig's own head rather than the canonical index, that only the deform bones and `root` are present, morph-target naming and its indexed fallback, and that bone scale appears only with deformation channels.
+Covered without a consumer: four-byte chunk and buffer-view alignment (JSON padded with spaces, BIN with zeros), the JSON document's scene/skin/animation structure, inverse bind matrices against the inverse rest transforms, that exactly one node references the skin and carries a mesh whose `JOINTS_0`/`WEIGHTS_0` are valid per the spec (component types, one tuple per position, joint indices inside the skin's joint list, weights summing to one), that a rig whose `head` moved and one that renamed it away both bind that rig's own head rather than the canonical index, that only the deform bones and `root` are present, morph-target naming and its indexed fallback, that bone scale appears only with deformation channels, and that every joint node states its bone length (`extras.boneLength`, which the skin reader below needs and glTF has no field for).
+
+### Skin import (`IO-7`)
+
+`gltf::skin_armature` reads a `.glb`'s **skin** as a `mocap_rig::rig::Armature` — the same seam
+`bvh::armature` feeds and the same `Rig::from_armature` consumes, deliberately: one armature
+type, one `Rig` constructor, and this is a second *reader* rather than a second model.
+
+**What it recovers, measured.** Exporting the canonical rest pose and reading the skin back gives
+all **55** bone frames within 2e-3 rad and all 55 lengths and tails to 0.01 mm, where the BVH
+route gives 50 and loses `head` by 2.063 rad, the clavicles by 0.108 and the hands by 0.126. The
+tolerances are the BVH test's; the figures actually measured are a worst frame deviation of
+**0 rad**, a worst head and tail of **4.7e-7 m** and a worst length of **0** — the file is `f32`
+and the reader recomposes what the writer composed, so there is nothing left but rounding.
+`a_canonical_skin_imports_back_as_the_canonical_skeleton` asserts the sweep and then the five by
+name, because the difference is the whole reason the route exists. The clip handed to the
+exporter is *posed*: a skin is the character and the animation is the motion, so the rest
+skeleton has to come back from the nodes whatever the keys say.
+
+**The node hierarchy is the source; the inverse bind matrices are the cross-check.**
+`inverseBindMatrices` are joint-space-from-mesh-space *at bind time* — a statement about the pose
+a mesh was skinned in — while the node TRS chain is the rest pose the file is in, which is what
+an armature is. They usually agree and are *allowed* to disagree, so a disagreement is reported
+(`SkinImport::bind_deviation`) and logged, never resolved by preferring whichever is convenient:
+`a_bind_matrix_that_disagrees_with_the_nodes_is_reported_not_obeyed` turns one bone node by 0.5
+rad and the bone arrives turned, with the deviation reported as 0.5. On this crate's own export
+the two agree to under 1e-3 rad and 1e-5 m, which the acceptance test asserts — and the writer
+computes them by different code paths (`fk` for the matrices, local rest transforms for the
+nodes), so the agreement is worth something.
+
+**The one thing glTF cannot carry is the bone length**, and that is not a gap in the reader. A
+glTF joint is a node: a point with a frame. Of the Canonical Rig's 55 bones, **35** have a child
+at their tail, **5** have children that are not at their tail (the same five the BVH route
+misorients) and **15 are leaves with no child at all**. So the exporter states it, per joint
+node, in `extras.boneLength` — the spec's own escape hatch, which a consumer that does not know
+the key ignores: the Blender test reconstructs exactly what it did before, with the key in every
+joint node. Rejected: the FBX convention of a *tip node* per chain end, which would have cost
+every consumer 20 extra joints to serve this crate's own importer.
+
+Per bone the length is, in order: the stated one; else the furthest child joint's head
+**projected onto the bone's own +Y axis** — which the frame gives exactly, so the error is a
+scalar along a known axis and not a misorientation; else `LeafLength`, which defaults to
+refusing the bone (`GltfError::NoLength`, naming them) exactly as `bvh::armature` refuses one
+with no child and no `End Site`. `SkinImport` counts the three separately — stated, derived,
+assumed — because they are three different qualities of number. Measured with the stated lengths
+stripped out of this crate's own export
+(`what_a_node_hierarchy_alone_states_about_a_tail_and_what_it_does_not`): every frame still
+comes back; the five derive 0.1128 m for `head` (true 0.1983), 0.20079 for the clavicles (true
+0.17531) and 0.11000 for the hands (true 0.08016); the 15 leaves are refused by name; and with
+`LeafLength::FromParent(1.0)` the worst stand-in is **4.6612x** the real length, on `eye_r`.
+That last number is why the refusal is the default.
+
+**Units and axes have no guess, unlike the BVH route.** glTF is metres, Y-up and right-handed by
+specification, which is this project's convention, so nothing is scaled or swapped and there is
+no `unit_scale` or `z_up` option to get wrong. A node's own *scale* is honoured, because that is
+where a centimetre model puts its factor; a non-uniform, zero or mirrored scale is refused
+rather than flattened, since under one a bone frame is not a rotation.
+
+**What it does not decide.** `like` comes from the same alias table the BVH route uses
+(`Mapping::by_names`, extracted so there is one table and not two) and is a hint for per-bone
+parameters, not a mapping: this crate is NEUTRAL and names no mapper crate. Nothing here
+resolves a name to an index for a channel, and the armature goes to `from_armature`, which
+builds the name index itself and refuses a duplicate spelling (`RIG-9`, `RET-10`). A joint list
+already in parent-before-child order — this crate's export is — keeps its own order exactly.
+
+Refused case by case, nothing guessed at: not a `.glb`; every truncation of a real one; no
+`nodes`; no skin, and two skins with none reachable from a node; a joint node that does not
+exist, or named twice; two root bones; a node with two parents, or its own child; a parent
+cycle; a non-uniform or zero scale; a rotation that is not a quaternion; a translation or matrix
+of the wrong length; bind matrices that are not `MAT4`, that do not exist, or that number
+differently from the joints.
+
+**Guarding against a round trip through our own mistakes.** The criterion asks for a round trip
+through this crate's exporter, which can pass while both halves are wrong in the same way. Three
+things stand outside it: the comparison is against `Rig::canonical()`'s own rest pose rather than
+anything the writer put in the file; a hand-written four-node skin, with every number worked out
+by hand (`a_hand_written_skin_reads_without_this_crates_exporter` — a centimetre container node,
+one joint given as a `matrix`, Mixamo spellings, a roll no minimal-twist frame would have); and
+**Blender authors one** in `a_blender_authored_skin_reads_back_with_its_rolls`, where the
+armature, the rolls (0.4, -0.7 and 1.1 rad) and the `.glb` are all Blender's and the reader
+recovers every frame to 2e-3 rad and every head to 0.1 mm. That test also measures the foreign
+case end to end: Blender writes no bone length, so its two bones with a child at the tail come
+back exact and its leaf only as the stand-in, **3.1148x** too long.
 
 ### What the Blender test proves, and what it does not
 
@@ -140,6 +230,14 @@ Covered without a consumer: four-byte chunk and buffer-view alignment (JSON padd
 It proves, in a real consumer: the armature's 56 bone names and the canonical hierarchy; that exactly the expected channels are animated (translation on `root` and `pelvis` only, rotation on every bone, one weight per ARKit shape) with a keyframe per frame and nothing extra; every bone's world head position to 0.1 mm and orientation to 2e-3 rad on every keyframe, in Blender's Z-up axes via `mocap_core::math::blender`; that the ARKit-52 target names arrive as shape keys in order; and that the skin binds — Blender makes the placeholder a child of the imported armature with an armature modifier pointing back at it and a vertex group per skin joint, and its *evaluated* vertices land where glTF skinning says they should (`head_world * head_rest^-1 * v`, to 0.1 mm, on every keyframe). The vertex travels 0.23 m over the four keyframes and the test requires at least 0.1 m, so a mesh that arrived undeformed at the bind pose would fail that comparison rather than pass it. That is deformation driven by the rig, in a consumer, not just a declaration in the file.
 
 Blender imports the placeholder as two objects: the mesh instance as `placeholder.001`, a child of the armature, and an empty `placeholder` where the node was. Its importer moves the mesh instance of an *animated* skinned node to a fresh child of the armature and leaves the node behind (`move_skinned_meshes`), which is what it does with any character export whose skinned mesh has animated morph targets. The scene therefore holds four objects: the armature, the placeholder mesh, that empty, and the bone display shape (an icosphere) the importer creates in a hidden `glTF_not_exported` collection for *every* armature it imports. That icosphere was previously read here as a stand-in Blender invented because nothing was bound to the skin; it is not — it is still there now that the skin is bound, and it is absent only when there is no armature at all.
+
+`tests/blender_skin.py` is the same consumer used the other way round, for the reader (`IO-7`):
+Blender *authors* an armature with awkward rolls, exports it itself, and
+`a_blender_authored_skin_reads_back_with_its_rolls` reads that `.glb` with
+`gltf::skin_armature`. It proves the reader on a file this crate did not write — frames to 2e-3
+rad, heads to 0.1 mm, Blender's own inverse bind matrices agreeing with its own nodes — and it
+measures what a foreign skin cannot carry: no bone length, so the leaf arrives only as a
+stand-in, 3.1148x too long.
 
 It does not prove: anything about another engine's importer (Unity and Unreal are explicitly out of scope here, as is an FBX writer); interpolation between keyframes (only the keyframes are sampled, though the import does reproduce Blender's linear interpolation at intermediate frames); that a *real* skinned character — many vertices, many weights per vertex, weights that are not all 1.0 on one bone — deforms correctly, since the placeholder exercises one joint per vertex and nothing else; or that any of this is right on a Blender other than the one installed.
 
@@ -157,7 +255,6 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `IO-7` | **No glTF *reader* exists, so a skin's bone rolls and true tails cannot be imported.** This crate's glTF side is write-only: there is no reader at all, so the skin route needs JSON, accessors, nodes and inverse-bind matrices. It is not merely an alternative to the BVH route but strictly more, and `IO-6` measured the difference rather than asserting it: round-tripping the canonical rest pose through BVH returns all 55 bone **heads** to 0.1 mm but only **50 of 55** bone frames and lengths, because a BVH joint states where the *next joint* is and never where a bone ends or how it is rolled. The five it cannot are pinned with their deviations in `a_canonical_hierarchy_imports_back_as_the_canonical_skeleton`: `head` at **2.063 rad** (its children are the jaw and the eyes, not the top of the skull), `clavicle_l/r` at 0.108 rad and `hand_l/r` at 0.126 rad (the tail sits past the joint the chain continues from). Everything else is within 2e-3 rad. The retarget's rest alignment absorbs it and conformance reports it as rest deviation, so this is a bound on the *route*, not a defect — and `ADD-12` showed what is lost by not having it, since `bpy` carries the roll a BVH file cannot and the addon is therefore the only client that can send a complete armature over the socket. | A glTF skin imports to an `Armature` whose bone frames and tails match the source, asserted by round-tripping the canonical rest pose through this crate's own exporter and recovering all **55** frames rather than 50 — the same test the BVH route is bounded by, with the five exceptions gone. | — | P4 |
 | `IO-3` | **An FBX writer.** Named as *later* throughout; no engine importer has been tested at all. | Gated on which engine is supported first: the delivery path (streamed feed, glTF clips, FBX) follows from that answer rather than preceding it. | decision | P4 |
 | `IO-4` | **A tested engine importer.** The Blender test is a real consumer; no engine is. | One engine imports an exported clip and reconstructs the skeleton and animation to a stated tolerance. | decision, engine | P4 |
 
