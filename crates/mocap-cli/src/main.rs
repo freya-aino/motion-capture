@@ -211,7 +211,7 @@ enum Command {
     Bake {
         /// Take to bake.
         take: PathBuf,
-        /// Target character: a `.toml` description or a `.bvh` armature.
+        /// Target character: a `.toml` description, a `.bvh` armature or a `.glb` glTF skin.
         #[arg(long)]
         target: PathBuf,
         /// Destination `.glb`.
@@ -229,6 +229,13 @@ enum Command {
         /// skeleton's height; given, the guess is overridden and the bake reports both.
         #[arg(long)]
         target_unit_scale: Option<f32>,
+        /// Tail length of a leaf bone in a `.glb` skin target, as a multiple of its parent's
+        /// length. A glTF node says where a joint is and never where a bone ends, so a bone
+        /// with no child has no tail in the file; omitted, such a file is refused and the
+        /// bones are named, and the bake reports how many lengths were stated, derived and
+        /// assumed either way.
+        #[arg(long)]
+        target_leaf_length: Option<f32>,
     },
     /// Export an RL rollout as a Take, so it can be baked and looked at.
     Rollout {
@@ -380,6 +387,7 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             style,
             target_up,
             target_unit_scale,
+            target_leaf_length,
         } => Ok(bake::bake(&bake::BakeOptions {
             take,
             target,
@@ -388,6 +396,7 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             target_opts: target::ImportFlags {
                 z_up: target_up.z_up(),
                 unit_scale: target_unit_scale,
+                leaf_length: target_leaf_length,
             },
         })?),
         Command::Rollout {
@@ -881,6 +890,7 @@ mod tests {
                 style,
                 target_up,
                 target_unit_scale,
+                target_leaf_length,
             } => {
                 assert_eq!(take, PathBuf::from("i.take"));
                 assert_eq!(target, PathBuf::from("rig.toml"));
@@ -892,6 +902,9 @@ mod tests {
                 // unit scale guessed from the skeleton's height (`CLI-10`).
                 assert_eq!(target_up, UpAxisArg::Y);
                 assert_eq!(target_unit_scale, None);
+                // And a leaf bone with no stated length refuses the file rather than taking an
+                // invented tail (`CLI-11`).
+                assert_eq!(target_leaf_length, None);
             }
             _ => panic!("expected bake"),
         }
@@ -938,6 +951,60 @@ mod tests {
                 assert_eq!(target_unit_scale, Some(0.01));
             }
             _ => panic!("expected bake"),
+        }
+    }
+
+    /// The skin's own importer option (`CLI-11`): parsed, and reaching
+    /// `mocap_io::gltf::SkinOptions::leaf_length`, which is the only way to import a foreign
+    /// character at all -- a glTF node never says where a bone ends, so a leaf has no tail in
+    /// the file.
+    #[test]
+    fn bake_takes_the_skin_leaf_length_option() {
+        let cli = Cli::try_parse_from([
+            "mocap",
+            "bake",
+            "i.take",
+            "--target",
+            "rig.glb",
+            "--out",
+            "o.glb",
+            "--target-leaf-length",
+            "0.5",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Bake {
+                target_leaf_length, ..
+            } => assert_eq!(target_leaf_length, Some(0.5)),
+            _ => panic!("expected bake"),
+        }
+    }
+
+    /// The other half of the same rule, in the other direction: the axis and unit options are a
+    /// bad request on a `.glb`, which is metres and Y-up by specification (`CLI-11`), and the
+    /// leaf option is one on a `.bvh`, whose `End Site` states a leaf's tail.
+    #[test]
+    fn a_bake_passing_the_wrong_formats_importer_options_is_refused() {
+        for (target, option, value, named) in [
+            ("rig.glb", "--target-up", "z", "--target-up"),
+            (
+                "rig.bvh",
+                "--target-leaf-length",
+                "1",
+                "--target-leaf-length",
+            ),
+        ] {
+            let cli = Cli::try_parse_from([
+                "mocap", "bake", "i.take", "--target", target, "--out", "o.glb", option, value,
+            ])
+            .unwrap();
+            match dispatch(cli.command) {
+                Err(Failure::Error(e)) => {
+                    assert!(e.to_string().contains(named), "{e}");
+                    assert!(e.to_string().contains(target), "{e}");
+                }
+                other => panic!("expected a refusal, got {}", describe(&other)),
+            }
         }
     }
 

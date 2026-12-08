@@ -1,6 +1,6 @@
 # mocap-cli
 
-Status: implemented · Owner: freya · Last revised: 2026-12-07
+Status: implemented · Owner: freya · Last revised: 2026-12-08
 
 Developer CLI over all crates: `train`, `eval`, `export`, `serve`, `record`, `replay`, `bake`, `rollout`, `bench` (including `bench --mode live`, the budget benchmark), `gate`, `check-config`. Subcommands land with their milestones ([roadmap](../../docs/roadmap.md)). No logic beyond argument parsing and wiring; training behaviour is specified in [mocap-train](../mocap-train/SPEC.md) and [mocap-burn](../mocap-burn/SPEC.md), Take handling in [mocap-io](../mocap-io/SPEC.md), session handling in [mocap-daemon](../mocap-daemon/SPEC.md).
 
@@ -23,14 +23,14 @@ All subcommands are declared from the start, so each one lands by filling in a h
 
 ## Baking a Take onto a character
 
-`mocap bake <take> --target <rig.toml|rig.bvh> --out <out.glb> [--style <s>] [--target-up <y|z>]
-[--target-unit-scale <m>]` runs the whole slice of the [integration plan](../../docs/integration-plan.md) on one input: Take import, canonical solve, style, physics alignment, post-processing, retarget-out, glTF. `--style` is the temperature and defaults to **0**, which is physical realism and the regression baseline; styling is always asked for.
+`mocap bake <take> --target <rig.toml|rig.bvh|rig.glb> --out <out.glb> [--style <s>]
+[--target-up <y|z>] [--target-unit-scale <m>] [--target-leaf-length <f>]` runs the whole slice of the [integration plan](../../docs/integration-plan.md) on one input: Take import, canonical solve, style, physics alignment, post-processing, retarget-out, glTF. `--style` is the temperature and defaults to **0**, which is physical realism and the regression baseline; styling is always asked for.
 
 **The daemon supplies the first three stages.** A Take *is* a source, so `bake` starts a daemon in-process on a loopback port of the kernel's choosing, exactly as `replay` and `bench` do, creates a Transfer session on the Take and reads the pose stream; `--style` reaches the style stack over the protocol (`SetStyle`), which the daemon rejects outside `[0, 1]` and this crate refuses before a daemon exists. Which stages that session runs is `DaemonConfig::stages`' business and nothing here assumes it — the shipped factory builds pass-through extraction, the canonical solve behind the procedural style stack **wrapped in `DMN-11`'s post-processing pass**, an identity retarget and the engine resampler — the post pass is the omission that left this crate's `unstyled` bake fixture stale and cost a bitwise comparison ([mocap-daemon](../mocap-daemon/SPEC.md)'s `default_stages`, which styles since `DMN-7`). That the session a client gets really styles is *observed* rather than assumed: a bake at `s = 1` differs from one through an explicitly unstyled mapper, asserted at the command level.
 
 **The rest is this crate's wiring**, in the plan's order: the physics alignment (`mocap_physics::KinematicBackend` stepped under `mocap-rl`'s oracle action, with the reference grounded through the workspace's one definition of grounded), then `mocap_retarget::Pipeline`, which *is* post-processing followed by retarget-out, then `mocap_io::gltf`. Face weights and deformation channels are carried across the physics stage from the solved frame, because neither is simulated and `BodyState::to_pose` carries neither.
 
-**`--target` takes two formats, told apart by extension** (`IO-6`). A `.toml` file is a **rig description**: how the character differs from the Canonical Rig — its name, the bones it does not have, the extra undriven ones it does, its per-group proportions, its bone names and, optionally, an explicit mapping instead of `mocap_retarget::automap`. A `.bvh` file is an **armature**, imported by `mocap_io::bvh::armature` and `mocap_rig::Rig::from_armature`, and the character is whatever the hierarchy says it is; its name is the file stem, since an armature file carries none. Anything else is refused by name, naming both formats, rather than handed to the TOML parser to fail on line 1 with a message about TOML.
+**`--target` takes three formats, told apart by extension** (`IO-6`, `CLI-11`). A `.toml` file is a **rig description**: how the character differs from the Canonical Rig — its name, the bones it does not have, the extra undriven ones it does, its per-group proportions, its bone names and, optionally, an explicit mapping instead of `mocap_retarget::automap`. A `.bvh` file is an **armature**, imported by `mocap_io::bvh::armature` and `mocap_rig::Rig::from_armature`, and the character is whatever the hierarchy says it is. A `.glb` file is a **glTF skin**, imported by `mocap_io::gltf::skin_armature` and the same `from_armature`; both get their name from the file stem, since an armature file carries none. A `.gltf` — the JSON-plus-external-buffers form, which this build does not read — is named as such rather than handed to the container reader to come back as "no `glTF` magic". Anything else is refused by name, naming all three formats, rather than handed to the TOML parser to fail on line 1 with a message about TOML.
 
 The description came first because, until `IO-6`, **nothing in the workspace imported an armature** — `mocap_rig::Rig::from_toml` accepts only the canonical bone list in order — and a diff against the Canonical Rig cannot express a character it has no entry for. It is not superseded: it is one of the two forms a client can send over the socket (`CORE-10`, and `CORE-13` for the armature alongside it), and it is still the only way to say "the Canonical Rig, but shorter arms". What it could not say is "this character".
 
@@ -103,13 +103,101 @@ character imports no file, so passing them is a misunderstanding of which format
 dropping them silently is how a Z-up flag goes unnoticed. A `--target-unit-scale` that is not a
 positive, finite number of metres is refused the same way.
 
+**The skin route, and what each format loses** (`CLI-11`).
+
+`IO-7` landed `mocap_io::gltf::skin_armature` and, until this item, **nothing was wired to it**:
+`--target` could reach only the lossier of the two import routes. The difference is measured, not
+stylistic, and it runs both ways — so neither format is simply the better one, and `--target`
+reports per route.
+
+**What a hierarchy cannot state.** A BVH `OFFSET` says where the *next joint* is and nothing
+about where a bone ends or how it is rolled, so `bvh::armature` derives the minimal-twist frame.
+Measured through this flag on the Mixamo-renamed canonical export, both formats, same skeleton
+(`a_skin_keeps_the_bone_frames_a_hierarchy_cannot_state`):
+
+| | BVH hierarchy | glTF skin |
+| --- | --- | --- |
+| bone **directions** within 2e-3 rad | 50 of 55 | **55 of 55** (worst 1.6125e-7 rad) |
+| whole bone **frames**, roll included | **12 of 55** (worst 3.1415927 rad) | **55 of 55** (worst **0 rad**) |
+
+The five directions a hierarchy loses are the bones whose tail is not a child's head: `head` by
+**0.76902 rad**, both clavicles by **0.10826**, both hands by **0.12607**. The 43 frames it loses
+beyond those are **rolls** — a half-turn about the bone's own axis in the worst case, on a bone
+whose direction is right — because the file states none. `head`'s 0.76902 is not the **2.063 rad**
+[mocap-io](../mocap-io/SPEC.md#armature-import) pins for the same bone, and the difference is the
+fixture rather than a disagreement: with foreign names `bvh::armature` cannot resolve the
+canonical bone's `direction_child` by name and falls back to the furthest child, an eye, where a
+canonically-named file points the head bone at the jaw. Both are wrong about the top of the
+skull; the one a user gets from a foreign file is 0.76902.
+
+None of that makes the BVH route wrong — rest-frame differences are what
+[mocap-retarget](../mocap-retarget/SPEC.md)'s rest alignment removes, and conformance reports them
+as rest deviation. It is what `--target x.bvh` costs on a character whose author rolled the bones,
+and there was no way to ask for the format that keeps them.
+
+**What a skin cannot state: a leaf's tail.** A glTF joint is a *node* — a point with a frame — and
+the format carries **no bone length at all**. 15 of the Canonical Rig's 55 bones are leaves with
+no child (the ten fingertips, the two toes, the jaw, the two eyes), and their tails are simply not
+in a file that states no `extras.boneLength`, which is every skin this workspace did not write. A
+BVH `End Site` *does* state them. So the hierarchy carries one thing the skin does not, and
+`--target-leaf-length <f>` is the option that difference forces.
+
+**The leaf policy is a flag, and the default refuses.** Omitted, a leaf with no stated length
+refuses the file and names the bones — `mocap-io`'s `LeafLength::Refuse`, passed through with the
+path. Given, each such bone takes `f` times its parent's length and the run says how many did.
+The default is justified by how bad the stand-in is, measured on this crate's own export with the
+length key spelled over (`a_skin_leaf_has_no_tail_and_only_the_flag_can_stand_one_in`): the
+parent's length is **4.661157×** the real one on `eye_r`, **1.9586×** on the jaw and **1.9233×**
+on a toe, and `TargetRig::group_ratio` measures the character's proportions off exactly these
+numbers, so an invented length is a made-up number inside a measurement. **But it has to be
+reachable**: every real skeleton has leaves, so a reader that can only refuse is unusable on a
+foreign file, and refusing by default while making the opt-in silent would be the same wrong
+answer held less visibly. The compromise is `CLI-10`'s — the user states it, and the run's own
+line says how many bones took it. A **lossy default was rejected**, and so was *deriving* a leaf
+tail from its siblings: nothing in the file supports it and it would be the same invented number
+without a flag to name it.
+
+**No unit or axis flags on a `.glb`, and they are refused by name.** glTF is metres, Y-up and
+right-handed **by specification** (`IO-7`), so there is no height guess to override and no axis to
+state; a centimetre model puts its factor on the node transforms, which the importer honours.
+`--target-up` and `--target-unit-scale` on a `.glb` are therefore refused by name, and
+`--target-leaf-length` on a `.bvh` is refused by name too, because an `End Site` already states
+what it would stand in for. That is `CLI-10`'s rule — importer options are named rather than
+dropped where they cannot apply — applied in both directions between the two armature formats. A
+`--target-leaf-length` that is not a positive, finite multiple is refused like a non-positive
+scale, before anything is read.
+
+**A skin written here imports one bone more than the same skeleton's hierarchy**, and it is not
+stripped. A glTF skin is reachable only through a node, and this crate's writer puts the `root`
+motion bone above the 55 deform bones, where a BVH `ROOT` is the pelvis. So a canonical export
+imports as **56** bones, of which **55** are driven: `root` arrives as a **helper bone** in the
+conformance report, the character conforms, and nothing special-cases the name — on a foreign file
+the first node is the character's own root, and dropping it would delete a bone. What to do with
+an undriven root is `automap`'s verdict, not this flag's.
+
+**Measured end to end** (`a_take_bakes_onto_an_imported_skin`): the whole slice runs on a `.glb`
+target, every frame reaches the file, and the written `.glb` carries the target's foreign bone
+names. A multi-skin `--target-skin <n>` flag was **rejected for now**: `SkinOptions::skin` is
+there when a real file needs it, nothing in this workspace writes one, and the only test would be
+a fixture invented to need the flag.
+
 The wart this section used to carry — the glTF writer binding its placeholder mesh to whichever bone sat at the *canonical* `head` index — is gone: `IO-5` resolves the bind against the rig being written and `RET-10` made a target rig's name index live, which also exposed the wrong-bone channel write it had been masking ([mocap-io](../mocap-io/SPEC.md#gltf), [mocap-rig](../mocap-rig/SPEC.md)).
 
-**What it reports.** Frames in, out and dropped; the conventions an armature target was imported
-under, with the unit guess an explicit scale replaced and the height it left the character at
-(above); the track baked and how many the stream carried; frames written; the target's name with how many of its bones the retarget drives; the keyframes the reduction *would* keep per layer against the dense sample count (measured, not applied — the `.glb` carries every frame and the layer split is the Blender addon's); and, on every run, what the bake does not prove.
+**What it reports.** Frames in, out and dropped; what an armature target's import stated — for a
+hierarchy the conventions it was read under, with the unit guess an explicit scale replaced and
+the height it left the character at; for a skin how many bone lengths were **stated**, **derived**
+from a child and **assumed** from a parent, with the height, since those are three different
+qualities of number and only the first is read from the file (both above); the track baked and how many the stream carried; frames written; the target's name with how many of its bones the retarget drives; the keyframes the reduction *would* keep per layer against the dense sample count (measured, not applied — the `.glb` carries every frame and the layer split is the Blender addon's); and, on every run, what the bake does not prove.
 
-**What is refused.** Exit `1`, because the request is wrong: a `--style` outside `[0, 1]`; a target this build cannot read — an unknown schema, an unknown key, a bone that is not there or a non-positive proportion in a description; an unparsable hierarchy, a bone with no length or a second root in an armature; an extension that is neither; an importer option on a character description, or a non-positive `--target-unit-scale`; and a **non-conformant target**, whose message is [mocap-retarget](../mocap-retarget/SPEC.md)'s own conformance report rather than a paraphrase of it. Nothing is written in any of those cases. There is no exit `3` case: every prerequisite a bake needs landed with P1, so there is nothing to declare unavailable.
+A skin bake adds one more line when it has something to say: a disagreement between the file's
+`inverseBindMatrices` and its node hierarchy of more than **5e-3 rad** or **1e-3 m** is **named,
+not resolved** — the nodes are the rest pose and are what was used, the bind matrices are the pose
+a mesh was skinned in, and a file may legitimately carry both and have them differ (`IO-7`). The
+bound sits above the noise a round trip measures (this crate's own export agrees to 0 rad and
+6.27e-7 m; Blender's to 2e-3 rad and 1e-4 m), and `IO-7`'s deliberately disagreeing fixture is
+0.5 rad out, so the line means a real disagreement rather than float error.
+
+**What is refused.** Exit `1`, because the request is wrong: a `--style` outside `[0, 1]`; a target this build cannot read — an unknown schema, an unknown key, a bone that is not there or a non-positive proportion in a description; an unparsable hierarchy, a bone with no length or a second root in an armature; a container that is not a `.glb`, a document with no skin, a non-uniform or mirrored node scale, or a leaf bone with no stated length and no `--target-leaf-length` in a skin; an extension that is none of the three; an importer option on a character description or on the armature format that does not carry it, a non-positive `--target-unit-scale` or a non-positive `--target-leaf-length`; and a **non-conformant target**, whose message is [mocap-retarget](../mocap-retarget/SPEC.md)'s own conformance report rather than a paraphrase of it. Nothing is written in any of those cases. There is no exit `3` case: every prerequisite a bake needs landed with P1, so there is nothing to declare unavailable.
 
 **Measured determinism.** Two bakes of one Take are **byte-identical `.glb` files**, asserted. `--style 0` is byte-identical to the same chain with the style stage taken out and nothing else changed, asserted end to end at the command level rather than per crate — which is where this workspace's hardest contract has to hold, since [mocap-style](../mocap-style/SPEC.md) and [mocap-daemon](../mocap-daemon/SPEC.md) assert it per operator and per stage. The written file is checked against `mocap-io`'s own structural rules (aligned chunks, views inside the buffer, a skin over `root` and every bone, every channel targeting a node that exists, one time per frame), and against a **real consumer**: Blender imports the bake and rebuilds the target character's bones and animation, skipping cleanly when Blender is absent (`MOCAP_BLENDER`, as [mocap-io](../mocap-io/SPEC.md)'s `blender_gltf.rs` does).
 
@@ -219,6 +307,5 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `CLI-11` | **`--target` does not accept a `.glb`, so the better of the two import routes is unreachable from the command line.** `target::load` dispatches on extension for `.bvh` and the diff TOML (`IO-6`, `CLI-10`); `IO-7` then landed `mocap_io::gltf::skin_armature` and nothing is wired to it. The difference is measured, not stylistic: a BVH round trip of the canonical rest pose returns **50 of 55** bone frames, a glTF skin returns **55 of 55** at a worst frame deviation of 0 rad — so `mocap bake --target foo.bvh` silently misorients `head` by 2.063 rad, the clavicles by 0.108 and the hands by 0.126, and the file format that does not is the one the CLI cannot read. A skin also needs the one option a hierarchy does not: a leaf bone has no tail in glTF at all, so `SkinOptions::leaf_length` has to be reachable or every real character is refused by name. | `mocap bake --target x.glb` imports the skin and bakes onto it, asserted on the same canonical-export fixture the `.bvh` path uses and recovering all 55 frames; the leaf policy is a flag, and the run's own line reports how many lengths were stated, derived and assumed, the way `CLI-10` reports the unit guess it replaced. | `IO-7` (landed) | P3 |
 | `CLI-7` | **A daemon cannot be stopped cleanly from outside the protocol — and the stale socket it leaves is worse than it looks.** `ADD-7` measured the consequence: the addon's readiness check is *the socket file exists*, which a stale file already satisfies, so after a SIGTERM stop **the next launch is reported ready before the new daemon has bound** and an immediate connect is refused. The mitigation (the next bind clears a stale socket) holds only on a retry. A connect probe for Unix sockets — which the addon already does for TCP via `tcp_ready` — is the fix on that side, independently of the signal question. `serve` handles the protocol's `Shutdown` (closing sessions and removing the socket) but **no subcommand sends it**, and Ctrl-C/SIGTERM are not handled, so a signalled daemon leaves its socket file behind. That matters because the Blender addon's *Stop daemon* is exactly `SIGTERM` then `SIGKILL` (`addons/blender/mocap_blender/daemon.py`), i.e. the addon's only stop path is the unhandled one — mitigated solely by the next bind clearing a stale socket. Found by `CLI-5`. | Either a subcommand that sends `Shutdown` (`mocap serve --stop`, or a `shutdown` command), or signal handling so SIGTERM runs the same cleanup. **Signal handling needs a dependency** (`libc`/`signal-hook`), which the no-new-dependencies rule this workspace has worked under forbids — so this is an owner decision, not a coding task. | a dependency go-ahead (`libc` or `signal-hook`) | P3 |
 | `CLI-2` | **`bench` reading a real probe.** The GPU and VRAM figures are *not measured*, which correctly makes the Live verdict *undecided*. | With `DMN-1`'s probe present, the figures are measured and the verdict becomes decidable; the rule that a missing figure means *undecided* rather than a pass does not change. | `DMN-1`, GPU, DEC-11 | P3/P4 |

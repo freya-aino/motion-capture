@@ -111,10 +111,12 @@ pub struct Baked {
     pub dense: usize,
     /// The style temperature the session ran at.
     pub style: f32,
-    /// The conventions an armature `--target` was imported under, reported so that an explicit
-    /// `--target-unit-scale` overriding a correct guess is visible on the run rather than
-    /// silent (`CLI-10`). `None` for a `.toml` description, which imports no file.
-    pub target_conventions: Option<crate::target::Conventions>,
+    /// What an armature `--target` import stated, reported so that a number the run had to
+    /// invent is visible on the run rather than silent: an explicit `--target-unit-scale`
+    /// overriding a correct guess (`CLI-10`), or a leaf tail assumed from its parent because a
+    /// glTF skin carries none (`CLI-11`). `None` for a `.toml` description, which imports no
+    /// file.
+    pub target_import: Option<crate::target::Imported>,
 }
 
 impl Baked {
@@ -138,8 +140,11 @@ pub fn bake(opts: &BakeOptions) -> Fallible<()> {
     // Every bake says which conventions an armature came in under, including the guess an
     // explicit `--target-unit-scale` replaced: an override of a *correct* guess is a wrong
     // answer held confidently, and the only thing that stops that is saying it out loud.
-    if let Some(c) = &r.target_conventions {
-        println!("target  imported as {}", c.describe());
+    if let Some(i) = &r.target_import {
+        println!("target  imported as {}", i.describe());
+        if let Some(w) = i.warning() {
+            println!("target  warning: {w}");
+        }
     }
     println!(
         "stages  take import, canonical solve, style (s = {}), physics alignment, \
@@ -284,7 +289,7 @@ fn finish(
 ) -> Fallible<Baked> {
     let crate::target::Loaded {
         target,
-        conventions: target_conventions,
+        imported: target_import,
     } = target;
     if poses.is_empty() {
         return Err(format!(
@@ -355,7 +360,7 @@ fn finish(
         keys,
         dense: reduced.curves().count() * out.len(),
         style: opts.style,
-        target_conventions,
+        target_import,
     })
 }
 
@@ -515,7 +520,7 @@ pub(crate) mod tests {
         assert_eq!(r.baked, 12, "every frame of the track reaches the file");
         assert_eq!(r.tracks, vec![1]);
         // A description imports no file, so there are no conventions to report (`CLI-10`).
-        assert_eq!(r.target_conventions, None);
+        assert_eq!(r.target_import, None);
         assert_eq!(r.target, "foreign");
         // The foreign character has bones nothing drives (the inserted twist) and the
         // canonical rig has bones it does not have, which is what "not the identity case"
@@ -591,9 +596,9 @@ pub(crate) mod tests {
         assert_eq!(r.driven, r.target_bones, "the armature carries all 55");
         // Every armature bake reports the conventions it was imported under (`CLI-10`): the
         // fixture is a Y-up metre export, so the guess is 1.0 and no flag overrode it.
-        let c = r
-            .target_conventions
-            .expect("an armature bake reports its conventions");
+        let Some(crate::target::Imported::Hierarchy(c)) = r.target_import else {
+            panic!("an armature bake reports the conventions it was read under")
+        };
         assert!(!c.z_up && !c.explicit && !c.overrode_the_guess());
         assert_eq!(c.unit_scale, 1.0);
         assert!((1.5..2.0).contains(&c.height), "{} m", c.height);
@@ -602,6 +607,64 @@ pub(crate) mod tests {
         let (doc, _) = mocap_io::gltf::read_glb(&bytes).expect("a glb mocap-io can read");
         let nodes = doc["nodes"].as_array().expect("nodes");
         // `root`, one node per bone, and the placeholder mesh.
+        assert_eq!(nodes.len(), r.target_bones + 2);
+        let names: Vec<&str> = nodes.iter().filter_map(|n| n["name"].as_str()).collect();
+        assert!(names.contains(&"mixamorig:Hips"), "{names:?}");
+        assert!(names.contains(&"vendor_upper_chest"), "{names:?}");
+        assert!(
+            !names.contains(&"pelvis"),
+            "the canonical names are not here"
+        );
+    }
+
+    /// `--target` reads a **glTF skin** as well (`CLI-11`): the same bake, onto a character
+    /// that is a `.glb` skin rather than a BVH hierarchy or a diff against the Canonical Rig.
+    ///
+    /// This is the acceptance criterion at the command level. The character is the same
+    /// canonical export the `.bvh` bake above uses, written to the other format, and the whole
+    /// slice runs on it: **56** bones arrive, **55** are driven, every frame reaches the file,
+    /// and the `.glb` carries the target's foreign bone names and not the canonical ones.
+    ///
+    /// The extra bone is `root`, the root motion bone this crate's glTF writer puts above the 55
+    /// deform bones; a BVH `ROOT` is the pelvis, so the same skeleton imports one bone more
+    /// through a skin. Nothing drives it and the conformance report says so
+    /// (`target::tests::a_gltf_skin_loads_as_a_target_character`).
+    ///
+    /// And the run reports what the lengths came from: 55 stated, 1 derived, 0 assumed, which is
+    /// the reporting clause of the criterion. A file not written here states none of them, and
+    /// the counts are what make that visible rather than silent -- the same reason `CLI-10`
+    /// reports the unit guess it replaced.
+    #[test]
+    fn a_take_bakes_onto_an_imported_skin() {
+        let take = tmp("skin.take");
+        let out = tmp("skin.glb");
+        let target = tmp("imported_skin.glb");
+        write_take(&take, 8);
+        std::fs::write(&target, crate::target::tests::foreign_glb()).expect("write target");
+        let r = run_bake(&options(&take, &target, &out, 0.0)).expect("bake");
+        assert_eq!(r.baked, 8);
+        assert_eq!(
+            r.target, "imported_skin",
+            "the file stem names the character"
+        );
+        assert_eq!(r.target_bones, Rig::canonical().len() + 1, "`root` as well");
+        assert_eq!(r.driven, Rig::canonical().len(), "all 55, and only those");
+        let Some(crate::target::Imported::Skin(l)) = r.target_import else {
+            panic!("a skin bake reports what its lengths came from")
+        };
+        assert_eq!((l.stated, l.derived, l.assumed), (55, 1, 0));
+        assert_eq!(l.leaf_factor, None);
+        let d = l.describe();
+        assert!(d.contains("55 length(s) stated"), "{d}");
+        assert!(d.contains("1 derived from a child"), "{d}");
+        assert!(d.contains("0 assumed"), "{d}");
+        assert_eq!(l.warning(), None, "nothing disagrees on this file");
+
+        let bytes = std::fs::read(&out).expect("the glb exists");
+        let (doc, _) = mocap_io::gltf::read_glb(&bytes).expect("a glb mocap-io can read");
+        let nodes = doc["nodes"].as_array().expect("nodes");
+        // `root`, one node per bone, and the placeholder mesh. The imported `root` bone is a
+        // bone of the target rig, so the writer's own `root` node sits above it.
         assert_eq!(nodes.len(), r.target_bones + 2);
         let names: Vec<&str> = nodes.iter().filter_map(|n| n["name"].as_str()).collect();
         assert!(names.contains(&"mixamorig:Hips"), "{names:?}");
