@@ -14,14 +14,14 @@ Two operating modes share one contract: **Transfer** (offline, bidirectional, hi
 ## Repository layout
 | Path | Contents |
 | --- | --- |
-| `crates/` | Cargo workspace; each crate documents itself in one file — `SPEC.md` while work is outstanding, `README.md` once it is not |
+| `crates/` | Cargo workspace; each crate documents itself in one file — `SPEC.md` until its registry first empties, `README.md` from then on |
 | `docs/` | Cross-cutting specs (vision, architecture, modes, roadmap, open questions) and `research/` surveys |
 | `addons/blender/` | Blender addon spec and the `mocap_blender` extension package (stub) |
 | `config/` | Example configs (`example.toml`, `train.example.toml`) |
 | `tools/` | Repo checks (`check_deps.py`, `check_docs.py`) and the weight export script |
 | `legacy/` | Python/PyTorch prototype, kept as reference |
 
-The design lives in **[docs/](docs/README.md)** (cross-cutting) and the spec next to each crate (draft, iterative) — `SPEC.md` while that crate has outstanding work, `README.md` once its registry is empty. Milestone **M0 is done**: the Cargo workspace (`crates/`), config system, Perception Stream schema + validation, CI and the extraction/mapper dependency check (`tools/check_deps.py`) exist, and the Python prototype lives in `legacy/`. M1 is in progress: the framework-agnostic data model and training loop, a Burn port of the face-box detector and a `mocap train` command exist and are tested on synthetic data; real-data training waits for the datasets (S3).
+The design lives in **[docs/](docs/README.md)** (cross-cutting) and the spec next to each crate (draft, iterative) — `SPEC.md` until that crate's registry first empties, `README.md` from then on, one-way. Milestone **M0 is done**: the Cargo workspace (`crates/`), config system, Perception Stream schema + validation, CI and the extraction/mapper dependency check (`tools/check_deps.py`) exist, and the Python prototype lives in `legacy/`. M1 is in progress: the framework-agnostic data model and training loop, a Burn port of the face-box detector and a `mocap train` command exist and are tested on synthetic data; real-data training waits for the datasets (S3).
 
 ```sh
 cargo test --workspace

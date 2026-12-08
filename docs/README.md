@@ -11,10 +11,14 @@ A great deal of this workspace is implemented, tested and **not validated agains
 
 ## Index
 Cross-cutting documents live here; each component documents itself next to its code, in
-exactly one file. While that component has outstanding work the file is `SPEC.md` and carries
-the missing-work registry the [integration plan](integration-plan.md) orders; when the registry
-empties the spec becomes `README.md` and the `SPEC.md` is deleted, because the document has
-stopped being a contract about work still to do. `tools/check_docs.py` refuses both at once.
+exactly one file. It starts as `SPEC.md`, carrying the missing-work registry the
+[integration plan](integration-plan.md) orders; when that registry **first** empties the spec
+becomes `README.md` and the `SPEC.md` is deleted, because the document has stopped being a
+contract about work still to do. The transform is **one-way**: a `README.md` may carry a registry
+again, so the name means "this component has been complete at least once" rather than "nothing is
+outstanding right now" — `mocap-core` crossed that boundary four times in two days before the rule
+was fixed, and every crossing renames a file every other document links to.
+`tools/check_docs.py` refuses both names at once and never inspects which rows are in either.
 
 | Document | Topic |
 | --- | --- |
@@ -30,7 +34,7 @@ stopped being a contract about work still to do. `tools/check_docs.py` refuses b
 | --- | --- |
 | [vision survey](research/vision-survey.md) | CNN and transformer backbones, segmentation, whole-body keypoints and SMPL-X heads: what exists, what we use per mode |
 | [retargeting survey](research/retargeting-survey.md) | Learned retargeting methods and the conclusions drawn |
-| [mocap-core](../crates/mocap-core/SPEC.md) | Perception Stream: contract between extraction and mapper |
+| [mocap-core](../crates/mocap-core/README.md) | Perception Stream: contract between extraction and mapper |
 | [mocap-vision](../crates/mocap-vision/SPEC.md) | Hierarchical extraction and multi-camera fusion |
 | [mocap-burn](../crates/mocap-burn/SPEC.md) | Burn/wgpu stack, backbones, heads, losses, legacy quirks |
 | [mocap-nn](../crates/mocap-nn/README.md) | The tensor-framework seam: the only crate besides `mocap-burn` that may name `burn` |

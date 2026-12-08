@@ -12,7 +12,7 @@ A personal-use system that turns ordinary camera footage (one or several cameras
 1. **Extraction** turns pixels into *uncertain observations* of a person (pose, face, hands, latents, classes).
 2. **Mapper + retargeter** turns uncertain observations into *physically constrained motion* on a simulated rigid-body humanoid, then transfers that motion onto arbitrary digital characters. Both sides meet the character through a single **Canonical Rig** (hub and spoke), and motion is first replicated on it with IK before physics.
 
-They meet only at the [Perception Stream](../crates/mocap-core/SPEC.md). The mapper never sees pixels; extraction knows nothing about physics. Either can be replaced, tested or run offline on recorded data without the other. This separation is the project's primary design asset.
+They meet only at the [Perception Stream](../crates/mocap-core/README.md). The mapper never sees pixels; extraction knows nothing about physics. Either can be replaced, tested or run offline on recorded data without the other. This separation is the project's primary design asset.
 
 ## Style temperature
 A scalar `s ∈ [0, 1]`, optionally with a text prompt, applied on the *input side* of the physics mapper:

@@ -7,7 +7,7 @@ Take files and mocap-file import. Camera capture, video decode, calibration and 
 - Takes: header (schema version, topology ids, session info), chunked frame list, optional random-access index. Source video is referenced, not embedded.
 - Importers: BVH first (confidence = 1, so the mapper can be developed on clean data), FBX later. A BVH file's `HIERARCHY` block also imports as an **armature** — a character to retarget *onto* — see *Armature import* below.
 - Exporters: glTF 2.0 (`.glb`) animation clips of the Canonical Rig, for game engines.
-- Frame format and validation live in [mocap-core](../mocap-core/SPEC.md).
+- Frame format and validation live in [mocap-core](../mocap-core/README.md).
 
 ## Takes
 
@@ -23,7 +23,7 @@ What it detects and what it does not: it detects corruption, not tampering. The 
 
 Measured, same seed and same ten frames, 600 single-byte flips each: under container version 1, which had no digest field, **39 flips (6.5%)** decoded to a well-formed frame with different numbers in it and nothing noticed — the figure the SPEC carried as "about 6%" while `IO-1` was open. Under version 2 it is **0 of 600**. Both numbers are asserted in `single_byte_corruption_never_panics_and_never_yields_invalid_frames`, which sweeps v1 and v2 bytes side by side, because the 0% only means something next to the rate it replaced.
 
-Version 1 still reads, and the writer never emits it: there is one on-disk format to write and two to read. A v1 file's payloads cannot be checked at all — that is a property of the file, not a bug in the reader — and `TakeReader::container_version` reports which guarantee a given file came with. A version outside `MIN_CONTAINER_VERSION..=CONTAINER_VERSION` is refused rather than guessed at. The compatibility claim is tested, not asserted: a test-only writer reproduces the v1 framing (four lines of it) and the sweep above re-measures the old rate from those bytes, rather than quoting it from history; a committed binary fixture would instead pin an old `Frame` encoding, which is what the schema-version rules in [mocap-core](../mocap-core/SPEC.md) already cover.
+Version 1 still reads, and the writer never emits it: there is one on-disk format to write and two to read. A v1 file's payloads cannot be checked at all — that is a property of the file, not a bug in the reader — and `TakeReader::container_version` reports which guarantee a given file came with. A version outside `MIN_CONTAINER_VERSION..=CONTAINER_VERSION` is refused rather than guessed at. The compatibility claim is tested, not asserted: a test-only writer reproduces the v1 framing (four lines of it) and the sweep above re-measures the old rate from those bytes, rather than quoting it from history; a committed binary fixture would instead pin an old `Frame` encoding, which is what the schema-version rules in [mocap-core](../mocap-core/README.md) already cover.
 
 ## BVH
 

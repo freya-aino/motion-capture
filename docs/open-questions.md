@@ -16,10 +16,10 @@ can start until these are settled, because P1 re-measures against them.
 | `DEC-2` | D2 — **taken and closed**: neither shapes nor limits can fix it. `PHY-2` measured the recommendation unreachable; `RIG-8` then measured that the legs were never the worst case and that no absolute gate is meaningful at any bound. | [mocap-physics](../crates/mocap-physics/SPEC.md), [mocap-rig](../crates/mocap-rig/SPEC.md) — both landed |
 | `DEC-3` | D3 — **taken, and it needed a third option**: the measured pivots do not exist in Live, so "measured else solved" would have pinned Live to the fallback. An *anchored* tier sits between them. | [mocap-rig](../crates/mocap-rig/SPEC.md) (`RIG-1`, landed) |
 | `DEC-4` | D4 — **taken and complete**: the projection landed (`RIG-2`) and the parameterisation followed (`PHY-8`). The premise was wrong — `clamp` was already a projection — and the real fix exposed a checkpoint hash that did not cover the mapping. | [mocap-rig](../crates/mocap-rig/SPEC.md), [mocap-physics](../crates/mocap-physics/SPEC.md) — both landed |
-| `DEC-5` | D5 — **taken**: one hysteresis band, and `RIG-3` found the real defect was a stateless Transfer pass plus a speed term D5 never mentioned | [mocap-core](../crates/mocap-core/SPEC.md) (`CORE-3`), [mocap-rig](../crates/mocap-rig/SPEC.md) (`RIG-3`) — both landed |
+| `DEC-5` | D5 — **taken**: one hysteresis band, and `RIG-3` found the real defect was a stateless Transfer pass plus a speed term D5 never mentioned | [mocap-core](../crates/mocap-core/README.md) (`CORE-3`), [mocap-rig](../crates/mocap-rig/SPEC.md) (`RIG-3`) — both landed |
 | `DEC-6` | D8, noise-profile units | [mocap-vision](../crates/mocap-vision/SPEC.md) (`VIS-3`) |
-| `DEC-7` | the wire encoding | [mocap-core](../crates/mocap-core/SPEC.md) (`CORE-2`) |
-| `DEC-8` | refusals carrying free text only | [mocap-core](../crates/mocap-core/SPEC.md) (`CORE-1`) |
+| `DEC-7` | the wire encoding | [mocap-core](../crates/mocap-core/README.md) (`CORE-2`) |
+| `DEC-8` | refusals carrying free text only | [mocap-core](../crates/mocap-core/README.md) (`CORE-1`) |
 | `DEC-9` | the process model and the async-runtime choice | [architecture](architecture.md), [mocap-daemon](../crates/mocap-daemon/SPEC.md) (`DMN-3`) |
 | `DEC-10` | the minimum supported Blender version — **taken**: 5.2.2, the version the baseline was measured on | [blender addon](../addons/blender/SPEC.md) (`ADD-1`, landed) |
 | `DEC-11` | the reference machine for a Live verdict | [modes](modes.md), [mocap-cli](../crates/mocap-cli/SPEC.md) (`CLI-2`) |
@@ -182,7 +182,7 @@ Moved here rather than deleted, because other specs refer to them.
   solved heel 2.0 mm below the measurement — lock feedback, exactly as `RIG-1` warned, not a
   threshold. `CanonicalOptions`' two height fields are **gone**, and a test reads the shipped half
   of every file in the crate to assert no second contact height survives.
-  ([mocap-core](../crates/mocap-core/SPEC.md), [mocap-rig](../crates/mocap-rig/SPEC.md))
+  ([mocap-core](../crates/mocap-core/README.md), [mocap-rig](../crates/mocap-rig/SPEC.md))
 - **D3 — the foot-lock release gate was effectively inverted** — **fixed** (`RIG-1`), and both of
   its measurements flipped: a 3 cm horizontal slide went from 1.8e-5 m/s (all four locks held) to
   **0.900 m/s** (all four break), and a 5 mm vertical bob from 1.075 m/s (all four break) to
