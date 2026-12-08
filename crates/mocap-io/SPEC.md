@@ -62,9 +62,16 @@ bone's frame is derived as the minimal-twist one — local Y along head-to-tail,
 file states none — with the tail taken, in order, from the joint the canonical bone's
 `direction_child` maps to (so a hips joint points up its spine and not down a leg), else the child
 furthest from the head, else the `End Site`. Exporting the canonical rest pose and importing the
-hierarchy back therefore returns all 55 bone **heads** to 0.1 mm, and 50 of 55 bone frames and
-lengths; the five it cannot are pinned with their measured deviation in
+hierarchy back therefore returns all 55 bone **heads** to 0.1 mm, and 50 of 55 bone
+**directions** and lengths; the five it cannot are pinned with their measured deviation in
 `a_canonical_hierarchy_imports_back_as_the_canonical_skeleton`:
+
+**Directions, not whole frames** — a distinction this crate's own figures understated until
+`CLI-11` measured it. A BVH `OFFSET` states no roll, so `armature`'s frame is minimal-twist: by
+the whole frame the route returns **12 of 55**, worst case **π**, a half-turn roll on a bone whose
+direction is correct. 43 bones therefore arrive carrying a roll the file never held — fingers,
+eyes and toes, where a minimal-twist frame and the real one differ most. A glTF skin returns all
+55 frames at 0 rad (*Skin import* below), which is the whole reason that route exists.
 
 | Bone | Deviation | Why |
 | --- | --- | --- |
@@ -149,7 +156,10 @@ type, one `Rig` constructor, and this is a second *reader* rather than a second 
 
 **What it recovers, measured.** Exporting the canonical rest pose and reading the skin back gives
 all **55** bone frames within 2e-3 rad and all 55 lengths and tails to 0.01 mm, where the BVH
-route gives 50 and loses `head` by 2.063 rad, the clavicles by 0.108 and the hands by 0.126. The
+route gives 50 **directions** (and only 12 whole frames) and loses `head` by 2.063 rad, the
+clavicles by 0.108 and the hands by 0.126 — the `head` figure being this crate's
+canonically-named fixture; through `mocap bake --target` on a *renamed* file it reads 0.76902 rad,
+because `direction_child` cannot be resolved by name and the fallback picks an eye (`CLI-11`). The
 tolerances are the BVH test's; the figures actually measured are a worst frame deviation of
 **0 rad**, a worst head and tail of **4.7e-7 m** and a worst length of **0** — the file is `f32`
 and the reader recomposes what the writer composed, so there is nothing left but rounding.
