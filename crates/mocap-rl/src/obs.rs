@@ -69,15 +69,30 @@ pub const INTENT_ROOT: usize = 3;
 /// depend on — in the order and at the indices they have always had. The rest are what `RL-9`
 /// added: the bones the curriculum's remaining ground-contact skills actually plant. A sit
 /// rests on the **pelvis**; a crawl rests on the **hands and the knees**, and the knee is not a
-/// bone on this rig — it is the head of the shin, so the link a kneeling body plants is
-/// `shin_l` / `shin_r`.
+/// bone on this rig — it is the head of the shin, so the link a kneeling body plants was taken
+/// to be `shin_l` / `shin_r`.
+///
+/// **Two of these nine are the wrong link, measured** (`RL-12`). The knee is the shin's head as
+/// a *joint*, but a capsule's contact spheres sit at its bone's head and tail, so the sphere a
+/// kneeling leg rests on is the **thigh's** distal one — centred on that same joint, radius
+/// 0.09039 m against the shin's 0.05640 m. A crawl that rests its legs on the floor therefore
+/// leaves `shin_l` **0.0340 m** up: 0.0040 m outside [`mocap_core::pose::CONTACT_ENTER_HEIGHT`],
+/// so the slot cannot even be set by the band. `hand_l` / `hand_r` fail the same way for a
+/// different reason: a hand is a palm capsule with fifteen simulated finger links below it, and
+/// a resting hand rests on a fingertip with the palm **0.0801 m** up. The consequence is in
+/// `mocap_rl::clips`: a legal crawl pose measures as *nothing planted*, which [`support`] reads
+/// as [`Support::Flight`] — the defect `RL-9` exists to prevent, one layer down. Fixing it is a
+/// change of slot, not of width, and still bumps [`OBS_SCHEMA`], so it is `RL-12`'s to decide
+/// rather than a correction to make in passing.
 ///
 /// **Why that set and not a larger one.** Every slot here is a value in every observation of
 /// every step, and adding one invalidates every checkpoint ([`OBS_SCHEMA`]), so a slot that
 /// nothing ever plants costs the whole corpus of trained policies to buy a constant zero. The
 /// curriculum names three ground-contact skills — sit, crouch, crawl — and between them they
 /// plant exactly these nine links: the two feet and two toes (crouch, and every gait), the
-/// pelvis (sit) and the hands and shins (crawl). The obvious further candidates are
+/// pelvis (sit) and the hands and shins (crawl — the four the paragraph above corrects to the
+/// thigh and the palm's assembly, which is a change of slot and not of width). The obvious
+/// further candidates are
 /// deliberately out: a forearm (an elbow-propped crawl), the chest or the upper back (lying
 /// down, a roll, a fall recovery) and the head belong to skills the curriculum does not name
 /// and no clip here produces, and the next skill that needs one pays the same invalidation

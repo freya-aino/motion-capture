@@ -413,7 +413,7 @@ mod tests {
     ///
     /// Measured on the canonical body. A sit's root sits at **0.0771** of its rest height,
     /// against the 0.5 `FallOptions::min_root_height` allows, so `fallen` answers yes on a
-    /// perfect track of it; a crawl's root is tilted **1.5708 rad**, against the 1.2 rad
+    /// perfect track of it; a crawl's root is tilted **1.5629 rad**, against the 1.2 rad
     /// `max_tilt` allows, so it answers yes on that too. Both are then refused as terminations
     /// only because the reference says the body is supposed to be down there.
     #[test]

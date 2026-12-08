@@ -10,7 +10,10 @@
 //!
 //! The clips double as the curriculum of the SPEC: [`stand`], [`sway`], [`step_in_place`],
 //! [`walk`], [`run`], [`turn`], [`jump`], [`crouch`] and [`sit`]. A crawl is the one stage
-//! that is still missing, and `RL-12` says what blocks it.
+//! that is still missing: it can be *placed* — `mocap_rig::solver::WholeBody` puts both hands
+//! and both knees on the floor to 1.7e-7 m — but not *stated*, because the contact slots for
+//! those two contacts name the shin and the palm while the links that rest on the floor are
+//! the thigh and the fingers. `RL-12` says what that costs, in figures.
 
 use mocap_core::math::{Quat, Vec3, add, cross, scale, sub};
 use mocap_core::pose::Pose;
@@ -855,24 +858,25 @@ pub fn turn(body: &Body, cycles: usize, yaw: f32) -> Clip {
 /// Squatting `depth` metres down and back up with both feet planted: the ground-contact
 /// curriculum stage.
 ///
-/// **Why a crouch and still not a sit or a crawl, for a different reason now.** The stage is
-/// named "sit, crouch, crawl", and the reason only a crouch landed used to be the observation:
-/// a clip can only carry the contacts [`crate::obs::CONTACT_BONES`] has slots for, and those
-/// were the two feet and the two toes, so a sit's pelvis and a crawl's hands and knees had
-/// nowhere to be recorded. `RL-9` fixed that — the block has nine slots, [`crate::obs::support`]
-/// tells a sit from a flight phase, and `crate::episode::terminated` no longer reads a
-/// deliberately grounded reference as a fall.
+/// **Why the stage's other two skills are not this builder's.** The stage is named "sit,
+/// crouch, crawl", and the reason only a crouch came out of [`Gait`] is that a [`Gait`]
+/// describes the pelvis with two scalars, `crouch` and `dip`, both clamped to
+/// [`MAX_CROUCH_DROP`] = 0.1323 m because the ankle pins at -30° and the toe box goes through
+/// the floor past it. A sit needs the pelvis on the floor: 0.8305 m of drop on the canonical
+/// body, **6.3 times** the deepest drop the builder resolves, and reaching it means new ankle
+/// targets (the feet forward, the hips flexed) and not a larger number in the same scalar —
+/// which is why [`sit`] is written without a [`Builder`] at all. A crawl needs the root
+/// *pitched* about 1.571 rad, and [`Gait::yaw`] is the only rotation the builder has: it turns
+/// about the vertical.
 ///
-/// What blocks them now is **this generator**, measured rather than argued, and it is
-/// `RL-12`'s row in the SPEC. A [`Gait`] describes the pelvis with two scalars, `crouch` and
-/// `dip`, and both are clamped to [`MAX_CROUCH_DROP`] = 0.1323 m because the ankle pins at
-/// -30° and the toe box goes through the floor past it. A sit needs the pelvis on the floor:
-/// 0.8305 m of drop on the canonical body, **6.3 times** the deepest drop the builder
-/// resolves, and reaching it means new ankle targets (the feet forward, the hips flexed) and
-/// not a larger number in the same scalar. A crawl needs the root *pitched* about 1.571 rad,
-/// and [`Gait::yaw`] is the only rotation the builder has — it turns about the vertical. Both
-/// are new trajectories, so `crouch`'s contact set being the feet throughout is still what
-/// makes it the one ground-contact skill that is written.
+/// A crawl is still not a clip here, and `RL-12`'s row in the SPEC says why. It is no longer
+/// the placement — four-target whole-body IK puts both hands and both knees on the floor to
+/// 1.7e-7 m, and the pose is legal and grounded — but the two bone names
+/// [`crate::obs::CONTACT_BONES`] has for those contacts: `shin_l/r` for a knee the **thigh**
+/// capsule rests on, and `hand_l/r` for a palm the **fingers** rest on, 0.0340 m and 0.0801 m
+/// above the floor respectively. `a_crawl_is_placeable_and_blocked_by_the_contact_layout`
+/// measures it. So `crouch`'s contact set being the feet throughout is still what makes it the
+/// one ground-contact skill this builder writes.
 ///
 /// The depth is **clamped** to [`MAX_CROUCH_DROP`], which is the ankle's limit rather than
 /// the knee's; see that constant for why this one bound is clamped and not merely recorded.
@@ -1046,6 +1050,11 @@ pub fn clearance(body: &Body, state: &mocap_physics::BodyState, link: usize) -> 
 /// so ([`Builder::pose`]), but a pose that rests on whatever reaches the floor — which is what
 /// a sit and a crawl are — has no such intention to read, and a clip that claimed a contact
 /// the pose does not make would be exactly the defect `RL-9`'s slots exist to avoid.
+///
+/// It reads one **link** per slot, which is the slot's own meaning and not an approximation of
+/// one: a bone's own collision shape, not the shape of everything welded below it. For the
+/// pelvis, the feet and the toes those are the same thing; for a crawl's hand they are 0.0801 m
+/// apart, because what a resting hand rests on is a fingertip (`RL-12`).
 pub fn planted_on_floor(body: &Body, pose: &Pose, tolerance: f32) -> [bool; crate::obs::CONTACTS] {
     let state = mocap_physics::BodyState::from_pose(body, pose);
     let links = crate::obs::contact_links(body);
@@ -2017,51 +2026,144 @@ mod tests {
         assert!(mocap_physics::grounding::ground_offset(&body, clip.pose(0), 0.0) < 1e-6);
     }
 
-    /// Why a **crawl** is still not a clip here, measured rather than argued, and the reason
-    /// `RL-12` is filed rather than resolved: it is the generator now, not the observation.
+    /// Why a **crawl** is still not a clip here, and the reason `RL-12` stays open with a
+    /// different blocker: not the generator any more, and not the observation's *layout*
+    /// either, but the two links that layout picked.
     ///
-    /// The layout is no longer the blocker — `RL-9` gave the hands and the shins slots, and
-    /// [`crate::obs::support`] reads hands-and-knees as grounded rather than as flight — and
-    /// neither is the termination, which no longer calls a deliberately grounded reference a
-    /// fall. What blocks it is that the pose a crawl needs is **illegal** as anything this
-    /// module can state: folding the hips, the knees and the shoulders a right angle each and
-    /// pitching the root to horizontal leaves the body **0.1080 m** inside the floor — the toe
-    /// boxes 0.0657 m under it and the hands 0.0348 m — because nothing has placed the four
-    /// limbs on a common plane. Doing that is a four-target whole-body IK problem, and a crawl
-    /// is then a *gait* over those four contacts; `Gait` has one rotation, `yaw`, about the
-    /// vertical, and the pitch a crawl needs is **1.5708 rad** about the lateral.
+    /// This test replaces `a_crawl_is_blocked_by_this_generator_and_no_longer_by_the_layout`,
+    /// whose figures — 0.1080 m of penetration, the toe boxes 0.0657 m under the floor, the
+    /// hands 0.0348 m — were measured on a crawl **nobody had placed**: a hand-posed fold of
+    /// the hips, knees and shoulders with the root pitched over. They were a statement about
+    /// that fixture, and they said the generator was what a crawl needed. Placing the four
+    /// contacts falsifies it. [`fixtures::crawl_placed`] hands
+    /// [`mocap_rig::solver::WholeBody`] four strict contact tasks — both hand heads and both
+    /// shin heads — and it reaches all four to 1.7e-7 m in five iterations, from the old
+    /// fixture as its seed, with no joint outside its hard limits and **nothing** through the
+    /// floor. Four-target whole-body IK was never missing; `mocap-rig` has had it all along.
+    ///
+    /// What a crawl cannot do is **say** what it is standing on, and that is geometry rather
+    /// than arithmetic. A capsule's contact spheres sit at its bone's head and its tail, so:
+    ///
+    /// * the sphere a kneeling leg rests on is the **thigh's distal** one, centred on the knee
+    ///   joint with a radius of 0.09039 m against the shin's 0.05640 m. Resting the leg
+    ///   therefore leaves the shin's head — `CONTACT_BONES`' only knee slot — **0.03399 m**
+    ///   above the floor: 34 times [`PLANTED_TOLERANCE`] and 0.00399 m outside
+    ///   `CONTACT_ENTER_HEIGHT`, the band the workspace calls contact. Pulling the knee down
+    ///   until the shin's head enters that band puts the thigh capsule 0.00399 m **inside** the
+    ///   floor. There is no knee height at which both hold.
+    /// * a hand is a palm capsule with fifteen simulated finger links below it, and resting the
+    ///   assembly rests it on a fingertip: the palm — `hand_l`, the slot — is then **0.0801 m**
+    ///   up. Bringing the palm into the band puts the fingers 0.0506 m inside the floor.
+    ///
+    /// So [`planted_on_floor`] on a legal crawl answers **all clear**, at the millimetre and at
+    /// the contact band alike, and [`crate::obs::support`] reads all clear as
+    /// [`Support::Flight`](crate::obs::Support::Flight): a body resting on four limbs,
+    /// described as airborne. That is exactly the defect `RL-9` exists to prevent, and it is
+    /// why a tenth generator would be worse than none — every clip here states a contact set
+    /// for every frame, and a crawl's would be a lie or a flight phase.
+    ///
+    /// The half `RL-9` did land is asserted at the end: the contact *set* a crawl needs is
+    /// expressible and reads as grounded. It is the two bone names in it that are wrong.
     #[test]
-    fn a_crawl_is_blocked_by_this_generator_and_no_longer_by_the_layout() {
+    fn a_crawl_is_placeable_and_blocked_by_the_contact_layout() {
         let body = Body::canonical();
-        let mut pose = fixtures::crawling(&body);
-        let worst = fixtures::legalise(&body, &mut pose);
-        assert_eq!(worst, 0.0, "every joint of it is in range: {worst} rad");
+        let r_thigh = fixtures::capsule_radius(&body, "thigh_l");
+        let r_shin = fixtures::capsule_radius(&body, "shin_l");
+        assert!(
+            (r_thigh - 0.09039).abs() < 5e-5,
+            "the thigh is {r_thigh} thick"
+        );
+        assert!(
+            (r_shin - 0.05640).abs() < 5e-5,
+            "the shin is {r_shin} thick"
+        );
+        let band = mocap_core::pose::CONTACT_ENTER_HEIGHT;
 
+        // The generator half: four targets, hit, legal, and not a millimetre through the floor.
+        let knee = fixtures::knee_contact_height(&body);
+        assert_eq!(knee, r_thigh);
+        let hand = fixtures::crawl_hand_height(&body);
+        // `fixtures::crawling` is this placement, built here so the solve can be measured.
+        let (pose, worst) = fixtures::crawl_placed(&body, knee, hand);
+        assert!(worst < 1e-5, "the four targets are {worst} m out");
+        let (low, lowest) = fixtures::assembly_clearance(&body, &pose, "hand_l");
+        assert!(low.abs() < 1e-4, "the hand rests {low} m off the floor");
+        assert_eq!(lowest, "middle_3_l", "a crawl rests on {lowest}");
         let offset = mocap_physics::grounding::ground_offset(&body, &pose, 0.0);
         assert!(
-            (offset - 0.1080).abs() < 5e-4,
+            offset < 1e-6,
             "the crawl pose is {offset} m inside the floor"
         );
+        let mut legal = pose.clone();
+        let excess = fixtures::legalise(&body, &mut legal);
+        assert!(excess < 1e-6, "the clamp moved the crawl by {excess} rad");
+
+        // And it is a crawl: the root pitched to horizontal, on four limbs, with the feet up.
         let state = mocap_physics::BodyState::from_pose(&body, &pose);
+        let tilt = mocap_physics::metrics::root_tilt(&body, &state);
+        assert!((tilt - 1.5629).abs() < 5e-4, "{tilt} rad of root tilt");
         let link = |name: &str| {
             body.links
                 .iter()
                 .position(|l| l.joint == body.rig.idx(name))
                 .expect("a link")
         };
-        for (name, want) in [("toe_l", -0.0657f32), ("hand_l", -0.0348)] {
-            let c = clearance(&body, &state, link(name));
+        let clear = |name: &str| clearance(&body, &state, link(name));
+        // The link that rests on the floor at the knee is the thigh, both sides.
+        for side in ["thigh_l", "thigh_r"] {
+            let c = clear(side);
+            assert!(c.abs() < 1e-6, "{side} rests {c} m off the floor");
+        }
+        for (name, want) in [("foot_l", 0.1425f32), ("toe_l", 0.0870)] {
+            let c = clear(name);
             assert!((c - want).abs() < 5e-4, "{name} clears {c} m");
         }
-        // The root pitch is the parameter the gait builder has no axis for.
-        let tilt = mocap_physics::metrics::root_tilt(&body, &state);
+
+        // The knee slot: 0.0340 m up, which is 0.00399 m outside the contact band.
+        let gap = clear("shin_l");
         assert!(
-            (tilt - std::f32::consts::FRAC_PI_2).abs() < 1e-3,
-            "{tilt} rad"
+            (gap - (r_thigh - r_shin)).abs() < 1e-5,
+            "the knee slot is {gap} m up"
+        );
+        assert!((gap - 0.03399).abs() < 5e-5, "the knee slot is {gap} m up");
+        assert!(gap > band, "{gap} is inside the band after all");
+        assert!(
+            (gap - band - 0.00399).abs() < 5e-5,
+            "{} outside the band",
+            gap - band
+        );
+        // And the other way round costs exactly the same figure in penetration.
+        let (sunk, _) = fixtures::crawl_placed(&body, r_shin + band, hand);
+        let sunk_state = mocap_physics::BodyState::from_pose(&body, &sunk);
+        assert!(
+            (clearance(&body, &sunk_state, link("shin_l")) - band).abs() < 1e-5,
+            "the knee slot did not reach the band"
+        );
+        let through = mocap_physics::grounding::ground_offset(&body, &sunk, 0.0);
+        assert!(
+            (through - (gap - band)).abs() < 1e-5 && (through - 0.00399).abs() < 5e-5,
+            "the thigh is {through} m inside the floor"
         );
 
-        // And the half that is no longer in the way: the contact set a crawl needs is now
-        // expressible, and it reads as grounded rather than as a flight phase.
+        // The hand slot: the palm 0.0801 m above the fingertip it rests on, and bringing it
+        // into the band is 0.0506 m of finger inside the floor.
+        let palm = clear("hand_l");
+        assert!((palm - 0.0801).abs() < 5e-4, "the palm is {palm} m up");
+        let (knuckled, _) = fixtures::crawl_placed(&body, knee, hand - (palm - band));
+        let (fingers, _) = fixtures::assembly_clearance(&body, &knuckled, "hand_l");
+        assert!(
+            (fingers + 0.0506).abs() < 5e-4,
+            "the fingers are {fingers} m off the floor"
+        );
+
+        // So nothing can be stated, at either tolerance, and all clear is a flight phase.
+        for tolerance in [PLANTED_TOLERANCE, band] {
+            let flags = planted_on_floor(&body, &pose, tolerance);
+            assert_eq!(flags, [false; crate::obs::CONTACTS], "at {tolerance} m");
+            assert_eq!(crate::obs::support(&flags), crate::obs::Support::Flight);
+        }
+
+        // The half `RL-9` did land: the set is expressible, and it reads as grounded.
         let slot = |name: &str| {
             crate::obs::CONTACT_BONES
                 .iter()
@@ -2099,12 +2201,13 @@ mod tests {
     }
 }
 
-/// Poses the curriculum's two unwritten ground-contact skills would have to hold — a sit and a
-/// crawl — as test fixtures rather than as clips.
+/// The pose the curriculum's one unwritten ground-contact skill would have to hold — a crawl —
+/// as a test fixture rather than as a clip.
 ///
-/// `RL-12`'s row in the SPEC says why neither is a clip in this module, and the measurement
-/// behind that row is taken here; so are the reward's and the termination's readings of a
-/// grounded pose, in [`crate::reward`] and [`crate::episode`].
+/// `RL-12`'s row in the SPEC says why a crawl is not a clip in this module, and the
+/// measurement behind that row is taken here; so are the reward's and the termination's
+/// readings of a grounded pose, in [`crate::reward`] and [`crate::episode`]. A sit used to
+/// have a fixture here too and does not need one any more: it is [`sit`].
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
@@ -2116,23 +2219,107 @@ pub(crate) mod fixtures {
     /// which checks that the flexion puts the ankle *in front of* the hip.
     pub(crate) const FLEX: f32 = -1.0;
 
-    /// Drops `pose`'s root until `bone`'s link rests on the floor.
-    fn rest_on(body: &Body, pose: &mut Pose, bone: &str) {
-        let link = body
-            .links
-            .iter()
-            .position(|l| l.joint == body.rig.idx(bone))
-            .expect("a simulated bone");
-        let state = BodyState::from_pose(body, pose);
-        pose.root_position[1] -= super::clearance(body, &state, link);
+    /// Knee fold a crawl's seed pose uses, radians: a right angle is not enough.
+    ///
+    /// A right angle lays the shin along the floor behind the knee and leaves the **toe box**
+    /// 0.0181 m through it. The solve does not fix that, and is not asked to: the four
+    /// contacts are its only tasks and a foot is not one of them, so the ankle stays where the
+    /// prior put it. At 1.8 rad the shin rises behind the knee instead and the toe box clears
+    /// by 0.0870 m; the knee's own hinge allows 150°, so this costs nothing.
+    const KNEE_FOLD: f32 = 1.8;
+
+    /// Radius of `bone`'s collision capsule, metres.
+    ///
+    /// Panics on a bone the body does not model as a capsule, which is the point: the two
+    /// figures `RL-12` turns on are the thigh's and the shin's radii, and a box there would
+    /// mean a different measurement rather than a tolerable approximation.
+    pub(crate) fn capsule_radius(body: &Body, bone: &str) -> f32 {
+        let link = link_of(body, bone);
+        match body.links[link].shape {
+            mocap_physics::Shape::Capsule { radius, .. } => radius,
+            ref other => panic!("{bone} is {other:?}, not a capsule"),
+        }
     }
 
-    /// On hands and knees: the root pitched a right angle forward, the hips and the knees
-    /// folded under it, the shoulders carrying the front half, and the knees on the floor.
-    pub(crate) fn crawling(body: &Body) -> Pose {
+    fn link_of(body: &Body, bone: &str) -> usize {
+        let joint = body.rig.idx(bone);
+        body.links
+            .iter()
+            .position(|l| l.joint == joint)
+            .expect("a simulated bone")
+    }
+
+    /// Whether `joint` is `bone` or hangs below it on the rig.
+    fn under(rig: &Rig, mut joint: usize, bone: usize) -> bool {
+        loop {
+            if joint == bone {
+                return true;
+            }
+            match rig.joints[joint].parent {
+                Some(p) => joint = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// Lowest point of `bone`'s link **and of every link below it**, metres above the floor,
+    /// with the name of the link it belongs to.
+    ///
+    /// The distinction a crawl's hand turns on. [`clearance`] reads one link; a hand is a palm
+    /// capsule with fifteen finger links hanging off it, every one of them simulated, so the
+    /// height at which a hand rests on the floor is a fact about the assembly and the height
+    /// the contact slot speaks for is a fact about the palm. They differ by 0.0801 m.
+    pub(crate) fn assembly_clearance(body: &Body, pose: &Pose, bone: &str) -> (f32, String) {
+        let bone = body.rig.idx(bone);
+        let state = BodyState::from_pose(body, pose);
+        let mut lowest = (f32::INFINITY, String::new());
+        for (l, link) in body.links.iter().enumerate() {
+            if under(&body.rig, link.joint, bone) {
+                let c = super::clearance(body, &state, l);
+                if c < lowest.0 {
+                    lowest = (c, body.rig.joints[link.joint].name.clone());
+                }
+            }
+        }
+        lowest
+    }
+
+    /// Height a crawl's knee target has to sit at for the leg to rest on the floor without
+    /// going through it, metres: the **thigh's** capsule radius.
+    ///
+    /// Not the shin's, which is what `RL-9` reasoned with. The knee is the shin's head as a
+    /// *joint*, but a capsule's contact spheres sit at its bone's head and tail
+    /// (`mocap_physics::Shape::contact_spheres`), so the sphere a kneeling body rests on is
+    /// the thigh's **distal** one — centred on that same joint and 0.0340 m fatter. The
+    /// thigh's radius is therefore the floor's distance from the knee joint whatever the shin
+    /// does, and `a_crawl_is_placeable_and_blocked_by_the_contact_layout` is what that costs.
+    pub(crate) fn knee_contact_height(body: &Body) -> f32 {
+        capsule_radius(body, "thigh_l")
+    }
+
+    /// A crawl placed by **four-target whole-body IK**: both hand heads at `hand` metres and
+    /// both shin heads (the knees) at `knee` metres above the floor, as strict contact tasks.
+    ///
+    /// Returns the pose and the worst of the four target errors. The solver is
+    /// [`mocap_rig::solver::WholeBody`], the one the clips already use for their hands, and
+    /// four simultaneous targets is not a new capability: [`WholeBody::solve`] takes a slice
+    /// of tasks and [`Task::contact`] puts them on priority level 1, which is solved before
+    /// everything weighted. Measured: it reaches all four to 1.7e-7 m in five iterations from
+    /// the seed below, with no joint outside its hard limits — which is why `RL-12`'s row no
+    /// longer says the generator is what blocks a crawl.
+    ///
+    /// The seed is the hand-posed crawl this fixture used to be: the root pitched a right
+    /// angle about the lateral axis, the hips folded a right angle under it, the knees folded
+    /// [`KNEE_FOLD`] and the shoulders carrying the front half. Nothing in it is on the floor.
+    pub(crate) fn crawl_placed(body: &Body, knee: f32, hand: f32) -> (Pose, f32) {
         let rig = &body.rig;
-        let mut p = mocap_rig::kinematics::rest_pose(rig);
+        let base = grounded_rest(body);
+        let w0 = mocap_rig::fk(rig, &base);
+        let forward = mocap_rig::kinematics::heading(rig, &w0);
+        let lateral = cross([0.0, 1.0, 0.0], forward);
         let quarter = std::f32::consts::FRAC_PI_2;
+
+        let mut p = base.clone();
         for side in ["_l", "_r"] {
             let thigh = rig.idx(&format!("thigh{side}"));
             let shin = rig.idx(&format!("shin{side}"));
@@ -2140,21 +2327,89 @@ pub(crate) mod fixtures {
             p.rotations[thigh] = (Quat::from_rotation_vector([FLEX * quarter, 0.0, 0.0])
                 * p.rotations[thigh])
                 .normalized();
-            p.rotations[shin] =
-                (Quat::from_rotation_vector([quarter, 0.0, 0.0]) * p.rotations[shin]).normalized();
+            p.rotations[shin] = (Quat::from_rotation_vector([KNEE_FOLD, 0.0, 0.0])
+                * p.rotations[shin])
+                .normalized();
             p.rotations[arm] =
                 (Quat::from_rotation_vector([quarter, 0.0, 0.0]) * p.rotations[arm]).normalized();
         }
         // The root is the pelvis, and a crawl's pelvis is horizontal: a quarter turn about the
         // lateral axis, which is the rotation `Gait` has no parameter for.
-        let w = mocap_rig::fk(rig, &p);
-        let forward = mocap_rig::kinematics::heading(rig, &w);
-        let lateral = cross([0.0, 1.0, 0.0], forward);
-        let world = Quat::from_axis_angle(lateral, quarter) * w.rotations[0];
+        let world = Quat::from_axis_angle(lateral, quarter) * w0.rotations[0];
         p.rotations[0] = mocap_rig::kinematics::local_rotation(rig, 0, Quat::IDENTITY, world);
         legalise(body, &mut p);
-        rest_on(body, &mut p, "shin_l");
-        p
+
+        // The four targets: each knee under its own hip, each hand on its own shoulder's
+        // lateral offset, all of them at the heights the caller asked for. The hands sit
+        // 0.55 m downrange of the rest root, a little ahead of where the pitched torso puts
+        // the shoulders (0.461 m) so the arms slope forward rather than hanging vertically.
+        let mut targets = Vec::with_capacity(4);
+        for side in ["_l", "_r"] {
+            let hip = w0.heads[rig.idx(&format!("thigh{side}"))];
+            targets.push((rig.idx(&format!("shin{side}")), [hip[0], knee, 0.0]));
+            let shoulder = w0.heads[rig.idx(&format!("upper_arm{side}"))];
+            targets.push((
+                rig.idx(&format!("hand{side}")),
+                add([shoulder[0], hand, 0.0], scale(forward, 0.55)),
+            ));
+        }
+        let tasks: Vec<Task> = targets
+            .iter()
+            .map(|(j, t)| Task::contact(*j, Point::Head, *t))
+            .collect();
+
+        let prior_pose = p.clone();
+        let prior = Prior {
+            pose: &prior_pose,
+            confidence: &[],
+        };
+        // The root is an unknown here, unlike in `Builder`: a crawl's root height is whatever
+        // puts the four contacts on the floor, and that is the half of the problem `Gait`'s
+        // two pelvis scalars cannot express. Iterations to convergence rather than `live()`'s
+        // four, since this is a fixture and not a frame of a clip.
+        let opts = SolveOptions {
+            smoothness: 0.0,
+            ..SolveOptions::transfer()
+        };
+        WholeBody::new(rig).solve(rig, &mut p, &tasks, Some(&prior), &opts);
+        legalise(body, &mut p);
+
+        let w = mocap_rig::fk(rig, &p);
+        let worst = targets
+            .iter()
+            .map(|(j, t)| mocap_core::math::distance(w.heads[*j], *t))
+            .fold(0.0f32, f32::max);
+        (p, worst)
+    }
+
+    /// Height a crawl's hand targets have to sit at for the hand **assembly** to rest on the
+    /// floor, metres: not a fact about the palm, which is the link the contact slot speaks for.
+    ///
+    /// Found by placing and correcting by what the placement measures, which converges in
+    /// three placements: from a target on the floor the first correction overshoots by
+    /// 0.00276 m, and the second is inside a tenth of a millimetre. There is no closed form
+    /// for it, because what rests on the floor is a fingertip of a chain whose world
+    /// orientation the solve chooses.
+    pub(crate) fn crawl_hand_height(body: &Body) -> f32 {
+        let knee = knee_contact_height(body);
+        let mut hand = 0.0;
+        for _ in 0..4 {
+            let (p, _) = crawl_placed(body, knee, hand);
+            let (low, _) = assembly_clearance(body, &p, "hand_l");
+            if low.abs() < 1e-4 {
+                break;
+            }
+            hand -= low;
+        }
+        hand
+    }
+
+    /// The legal crawl: on hands and knees, nothing through the floor.
+    ///
+    /// Exactly [`crawl_placed`] at [`knee_contact_height`] and [`crawl_hand_height`], which is
+    /// how `a_crawl_is_placeable_and_blocked_by_the_contact_layout` builds it as well.
+    pub(crate) fn crawling(body: &Body) -> Pose {
+        crawl_placed(body, knee_contact_height(body), crawl_hand_height(body)).0
     }
 
     /// Clamps every joint into its hard limits, as [`Builder::pose`] does, and returns the
