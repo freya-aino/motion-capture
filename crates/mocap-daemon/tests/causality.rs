@@ -124,7 +124,7 @@ fn options(target: Option<TargetCharacter>) -> SessionOptions {
         tier: None,
         source: SourceSpec::Push,
         engine_rate_hz: Some(60.0),
-        target,
+        target: target.map(Into::into),
     }
 }
 

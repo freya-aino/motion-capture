@@ -138,9 +138,11 @@ impl Session {
             dropped: self.input.dropped(),
             recording: self.recording_path(),
             // The character this session was *given*, which is the one its retarget stage was
-            // built for (`DMN-12`): the server refuses the session outright if the description
-            // does not conform, so a listed target is one that was understood.
-            target: self.options.target.as_ref().map(|t| t.name.clone()),
+            // built for (`DMN-12`): the server refuses the session outright if the character
+            // does not conform, so a listed target is one that was understood. `TargetSpec::name`
+            // answers for both forms (`CORE-13`) — a client that sent an armature reads back the
+            // name it gave it, the same way a client that sent a description does.
+            target: self.options.target.as_ref().map(|t| t.name().to_string()),
         }
     }
 
@@ -1375,13 +1377,16 @@ mod tests {
         let rig = Arc::new(Rig::canonical());
         let frames = varied_frames(&rig, 8);
         let opts = SessionOptions {
-            target: Some(mocap_core::protocol::TargetCharacter {
-                proportions: mocap_core::protocol::TargetProportions {
-                    scale: 1.3,
-                    group: Default::default(),
-                },
-                ..mocap_core::protocol::TargetCharacter::new("sessions")
-            }),
+            target: Some(
+                mocap_core::protocol::TargetCharacter {
+                    proportions: mocap_core::protocol::TargetProportions {
+                        scale: 1.3,
+                        group: Default::default(),
+                    },
+                    ..mocap_core::protocol::TargetCharacter::new("sessions")
+                }
+                .into(),
+            ),
             ..options(Mode::Transfer, SourceSpec::Push)
         };
         let stages = crate::stages::stages_for(&opts, &rig, &crate::pipeline::default_stages)

@@ -195,7 +195,9 @@ pub const SCHEMA: u32 = mocap_core::protocol::TARGET_SCHEMA;
 /// It takes a description and not an armature. `IO-6` imports one — `Rig::from_armature` — and
 /// such a rig reaches a `TargetRig` without passing through here; what this function bounds is
 /// the *described* route, where a character whose differences the format cannot express cannot be
-/// driven. `SessionOptions::target` carries only a description, so that bound is a session's too.
+/// driven. A session is no longer confined to it: `CORE-13` made `SessionOptions::target` a
+/// `TargetSpec`, which carries an inline armature as well as a description, so a session can be
+/// handed a character this function could not build.
 pub fn build(desc: &TargetCharacter) -> Result<TargetRig, RetargetError> {
     if desc.schema != SCHEMA {
         return Err(RetargetError::Invalid(format!(

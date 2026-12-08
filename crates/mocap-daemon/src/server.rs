@@ -45,7 +45,7 @@ pub const DEFAULT_TCP_PORT: u16 = 9510;
 /// implemented command may not be left unadvertised — a correctly written client would never
 /// send it. `the_additive_commands_are_advertised_exactly_when_they_are_implemented` holds both
 /// directions.
-pub const CAPABILITIES: [&str; 11] = [
+pub const CAPABILITIES: [&str; 12] = [
     "frames",
     "poses",
     "engine",
@@ -63,6 +63,12 @@ pub const CAPABILITIES: [&str; 11] = [
     // no reduction gets the same dense stream it always got, and the poses stay dense even for
     // one that does ask, so the capability buys the key set rather than changing the bake.
     mocap_core::protocol::capability::BAKE_REDUCE,
+    // `CORE-13`: `SessionOptions::target` may carry a whole armature inline, and this daemon
+    // builds a character from one (`crate::stages::armature_target`). Unlike the two above this
+    // name gates a *payload* rather than a command, for the same reason: a daemon that predates
+    // the form cannot decode the `CreateSession` that carries it at all, so a client must not
+    // send one blind.
+    mocap_core::protocol::capability::SESSION_ARMATURE,
 ];
 
 pub struct DaemonConfig {
@@ -1213,10 +1219,38 @@ mod tests {
             "an advertised capability must be implemented: {accepted:?}"
         );
 
-        // And nothing else is advertised unimplemented: every additive name is one of those two.
+        // `session_armature`: advertised since `CORE-13`, and the session it gates is created.
+        // This name gates a *payload* rather than a command, and the pairing argument is the
+        // same one: an older daemon cannot decode a `CreateSession` carrying an armature at all,
+        // so advertising it unimplemented would make a client send a message nothing reads.
+        assert!(CAPABILITIES.contains(&capability::SESSION_ARMATURE));
+        let created = handle(
+            &inner,
+            1,
+            &outbox,
+            Command::CreateSession(SessionOptions {
+                mode: Mode::Live,
+                tier: None,
+                source: SourceSpec::Push,
+                engine_rate_hz: None,
+                target: Some(canonical_armature("advertised").into()),
+            }),
+        );
+        assert!(
+            matches!(created, Ok(Reply::SessionCreated { .. })),
+            "an advertised capability must be implemented: {created:?}"
+        );
+
+        // And nothing else is advertised unimplemented: every additive name is one of those
+        // three.
         for additive in capability::ADDITIVE {
             assert!(
-                [capability::DESCRIBE_RIG, capability::BAKE_REDUCE].contains(additive),
+                [
+                    capability::DESCRIBE_RIG,
+                    capability::BAKE_REDUCE,
+                    capability::SESSION_ARMATURE
+                ]
+                .contains(additive),
                 "{additive} is additive and this test says nothing about it"
             );
         }
@@ -1342,7 +1376,7 @@ mod tests {
             tier: None,
             source: SourceSpec::Push,
             engine_rate_hz: None,
-            target: Some(character("sessions", 1.3)),
+            target: Some(character("sessions", 1.3).into()),
         };
         let Ok(Reply::SessionCreated { session }) =
             handle(&inner, 1, &outbox, Command::CreateSession(opts))
@@ -1398,7 +1432,7 @@ mod tests {
                 tier: None,
                 source: SourceSpec::Push,
                 engine_rate_hz: None,
-                target: Some(desc),
+                target: Some(desc.into()),
             }),
         )
         .expect_err("a missing forearm cannot be driven");
@@ -1411,9 +1445,34 @@ mod tests {
         shutdown(&inner);
     }
 
+    /// The character as a client sends it **as an armature** (`CORE-13`): the Canonical Rig's
+    /// own bones, each naming itself as its `like`, under a name of its own.
+    ///
+    /// Derived from `Rig::canonical()` rather than typed, so it cannot drift from the bone list;
+    /// the armature a *client* would actually send is a foreign one, and that is asserted over a
+    /// real socket on the imported Mixamo hierarchy in `tests/protocol.rs`.
+    fn canonical_armature(name: &str) -> mocap_core::protocol::TargetArmature {
+        let rig = Rig::canonical();
+        mocap_core::protocol::TargetArmature {
+            bones: rig
+                .joints
+                .iter()
+                .map(|j| mocap_core::protocol::ArmatureBone {
+                    name: j.name.clone(),
+                    parent: j.parent,
+                    rest_head: j.rest_head,
+                    rest_rotation: j.rest_rotation,
+                    length: j.length,
+                    like: Some(j.name.clone()),
+                })
+                .collect(),
+            ..mocap_core::protocol::TargetArmature::new(name, "canonical")
+        }
+    }
+
     /// The character as a client describes it: the canonical bone list at `scale` under its own
-    /// name. A description and not an armature: `IO-6` imports one, but `SessionOptions::target`
-    /// carries a diff, so no armature reaches a session.
+    /// name — the *diff* form of `SessionOptions::target` (`CORE-10`), beside
+    /// [`canonical_armature`]'s inline form (`CORE-13`).
     fn character(name: &str, scale: f32) -> mocap_core::protocol::TargetCharacter {
         mocap_core::protocol::TargetCharacter {
             proportions: mocap_core::protocol::TargetProportions {

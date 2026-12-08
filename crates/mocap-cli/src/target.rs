@@ -154,9 +154,10 @@ impl Conventions {
 ///
 /// **Two formats, told apart by extension** (`IO-6`): a `.bvh` file is an *armature* and is
 /// imported as one, anything else is the diff-against-canonical TOML description above. The
-/// diff is still what a client sends over the socket — it is a protocol type — and it is still
-/// the only way to say "the Canonical Rig, but shorter arms"; what it cannot say is "this
-/// character", which is why an armature is read from a file and not from the description.
+/// diff is one of the two forms a client sends over the socket — `CORE-13` put an inline
+/// armature beside it in `TargetSpec` — and it is still the only way to say "the Canonical Rig,
+/// but shorter arms"; what it cannot say is "this character". This command reads an armature from
+/// a file because it has one to read; a socket client sends the bones themselves.
 ///
 /// Extension and not content sniffing: `--target` names a file the user chose, the two formats
 /// are not confusable to a *reader* but a BVH file handed to a TOML parser fails on line 1 with

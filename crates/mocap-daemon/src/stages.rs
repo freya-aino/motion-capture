@@ -28,7 +28,7 @@ use crate::pipeline::{CanonicalMapper, Mapper, Retargeter, StageFactory, Stages,
 use mocap_core::calibration::Calibration;
 use mocap_core::mode::Mode;
 use mocap_core::pose::PoseFrame;
-use mocap_core::protocol::{SessionOptions, Style};
+use mocap_core::protocol::{ARMATURE_SCHEMA, SessionOptions, Style, TargetArmature, TargetSpec};
 use mocap_core::stream::Frame;
 use mocap_retarget::post::{self, Post, PostOptions};
 use mocap_retarget::{IkRetarget, RetargetOut, TargetRig};
@@ -391,13 +391,76 @@ pub fn stages_retargeting_onto(target: TargetRig) -> Arc<StageFactory> {
     })
 }
 
+/// The character a `SessionOptions::target` names, whichever of its two forms it arrived in
+/// (`CORE-13`).
+///
+/// A described character goes to [`mocap_retarget::target::build`] as it always did; an inline
+/// armature goes through [`armature_target`] below. Both come back as a [`TargetRig`], and the
+/// refusal is the same refusal — an imported armature gets no easier a ride than a description.
+pub fn target_rig(spec: &TargetSpec) -> Result<TargetRig, mocap_retarget::RetargetError> {
+    match spec {
+        TargetSpec::Character(desc) => mocap_retarget::target::build(desc),
+        TargetSpec::Armature(a) => armature_target(a),
+    }
+}
+
+/// The character an inline [`TargetArmature`] is (`CORE-13`): **this crate's join**, because
+/// `mocap-core` names no workspace crate and so cannot name a `Rig`.
+///
+/// That is the same split `CORE-8` made for `JointGroup` and `CORE-12` for `RestBone`, and here
+/// it is the only work there is: `mocap-core` declares the armature's shape, `mocap-rig` owns
+/// [`Rig::from_armature`] (`IO-6`), and the two are joined field for field. Nothing is derived
+/// on the way through — the protocol type carries the head, the frame and the length precisely
+/// so that this function does not have to guess a roll — and nothing is judged here either: the
+/// structural refusals are `from_armature`'s (an empty armature, a second root, a bone before
+/// its parent, two bones with one name, a non-finite frame, a bone with no length, a `like`
+/// naming a bone the Canonical Rig does not have) and the verdict on whether the character can
+/// be *driven* is the conformance report's, through [`TargetRig::automapped`].
+///
+/// The schema is checked first and refused whole, the way `mocap_retarget::target::build`
+/// refuses a description's: an armature this build does not read is not half-imported.
+///
+/// **It takes the same route `mocap bake --target` takes.** The CLI parses a `.bvh` into
+/// `mocap_io::bvh::armature`, then `Rig::from_armature`, then `TargetRig::automapped`; this
+/// starts one step later, from an armature that arrived on the wire instead of off a disk the
+/// daemon may not share. Everything after the parse is the same code, which is why a character
+/// that bakes also streams.
+pub fn armature_target(a: &TargetArmature) -> Result<TargetRig, mocap_retarget::RetargetError> {
+    if a.schema != ARMATURE_SCHEMA {
+        return Err(mocap_retarget::RetargetError::Invalid(format!(
+            "armature schema {} is not supported (this build reads {ARMATURE_SCHEMA})",
+            a.schema
+        )));
+    }
+    let imported = mocap_rig::rig::Armature {
+        name: a.name.clone(),
+        source: a.source.clone(),
+        bones: a
+            .bones
+            .iter()
+            .map(|b| mocap_rig::rig::ArmatureBone {
+                name: b.name.clone(),
+                parent: b.parent,
+                rest_head: b.rest_head,
+                rest_rotation: b.rest_rotation,
+                length: b.length,
+                like: b.like.clone(),
+            })
+            .collect(),
+    };
+    let rig = Rig::from_armature(&imported)
+        .map_err(|e| mocap_retarget::RetargetError::Invalid(e.to_string()))?;
+    TargetRig::automapped(&Rig::canonical(), rig)
+}
+
 /// The stages a session gets, resolving the character it drives (`DMN-12`).
 ///
 /// Three sources, in order, and the order is the point:
 ///
-/// 1. **The session's own** `SessionOptions::target` (`CORE-10`), built here with
-///    [`mocap_retarget::target::build`]. It is preferred because it is the more specific answer:
-///    one daemon can then drive one character per session rather than one character in total.
+/// 1. **The session's own** `SessionOptions::target` (`CORE-10`, `CORE-13`), built here with
+///    [`target_rig`] — from a description or from an inline armature. It is preferred because it
+///    is the more specific answer: one daemon can then drive one character per session rather
+///    than one character in total.
 /// 2. **The daemon's** `fallback` factory, which is `DaemonConfig::stages` — the character
 ///    `DaemonConfig::retarget_onto` installed, if any.
 /// 3. **Identity**, which is what `fallback` is by default: the Canonical Rig retargeted onto
@@ -415,8 +478,8 @@ pub fn stages_for(
     fallback: &StageFactory,
 ) -> Result<Stages, mocap_retarget::RetargetError> {
     match &opts.target {
-        Some(desc) => {
-            let target = mocap_retarget::target::build(desc)?;
+        Some(spec) => {
+            let target = target_rig(spec)?;
             Ok(stages_retargeting_onto(target)(opts, rig))
         }
         None => Ok(fallback(opts, rig)),
@@ -426,12 +489,14 @@ pub fn stages_for(
 /// The skeleton a session's poses are in, which is the one `DescribeRig` has to describe
 /// (`CORE-11`).
 ///
-/// The session's own character if it named one — the rig `mocap_retarget::target::build` derives
-/// from the description, with its own bone list, names and groups — otherwise the daemon's rig,
-/// which is what the poses stay in when nothing retargets them.
+/// The session's own character if it named one — the rig [`target_rig`] derives from what the
+/// client sent, with its own bone list, names and groups — otherwise the daemon's rig, which is
+/// what the poses stay in when nothing retargets them. An inline armature (`CORE-13`) describes
+/// the same way a description does: the joints are the armature's own, which is the whole point
+/// of `CORE-11`'s session argument for a character the daemon has never seen.
 ///
-/// **Rebuilt from the description rather than held per session.** `build` is a deterministic
-/// function of `SessionOptions::target`, and the session keeps that description
+/// **Rebuilt from the message rather than held per session.** [`target_rig`] is a deterministic
+/// function of `SessionOptions::target`, and the session keeps that value
 /// (`Session::options`), so this needs no new state and nothing to keep in sync with the stage
 /// that drives the character — the alternative, a `Rig` stored beside the stages, is a second
 /// copy of a derivable value and a describe is a rare command, not a per-frame one.
@@ -446,7 +511,7 @@ pub fn stages_for(
 /// the session is what `CORE-11` asked for and is what a client can act on.
 pub fn session_rig(opts: &SessionOptions, rig: &Rig) -> Result<Rig, mocap_retarget::RetargetError> {
     match &opts.target {
-        Some(desc) => Ok(mocap_retarget::target::build(desc)?.rig),
+        Some(spec) => Ok(target_rig(spec)?.rig),
         None => Ok(rig.clone()),
     }
 }
@@ -1802,7 +1867,7 @@ mod tests {
 
     fn with_target(desc: Option<mocap_core::protocol::TargetCharacter>) -> SessionOptions {
         SessionOptions {
-            target: desc,
+            target: desc.map(Into::into),
             ..session_options()
         }
     }

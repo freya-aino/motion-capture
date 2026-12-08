@@ -313,7 +313,7 @@ fn encoding_is_byte_stable_for_the_same_value() {
 }
 
 // --------------------------------------------------------------------------------------------
-// The cost of the encoding (SPEC.md, "The encoding is CBOR")
+// The cost of the encoding (README.md, "The encoding is CBOR")
 // --------------------------------------------------------------------------------------------
 
 /// The frame the encoding's cost is quoted against: one subject, a full canonical body with a
@@ -394,7 +394,7 @@ fn reference_frame() -> Frame {
 }
 
 /// The reference frame's size and round-trip cost, recorded so that reopening the encoding
-/// choice (SPEC.md, "The encoding is CBOR") starts from a measurement.
+/// choice (README.md, "The encoding is CBOR") starts from a measurement.
 ///
 /// No wall-clock bound is asserted — a duration assertion tests the machine this runs on. The
 /// timings are printed (`cargo test -p mocap-core -- --nocapture encoding_cost`); what is

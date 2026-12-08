@@ -13,11 +13,11 @@ use mocap_core::math::Quat;
 use mocap_core::mode::Mode;
 use mocap_core::pose::{Contact, Pose, PoseFrame};
 use mocap_core::protocol::{
-    CameraView, ClientMessage, Command, DaemonStatus, Event, GovernorStatus, JobOutcome,
-    JointGroup, PROTOCOL_VERSION, RefusalKind, Reply, RestBone, RigDescription, RigJoint,
-    ServerMessage, SessionId, SessionInfo, SessionOptions, SessionState, SourceSpec, StreamKind,
-    Style, TARGET_SCHEMA, TakeSummary, TargetCharacter, TargetInsert, TargetProportions,
-    capability,
+    ARMATURE_SCHEMA, ArmatureBone, CameraView, ClientMessage, Command, DaemonStatus, Event,
+    GovernorStatus, JobOutcome, JointGroup, PROTOCOL_VERSION, RefusalKind, Reply, RestBone,
+    RigDescription, RigJoint, ServerMessage, SessionId, SessionInfo, SessionOptions, SessionState,
+    SourceSpec, StreamKind, Style, TARGET_SCHEMA, TakeSummary, TargetArmature, TargetCharacter,
+    TargetInsert, TargetProportions, TargetSpec, capability,
 };
 use mocap_core::stream::{Frame, Subject, Transform, compatible};
 use mocap_core::wire::{decode, encode};
@@ -157,7 +157,7 @@ fn session_options() -> SessionOptions {
         tier: Some("small".into()),
         source: SourceSpec::Push,
         engine_rate_hz: Some(60.0),
-        target: Some(target_character()),
+        target: Some(target_character().into()),
     }
 }
 
@@ -443,7 +443,7 @@ fn the_published_refusal_kind_names_are_exactly_the_variants() {
 /// A later daemon's refusal, as an older client sees it: a cause it has never heard of, and the
 /// field missing entirely from a daemon that predates it. Both must read as `Other` with the
 /// reason intact, or every added cause would be a breaking change — which the minor-version rule
-/// (SPEC.md, "Versioning") says it is not.
+/// (README.md, "Versioning") says it is not.
 #[test]
 fn a_refusal_from_a_newer_or_older_daemon_still_decodes() {
     /// Stands in for a cause added after this client was built.
@@ -986,7 +986,7 @@ fn retarget_defaults_to_every_track() {
 /// `Style` as a peer built before the geometry existed sees it: the field is simply not in its
 /// struct. A derived `Deserialize` ignores an unknown field, so the message still decodes and
 /// everything else in it survives — which is what makes carrying the geometry a *minor* bump
-/// (SPEC.md, "Versioning": an additive field must be ignorable).
+/// (README.md, "Versioning": an additive field must be ignorable).
 #[test]
 fn a_style_carrying_camera_geometry_is_ignorable_by_a_peer_that_does_not_know_it() {
     #[derive(Debug, PartialEq, Deserialize)]
@@ -1532,9 +1532,10 @@ fn describe_rig_is_gated_on_a_capability_because_an_older_daemon_cannot_read_it(
     // The names both sides spell, published here so neither invents one.
     assert_eq!(capability::BAKE_REDUCE, "bake_reduce");
     assert_eq!(capability::DESCRIBE_RIG, "describe_rig");
+    assert_eq!(capability::SESSION_ARMATURE, "session_armature");
     assert_eq!(
         capability::ADDITIVE,
-        ["bake_reduce", "describe_rig"],
+        ["bake_reduce", "describe_rig", "session_armature"],
         "every capability this crate names"
     );
     // And the reply is only ever sent in answer to it, so an older client never sees it either.
@@ -1547,7 +1548,7 @@ fn describe_rig_is_gated_on_a_capability_because_an_older_daemon_cannot_read_it(
 
 /// The field is additive and `#[serde(default)]`, so a daemon that predates it skips the whole
 /// description and keeps every other option — which is what makes carrying a character a
-/// *minor* bump (SPEC.md, "Versioning").
+/// *minor* bump (README.md, "Versioning").
 ///
 /// The price is stated rather than hidden: such a daemon creates the session **without** the
 /// character, so a client that cares reads `SessionInfo::target` back instead of assuming.
@@ -1667,7 +1668,7 @@ fn a_target_character_round_trips_every_part_of_the_diff() {
     let c = target_character();
     round_trip(&c);
     round_trip(&SessionOptions {
-        target: Some(c.clone()),
+        target: Some(c.clone().into()),
         ..session_options()
     });
     let back: TargetCharacter = decode(&encode(&c).unwrap()).unwrap();
@@ -1750,7 +1751,7 @@ fn a_target_description_is_versioned_by_its_schema_and_refuses_unknown_keys() {
 
 /// The session is an additive *field* on a command that already exists, so it is ignorable: a
 /// daemon that predates it skips the field and answers from its own rig, which is exactly what
-/// it did before. That is what makes naming a session a *minor* bump (SPEC.md, "Versioning")
+/// it did before. That is what makes naming a session a *minor* bump (README.md, "Versioning")
 /// and why it needs no capability of its own — `describe_rig` already gates the command.
 ///
 /// Ignored is not the same as answered, and the test asserts the part that saves a client from
@@ -1817,4 +1818,413 @@ fn describe_rig_from_a_peer_predating_the_session_decodes_with_none() {
             session: None,
         }
     );
+}
+
+// --------------------------------------------------------------------------------------------
+// `CORE-13`: a session can be handed a whole armature, inline
+// --------------------------------------------------------------------------------------------
+
+/// A small armature with everything the type can say: a root with no parent and no `like`, a
+/// templated child, and a helper bone that names no canonical bone at all.
+fn target_armature() -> TargetArmature {
+    TargetArmature {
+        bones: vec![
+            ArmatureBone {
+                name: "mixamorig:Hips".into(),
+                parent: None,
+                rest_head: [0.0, 0.95, 0.0],
+                rest_rotation: Quat::IDENTITY,
+                length: 0.1,
+                like: Some("pelvis".into()),
+            },
+            ArmatureBone {
+                name: "mixamorig:Spine".into(),
+                parent: Some(0),
+                rest_head: [0.0, 1.05, 0.0],
+                rest_rotation: Quat::IDENTITY,
+                length: 0.12,
+                like: Some("spine".into()),
+            },
+            ArmatureBone {
+                name: "vendor_twist".into(),
+                parent: Some(1),
+                rest_head: [0.0, 1.17, 0.0],
+                rest_rotation: Quat::from_axis_angle([0.0, 1.0, 0.0], 0.25),
+                length: 0.05,
+                like: None,
+            },
+        ],
+        ..TargetArmature::new("imported", "foreign_rig.bvh")
+    }
+}
+
+/// The armature round-trips whole: the hierarchy, the rest frames and the two fields that are
+/// allowed to be absent.
+///
+/// `parent: None` is the root and `like: None` is a bone no canonical bone was named for, and
+/// both are `#[serde(default)]`, so a sender that omits the keys and one that sends explicit
+/// nulls mean the same thing — which is the property the Blender client's "every optional field
+/// is an explicit null" convention relies on everywhere else in this module.
+#[test]
+fn an_armature_round_trips_its_hierarchy_and_its_rest_frames() {
+    let a = target_armature();
+    round_trip(&a);
+    let back: TargetArmature = decode(&encode(&a).unwrap()).unwrap();
+    assert_eq!(back.schema, ARMATURE_SCHEMA);
+    assert_eq!(back.source, "foreign_rig.bvh");
+    assert_eq!(back.bones[0].parent, None, "the root names no parent");
+    assert_eq!(back.bones[1].parent, Some(0));
+    assert_eq!(back.bones[2].like, None, "a helper names no canonical bone");
+    assert_eq!(back.bones[1].rest_head, [0.0, 1.05, 0.0]);
+    assert_eq!(back.bones[2].length, 0.05);
+
+    // The two absent-by-default keys, omitted rather than nulled.
+    #[derive(Serialize)]
+    struct Terse {
+        name: String,
+        rest_head: [f32; 3],
+        rest_rotation: Quat,
+        length: f32,
+    }
+    let terse: ArmatureBone = decode(
+        &encode(&Terse {
+            name: "root".into(),
+            rest_head: [0.0; 3],
+            rest_rotation: Quat::IDENTITY,
+            length: 0.3,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!((terse.parent, terse.like), (None, None));
+
+    // An armature carries a schema for the same reason a description does, and a future one
+    // decodes as itself rather than as this build's: the receiver refuses what it cannot read.
+    let future: TargetArmature = decode(
+        &encode(&TargetArmature {
+            schema: 2,
+            ..target_armature()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(future.schema, 2);
+}
+
+/// The two forms of `SessionOptions::target` are told apart by their keys, and **the described
+/// form's bytes do not move**: a `TargetSpec::Character` encodes exactly as a bare
+/// `TargetCharacter` always did, which is what keeps the Blender addon's proportion fit
+/// (`ADD-2`) working byte for byte across this change.
+///
+/// The discrimination is asserted in both directions rather than assumed, because untagged
+/// serde picks the first variant that decodes: an armature must not be read as a description
+/// with odd keys, and a description must not be read as an armature with no bones.
+#[test]
+fn a_described_character_and_an_inline_armature_are_one_field_and_do_not_overlap() {
+    let c = target_character();
+    let a = target_armature();
+
+    assert_eq!(
+        encode(&TargetSpec::Character(c.clone())).unwrap(),
+        encode(&c).unwrap(),
+        "the described form must encode as it always did"
+    );
+    assert_eq!(
+        encode(&TargetSpec::Armature(a.clone())).unwrap(),
+        encode(&a).unwrap(),
+        "and the armature form as the armature alone"
+    );
+
+    assert_eq!(
+        decode::<TargetSpec>(&encode(&c).unwrap()).unwrap(),
+        TargetSpec::Character(c.clone())
+    );
+    assert_eq!(
+        decode::<TargetSpec>(&encode(&a).unwrap()).unwrap(),
+        TargetSpec::Armature(a.clone())
+    );
+    // Neither form decodes as the other, which is what `deny_unknown_fields` on both buys.
+    assert!(decode::<TargetCharacter>(&encode(&a).unwrap()).is_err());
+    assert!(decode::<TargetArmature>(&encode(&c).unwrap()).is_err());
+
+    // The key sets must stay **disjoint**, because that is what makes the hand-written
+    // `Deserialize` a dispatch rather than a guess: `bones` and `source` choose the armature,
+    // and a description that ever gained either key would be read as one. Asserted off the
+    // serialized shapes so growing either type fails here rather than being discovered by a
+    // client whose character decoded as the wrong form.
+    let keys = |v: serde_json::Value| -> BTreeSet<String> {
+        v.as_object()
+            .expect("both forms are maps")
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let described = keys(serde_json::to_value(&c).unwrap());
+    let imported = keys(serde_json::to_value(&a).unwrap());
+    assert_eq!(
+        described
+            .intersection(&imported)
+            .cloned()
+            .collect::<Vec<_>>(),
+        ["name".to_string(), "schema".to_string()],
+        "only the two keys the discriminators are not may be shared"
+    );
+    for discriminator in ["bones", "source"] {
+        assert!(imported.contains(discriminator), "{discriminator}");
+        assert!(
+            !described.contains(discriminator),
+            "a description carrying {discriminator} would decode as an armature"
+        );
+    }
+
+    // One name for the session listing, whichever form it arrived in.
+    assert_eq!(TargetSpec::Character(c).name(), "foreign");
+    assert_eq!(TargetSpec::Armature(a).name(), "imported");
+
+    round_trip(&SessionOptions {
+        target: Some(target_armature().into()),
+        ..session_options()
+    });
+    round_trip(&Command::CreateSession(SessionOptions {
+        target: Some(target_armature().into()),
+        ..session_options()
+    }));
+}
+
+/// An inline armature is **not** ignorable, and that is why it is gated.
+///
+/// An older daemon's `target` is an `Option<TargetCharacter>` with `deny_unknown_fields`, so an
+/// armature's `source` and `bones` keys do not decode at all and the whole `CreateSession` is
+/// refused as `RefusalKind::Undecodable` (`DMN-16`) rather than quietly creating a canonical
+/// session. So the armature form carries the same obligation an added *command* does
+/// (`CORE-8`): a client looks for `capability::SESSION_ARMATURE` in the handshake before
+/// sending one. The described form stays ignorable exactly as `CORE-10` left it.
+#[test]
+fn an_inline_armature_is_gated_on_a_capability_because_an_older_daemon_cannot_read_it() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct EarlierOptions {
+        mode: Mode,
+        tier: Option<String>,
+        source: SourceSpec,
+        engine_rate_hz: Option<f32>,
+        #[serde(default)]
+        target: Option<TargetCharacter>,
+    }
+
+    let described = encode(&SessionOptions {
+        target: Some(target_character().into()),
+        ..session_options()
+    })
+    .unwrap();
+    assert_eq!(
+        decode::<EarlierOptions>(&described).unwrap().target,
+        Some(target_character()),
+        "a daemon that knows only the described form still reads one"
+    );
+
+    let armature = encode(&SessionOptions {
+        target: Some(target_armature().into()),
+        ..session_options()
+    })
+    .unwrap();
+    assert!(
+        decode::<EarlierOptions>(&armature).is_err(),
+        "an armature is refused outright by such a daemon, not driven canonically"
+    );
+    // Inside the command it actually travels in, which is the message that is refused.
+    assert!(
+        decode::<EarlierOptions>(&armature).is_err() && decode::<SessionOptions>(&armature).is_ok(),
+        "and this build reads what that one cannot"
+    );
+
+    assert!(capability::ADDITIVE.contains(&capability::SESSION_ARMATURE));
+    assert_eq!(capability::SESSION_ARMATURE, "session_armature");
+}
+
+/// The field set is the answer to "what does building a rig need", and the one difference from
+/// `RestBone` (`CORE-12`) is deliberate: an armature carries the bone's **frame**, not its tail.
+///
+/// A fit reads lengths and spans, so head and tail are enough for the outbound description. A
+/// rig needs the roll about the bone, which `tail - head` cannot express — the test rotates a
+/// bone about its own Y and asserts the head, the tail *and* the length are all unchanged, so a
+/// receiver handed head and tail would have had to invent the frame that differs.
+#[test]
+fn an_armature_bone_carries_a_frame_a_tail_cannot_express() {
+    let along = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.9);
+    let upright = ArmatureBone {
+        name: "forearm".into(),
+        parent: None,
+        rest_head: [0.1, 1.3, 0.0],
+        rest_rotation: Quat::IDENTITY,
+        length: 0.26,
+        like: Some("forearm_l".into()),
+    };
+    let rolled = ArmatureBone {
+        rest_rotation: along,
+        ..upright.clone()
+    };
+    let tail = |b: &ArmatureBone| {
+        let d = b.rest_rotation.rotate([0.0, b.length, 0.0]);
+        [
+            b.rest_head[0] + d[0],
+            b.rest_head[1] + d[1],
+            b.rest_head[2] + d[2],
+        ]
+    };
+    for (a, b) in tail(&upright).iter().zip(tail(&rolled).iter()) {
+        assert!((a - b).abs() < 1e-6, "a roll moves no tail: {a} {b}");
+    }
+    assert_eq!(upright.rest_head, rolled.rest_head);
+    assert_eq!(upright.length, rolled.length);
+    assert_ne!(upright, rolled, "and yet they are different bones");
+    round_trip(&rolled);
+}
+
+/// The refusal names the key that is wrong, which is the whole reason `TargetSpec` hand-writes
+/// its `Deserialize` instead of deriving `#[serde(untagged)]`.
+///
+/// Untagged decodes by trying each variant and, having failed both, reports neither's reason:
+/// every one of these would be "data did not match any variant of untagged enum TargetSpec".
+/// `TargetCharacter`'s `deny_unknown_fields` exists so that a misspelled key is a mistake rather
+/// than something to skip, and a refusal that cannot say *which* key gives a client nothing to
+/// act on. The texts below are measured, not predicted.
+#[test]
+fn a_malformed_target_is_refused_with_its_own_forms_reason() {
+    // A description with a misspelled key: `names` typed as `nmes`.
+    #[derive(Serialize)]
+    struct Misspelled {
+        schema: u32,
+        name: String,
+        nmes: std::collections::BTreeMap<String, String>,
+    }
+    let e = decode::<TargetSpec>(
+        &encode(&Misspelled {
+            schema: TARGET_SCHEMA,
+            name: "foreign".into(),
+            nmes: Default::default(),
+        })
+        .unwrap(),
+    )
+    .expect_err("a misspelled key is a mistake, not something to skip")
+    .to_string();
+    let misspelled = e.clone();
+    assert!(e.contains("unknown field `nmes`"), "{e}");
+    assert!(e.contains("names"), "and it lists what was expected: {e}");
+
+    // An armature that forgot its bones: chosen by `source`, so it is refused as an armature
+    // rather than as a description carrying an unknown key.
+    #[derive(Serialize)]
+    struct Boneless {
+        schema: u32,
+        name: String,
+        source: String,
+    }
+    let e = decode::<TargetSpec>(
+        &encode(&Boneless {
+            schema: ARMATURE_SCHEMA,
+            name: "imported".into(),
+            source: "foreign_rig.bvh".into(),
+        })
+        .unwrap(),
+    )
+    .expect_err("an armature has bones")
+    .to_string();
+    let boneless = e.clone();
+    assert!(e.contains("missing field `bones`"), "{e}");
+
+    // An armature whose bone carries a key the type does not have — the same
+    // `deny_unknown_fields` promise, one level down.
+    #[derive(Serialize)]
+    struct TailBone {
+        name: String,
+        rest_head: [f32; 3],
+        rest_rotation: Quat,
+        length: f32,
+        rest_tail: [f32; 3],
+    }
+    #[derive(Serialize)]
+    struct Tailed {
+        schema: u32,
+        name: String,
+        source: String,
+        bones: Vec<TailBone>,
+    }
+    let e = decode::<TargetSpec>(
+        &encode(&Tailed {
+            schema: ARMATURE_SCHEMA,
+            name: "imported".into(),
+            source: "foreign_rig.bvh".into(),
+            bones: vec![TailBone {
+                name: "root".into(),
+                rest_head: [0.0; 3],
+                rest_rotation: Quat::IDENTITY,
+                length: 0.3,
+                rest_tail: [0.0, 0.3, 0.0],
+            }],
+        })
+        .unwrap(),
+    )
+    .expect_err("a bone states a frame, not a tail")
+    .to_string();
+    let tailed = e.clone();
+    assert!(e.contains("unknown field `rest_tail`"), "{e}");
+
+    // And a bone with the wrong type for a field it does have.
+    #[derive(Serialize)]
+    struct Stringly {
+        name: String,
+        rest_head: [f32; 3],
+        rest_rotation: Quat,
+        length: String,
+    }
+    #[derive(Serialize)]
+    struct WrongType {
+        schema: u32,
+        name: String,
+        source: String,
+        bones: Vec<Stringly>,
+    }
+    let e = decode::<TargetSpec>(
+        &encode(&WrongType {
+            schema: ARMATURE_SCHEMA,
+            name: "imported".into(),
+            source: "foreign_rig.bvh".into(),
+            bones: vec![Stringly {
+                name: "root".into(),
+                rest_head: [0.0; 3],
+                rest_rotation: Quat::IDENTITY,
+                length: "long".into(),
+            }],
+        })
+        .unwrap(),
+    )
+    .expect_err("a length is a number")
+    .to_string();
+    // The value and the expectation both travel. `f64` and not `f32` is the one place the
+    // buffer shows through: `ciborium::value::Value` holds CBOR's number model, so the width in
+    // the message is the buffer's rather than the field's. The offending value is named, which
+    // is what a client acts on.
+    let wrong_type = e.clone();
+    assert!(
+        e.contains("invalid type: string") && e.contains("long") && e.contains("expected f64"),
+        "{e}"
+    );
+
+    // A value that is not a map at all reads as the form that predates the other, and is
+    // refused with its reason rather than with a verdict on both.
+    let e = decode::<TargetSpec>(&encode(&vec![1u32, 2, 3]).unwrap())
+        .expect_err("a target is a map")
+        .to_string();
+    assert!(e.contains("invalid type: sequence, expected map"), "{e}");
+
+    // Printed rather than paraphrased, so the texts this test pins can be read (`--nocapture`).
+    for (what, why) in [
+        ("a misspelled description key", &misspelled),
+        ("an armature with no bones", &boneless),
+        ("a bone carrying a tail", &tailed),
+        ("a length that is not a number", &wrong_type),
+        ("a target that is not a map", &e),
+    ] {
+        println!("{what}: {why}");
+    }
 }

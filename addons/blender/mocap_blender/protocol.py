@@ -35,6 +35,7 @@ __all__ = [
     "DEFAULT_TCP_PORT",
     "CAPABILITY_BAKE_REDUCE",
     "CAPABILITY_DESCRIBE_RIG",
+    "CAPABILITY_SESSION_ARMATURE",
     "ADDITIVE_CAPABILITIES",
     "CANONICAL_SKELETON",
     "JointGroup",
@@ -84,9 +85,19 @@ DEFAULT_TCP_PORT = 9510
 #: client looks for the name in `Welcome.capabilities` *before* sending the command.
 CAPABILITY_BAKE_REDUCE = "bake_reduce"
 CAPABILITY_DESCRIBE_RIG = "describe_rig"
+#: `CORE-13`: `SessionOptions::target` may carry an inline armature instead of a diff against
+#: the Canonical Rig. The **first name here gating a payload rather than a command**, and it
+#: needs one for the same reason a command does: an older daemon's `target` is a
+#: `TargetCharacter` with `deny_unknown_fields`, so an armature's keys make the whole
+#: `CreateSession` undecodable rather than quietly creating a canonical session.
+CAPABILITY_SESSION_ARMATURE = "session_armature"
 
 #: `capability::ADDITIVE`, for a client that mirrors the list.
-ADDITIVE_CAPABILITIES = (CAPABILITY_BAKE_REDUCE, CAPABILITY_DESCRIBE_RIG)
+ADDITIVE_CAPABILITIES = (
+    CAPABILITY_BAKE_REDUCE,
+    CAPABILITY_DESCRIBE_RIG,
+    CAPABILITY_SESSION_ARMATURE,
+)
 
 #: `mocap_core::topology::CANONICAL_BODY`: the topology id `PoseFrame.skeleton_id` carries for
 #: canonical poses, and so the id a client asks `DescribeRig` about when it has read no pose yet.

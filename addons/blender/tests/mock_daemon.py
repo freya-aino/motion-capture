@@ -37,6 +37,12 @@ CAPABILITIES = [
     # `test_headless_blender.py` send a key set, and a `capabilities=` list without this name
     # is how a test stands in for a daemon that bakes dense.
     "bake_reduce",
+    # `CORE-13`: `SessionOptions::target` may carry an inline armature. This mock advertises the
+    # name because the real daemon does and `test_daemon_launch.py` holds the two lists equal,
+    # **not** because this mock builds a rig from one -- it stores whatever `target` it is sent
+    # and answers `DescribeRig` from the canonical rig either way. No addon code path sends an
+    # armature yet; that client half is its own item.
+    "session_armature",
 ]
 
 

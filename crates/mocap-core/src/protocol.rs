@@ -9,7 +9,7 @@
 
 use crate::calibration::Calibration;
 use crate::clip::{Curve, ReduceOptions};
-use crate::math::Vec3;
+use crate::math::{Quat, Vec3};
 use crate::mode::Mode;
 use crate::pose::PoseFrame;
 use crate::stream::Frame;
@@ -23,18 +23,26 @@ pub const PROTOCOL_VERSION: (u16, u16) = crate::stream::SCHEMA_VERSION;
 ///
 /// An additive *field* is ignorable by an older peer, so no capability is needed for one; an
 /// additive *command* is not, because an older daemon's `Command` cannot decode a variant it has
-/// never heard of (SPEC.md, "Versioning"). A client therefore looks for the name in
+/// never heard of (README.md, "Versioning"). A client therefore looks for the name in
 /// [`ServerMessage::Welcome`]'s `capabilities` before sending the command, and the names are
 /// published here so the two sides spell them identically.
+///
+/// An additive *payload* on a command that already exists belongs here for the same reason a
+/// command does, and [`SESSION_ARMATURE`] is the first of those: an older daemon's
+/// [`super::TargetSpec`] has only the described variant, so an inline armature does not decode
+/// at all and must not be sent blind (`CORE-13`).
 pub mod capability {
     /// The daemon honours [`super::Command::Bake`]'s `reduce` and sends
     /// [`super::Event::BakeKeys`] before the pose stream.
     pub const BAKE_REDUCE: &str = "bake_reduce";
     /// The daemon answers [`super::Command::DescribeRig`].
     pub const DESCRIBE_RIG: &str = "describe_rig";
+    /// The daemon reads [`super::TargetSpec::Armature`] in [`super::SessionOptions::target`]:
+    /// a session can be handed a whole armature inline rather than a diff (`CORE-13`).
+    pub const SESSION_ARMATURE: &str = "session_armature";
 
     /// Every capability this module names, for a client that mirrors the list.
-    pub const ADDITIVE: &[&str] = &[BAKE_REDUCE, DESCRIBE_RIG];
+    pub const ADDITIVE: &[&str] = &[BAKE_REDUCE, DESCRIBE_RIG, SESSION_ARMATURE];
 }
 
 pub type SessionId = u64;
@@ -102,7 +110,7 @@ impl RefusalKind {
 /// Hand-written so an unknown cause becomes [`RefusalKind::Other`] instead of a decode error:
 /// serde's `#[serde(other)]` covers only internally tagged enums, and a derived impl rejects any
 /// variant it does not know — which would make every later cause a breaking change for older
-/// clients, the opposite of what the minor-version rule promises (SPEC.md, "Versioning").
+/// clients, the opposite of what the minor-version rule promises (README.md, "Versioning").
 impl<'de> Deserialize<'de> for RefusalKind {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Kind;
@@ -204,14 +212,14 @@ pub const TARGET_SCHEMA: u32 = 1;
 
 /// The output character a session drives, as a **diff against the Canonical Rig**.
 ///
-/// Why a diff and not an armature: **nothing carries an armature over the socket.** `IO-6` has
-/// since made one importable — `mocap_rig::Rig::from_armature` builds a rig from a BVH hierarchy
-/// and `mocap bake --target` accepts it — but that route is the CLI's, and adding a path or an
-/// inline armature to this field is a protocol addition nobody has made. So the only character
-/// that can be named over the socket is one described by how it differs from the Canonical Rig: the bones
-/// it does not have, the extra ones it has, its proportions and its names. That is a real bound
-/// on what a session can be handed, and it is stated rather than hidden: a character whose
-/// differences this format cannot express cannot be driven yet.
+/// A character described this way is the Canonical Rig with differences applied: the bones it
+/// does not have, the extra ones it has, its proportions and its names. That is a real bound on
+/// what the *description* can say — a character whose differences it cannot express cannot be
+/// described — and the bound is no longer a session's, because [`TargetSpec`] also carries a
+/// whole [`TargetArmature`] inline (`CORE-13`). The description stays the form a client reaches
+/// for when it *is* a diff: a reproportioned, renamed canonical character is a few hundred bytes
+/// here and five kilobytes as an armature, and a client that only measured a scale factor should
+/// not have to synthesise a rest pose to say so.
 ///
 /// The same shape is what `mocap bake --target` reads from a TOML file, so a client over the
 /// socket and the CLI on the command line send one description and get one character; the
@@ -297,6 +305,219 @@ fn unit() -> f32 {
     1.0
 }
 
+/// Schema version of a [`TargetArmature`], read the way [`TARGET_SCHEMA`] is: the field set is
+/// fixed per schema, so an armature this build does not understand is refused whole rather than
+/// half-imported.
+pub const ARMATURE_SCHEMA: u32 = 1;
+
+/// One bone of an armature a client sends **inline** (`CORE-13`).
+///
+/// The structure and the rest pose only, which is what a BVH hierarchy or a glTF skin actually
+/// carries; limits, rotation order, bone group and optionality are not in any armature file and
+/// come from [`ArmatureBone::like`] on the joining side instead of being invented here.
+///
+/// The field set is deliberately **not** [`RestBone`]'s, and the two are the same rig measured
+/// for two different questions. `RestBone` travels outward in a [`RigDescription`] for a
+/// *proportion fit*, which reads lengths and spans, so head and tail are enough and `CORE-12`
+/// refused to add a rotation nobody consumed. An armature travels inward to **build a rig**,
+/// and a rig needs the bone's *frame*: `tail - head` fixes the bone's direction but says nothing
+/// about its roll, so a receiver handed head and tail would have to invent one. Hence
+/// `rest_rotation` with `length` beside it rather than a tail — the frame is stated, never
+/// guessed — in this crate's conventions (right-handed, Y-up, metres, `[x, y, z, w]`), already
+/// converted by whoever read the file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArmatureBone {
+    pub name: String,
+    /// Parent bone, as an index into [`TargetArmature::bones`], which must come **before** this
+    /// one. `None` is the single root, not "unknown" — the same reading [`RestBone::parent`] has.
+    #[serde(default)]
+    pub parent: Option<usize>,
+    /// Head position at rest, rig space, metres.
+    pub rest_head: Vec3,
+    /// Bone frame at rest, local Y along the bone.
+    pub rest_rotation: Quat,
+    /// Rest length, head to tail. Positive: a zero-length bone has no direction.
+    pub length: f32,
+    /// The canonical bone whose **per-bone parameters** this bone takes — group, joint limits,
+    /// rotation order and optionality — or `None` to inherit them from the nearest templated
+    /// ancestor.
+    ///
+    /// A *hint from whoever imported the file*, not an identity claim and not a mapping: the
+    /// mapping is the retargeter's and the verdict on it is the conformance report's. It is here
+    /// because an armature file carries no limits at all, and a character whose limits are
+    /// either wide open or closed shut is one no cleanup stage can clamp meaningfully.
+    #[serde(default)]
+    pub like: Option<String>,
+}
+
+/// A whole armature, inline in the message (`CORE-13`): the character's own bone list, hierarchy
+/// and rest pose, rather than a diff against the Canonical Rig.
+///
+/// **Inline and not a path**, which is the open question the row named, decided here: a path
+/// would assume the daemon shares a filesystem with the client, and **nothing else in this
+/// protocol assumes that**. A `Take` is pushed frame by frame, a `Calibration` arrives as
+/// `ClientMessage::PushCalibration`, a style carries its camera's geometry rather than a scene
+/// file (`CORE-6`) — the wire is self-contained everywhere else, and a daemon on another machine
+/// is a configuration this protocol already supports (`Daemon::tcp`). A path would also be a
+/// second refusal with no report: "the daemon cannot see that file" is not a conformance verdict
+/// and is not actionable by a client that can see it perfectly well.
+///
+/// The cost is the message size, measured rather than asserted. The measurement is in
+/// `mocap-daemon`, because that is where the genuinely imported hierarchy exists
+/// (`tests/protocol.rs::encoding_cost_of_an_inline_armature_is_recorded`): the 55-bone
+/// Mixamo-renamed armature `mocap-cli` bakes costs **6 709 bytes** of CBOR (6 800 as the whole
+/// `CreateSession`) — 0.65 of the 10 399-byte reference frame in README.md, and paid **once per
+/// session** rather than 60 times a second. That is why
+/// `CORE-4`'s per-subject latent budget does not extend to it and no cap is declared here: that
+/// budget exists because a latent rides in *every frame*, so a wide code is a sustained
+/// bandwidth cost, while an armature is session setup — the same class as the `Calibration`
+/// `PushCalibration` carries, which has no cap either. An armature is bounded by the character:
+/// a humanoid is tens of bones, and a per-bone cap would be a number this crate cannot justify.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetArmature {
+    /// Must be [`ARMATURE_SCHEMA`]; anything else is refused rather than half-understood.
+    pub schema: u32,
+    /// The character's name, which becomes the skeleton id of its poses.
+    pub name: String,
+    /// Where the rest pose came from — a file name and a format, for the receiver's provenance.
+    /// An imported rest pose is the character's, not the Canonical Rig's.
+    pub source: String,
+    /// Root first, every parent before its children.
+    pub bones: Vec<ArmatureBone>,
+}
+
+impl TargetArmature {
+    /// The armature `name` from `source` with no bones yet, at this build's schema.
+    pub fn new(name: impl Into<String>, source: impl Into<String>) -> TargetArmature {
+        TargetArmature {
+            schema: ARMATURE_SCHEMA,
+            name: name.into(),
+            source: source.into(),
+            bones: vec![],
+        }
+    }
+}
+
+/// The output character a session drives: a diff against the Canonical Rig, or a whole armature
+/// (`CORE-13`).
+///
+/// **One field with two forms, rather than two fields.** A session drives exactly one character,
+/// and that is an invariant this type holds structurally: two optional fields would have made
+/// "both at once" expressible and then needed a precedence rule to resolve it, which is a rule
+/// that can disagree with the client's intent silently. There is nothing to resolve here.
+///
+/// **Untagged, because the described form's bytes must not move.** A diff encodes exactly as
+/// [`TargetCharacter`] always did — the Blender addon's proportion fit sends that map today
+/// (`ADD-2`) and keeps working byte for byte — so the tag would have been a key the existing
+/// form never carried. The two forms are told apart by their keys, which cannot overlap: both
+/// are `deny_unknown_fields`, `bones` and `source` are required and unknown to a description,
+/// and `drop`/`insert`/`proportions`/`names`/`mapping` are unknown to an armature.
+///
+/// **Serialized untagged, deserialized by hand**, and the hand-written half is the reason the
+/// refusals still name the key that is wrong. `#[serde(untagged)]` would have cost the error
+/// text: it tries each variant in turn and, having failed both, reports neither's reason, so a
+/// description with a misspelled key is refused as "data did not match any variant" instead of
+/// "unknown field `nmes`". That is the same class of problem [`RefusalKind`] hand-writes its
+/// `Deserialize` for, and it takes the same remedy — see [`TargetSpec`]'s `Deserialize` below
+/// for the discrimination and what it costs.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum TargetSpec {
+    /// A diff against the Canonical Rig (`CORE-10`).
+    Character(TargetCharacter),
+    /// The character's own armature, inline (`CORE-13`).
+    Armature(TargetArmature),
+}
+
+/// Chooses the form by its **keys** and then returns that form's own error verbatim.
+///
+/// The derive would be `#[serde(untagged)]`, which encodes identically and decodes by trying
+/// each variant until one succeeds. What that costs is the refusal: serde reports "data did not
+/// match any variant" rather than the reason either attempt failed, so `deny_unknown_fields` on
+/// [`TargetCharacter`] — which exists precisely so a misspelled key is a mistake and not
+/// something to skip — would stop being able to say *which* key. This is the same argument
+/// [`RefusalKind`] hand-writes its `Deserialize` for, in the same file, and it takes the same
+/// remedy.
+///
+/// **The discrimination is exact for any legal input**, which is what makes this a dispatch and
+/// not a guess: `bones` and `source` are required fields of an armature and unknown keys to a
+/// description, and both types are `deny_unknown_fields`, so no legal description can carry
+/// either key and no legal armature can be missing both. Either key is enough to choose, and
+/// `source` is consulted as well as `bones` so that an armature which forgot its bones is
+/// refused as an armature ("missing field `bones`") rather than as a description with two
+/// unknown keys. Anything else — including a map with neither key, and a value that is not a map
+/// at all — is read as a description, which is the form that predates this one, and refused with
+/// *its* reason.
+///
+/// **That makes the two key sets disjoint by requirement, not by accident**, which is a
+/// constraint on growing either type: a description that ever gained a `source` or `bones` key
+/// would decode as an armature. It is asserted rather than remembered —
+/// `a_described_character_and_an_inline_armature_are_one_field_and_do_not_overlap` reads both
+/// field sets off serialized values and holds their intersection to `schema` and `name`.
+///
+/// **What it costs is one buffered value.** The input is read into a `ciborium::value::Value`
+/// first, because the keys have to be seen before the form is chosen and serde's own buffering
+/// type is private. That is a measured cost on a message this crate has already sized: a session
+/// is created once and the whole `CreateSession` carrying the largest form is 6 800 bytes
+/// (README.md, `CORE-13`), where the per-frame path — the one that must not allocate twice — never
+/// reaches this type. Like `#[serde(untagged)]`, it needs a self-describing format, which CBOR
+/// is.
+impl<'de> Deserialize<'de> for TargetSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<TargetSpec, D::Error> {
+        use ciborium::value::Value;
+        use serde::de::Error;
+
+        let buffered = Value::deserialize(d)?;
+        let armature = match &buffered {
+            Value::Map(entries) => entries
+                .iter()
+                .any(|(k, _)| matches!(k, Value::Text(key) if key == "bones" || key == "source")),
+            _ => false,
+        };
+        // `ciborium::value::Error` prints as its own `Debug`, so the message is unwrapped rather
+        // than formatted: the client reads the reason, not the wrapper around it.
+        let verbatim = |e: ciborium::value::Error| match e {
+            ciborium::value::Error::Custom(why) => D::Error::custom(why),
+        };
+        if armature {
+            buffered
+                .deserialized::<TargetArmature>()
+                .map(TargetSpec::Armature)
+                .map_err(verbatim)
+        } else {
+            buffered
+                .deserialized::<TargetCharacter>()
+                .map(TargetSpec::Character)
+                .map_err(verbatim)
+        }
+    }
+}
+
+impl TargetSpec {
+    /// The character's name, whichever form named it: what [`SessionInfo::target`] reports and
+    /// what the session's poses carry as their skeleton id.
+    pub fn name(&self) -> &str {
+        match self {
+            TargetSpec::Character(c) => &c.name,
+            TargetSpec::Armature(a) => &a.name,
+        }
+    }
+}
+
+impl From<TargetCharacter> for TargetSpec {
+    fn from(c: TargetCharacter) -> TargetSpec {
+        TargetSpec::Character(c)
+    }
+}
+
+impl From<TargetArmature> for TargetSpec {
+    fn from(a: TargetArmature) -> TargetSpec {
+        TargetSpec::Armature(a)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionOptions {
     pub mode: Mode,
@@ -307,18 +528,25 @@ pub struct SessionOptions {
     /// Fixed output rate for the engine stream (Live); defaults to the simulation tick.
     #[serde(default)]
     pub engine_rate_hz: Option<f32>,
-    /// The output character this session drives, described as a diff against the Canonical Rig.
+    /// The output character this session drives: a diff against the Canonical Rig, or the
+    /// character's own armature inline (`CORE-10`, `CORE-13`).
     ///
     /// `None` — and a client that predates the field, which cannot send it at all — means the
     /// session's own poses stay canonical unless the *daemon* was configured with a character.
-    /// A description that does not conform is refused when the session is created, with the
-    /// conformance report as the reason, so nothing half-configured is left behind.
+    /// A character that does not conform is refused when the session is created, with the
+    /// conformance report as the reason, so nothing half-configured is left behind — and that
+    /// holds for both forms: an imported armature gets no easier a ride than a description.
+    ///
+    /// An older daemon ignores the field entirely, which is what makes it additive, and
+    /// [`SessionInfo::target`] is how a client finds out that it did. An older daemon handed an
+    /// [`TargetSpec::Armature`] does something different: it cannot decode the message at all,
+    /// so the armature form is gated on [`capability::SESSION_ARMATURE`].
     #[serde(default)]
-    pub target: Option<TargetCharacter>,
+    pub target: Option<TargetSpec>,
 }
 
 /// Geometry of the camera a style is staged for, in **this crate's conventions**: right-handed,
-/// Y-up, metres (SPEC.md, "Conventions"). A client whose scene is Z-up converts before sending,
+/// Y-up, metres (README.md, "Conventions"). A client whose scene is Z-up converts before sending,
 /// the way the Blender addon's `convert` already converts poses.
 ///
 /// Why the geometry travels with the style rather than in a camera registry: a registry would be
@@ -703,7 +931,9 @@ pub struct SessionInfo {
     /// This is how a client learns whether the target it sent was understood: a daemon that
     /// predates [`SessionOptions::target`] ignores the field (which is what makes it additive)
     /// and reports no character, so "I asked for one and the session has none" is readable
-    /// rather than silent.
+    /// rather than silent. It is [`TargetSpec::name`] either way — a described character and an
+    /// inline armature are one character under one name here, because a client that asked for a
+    /// character wants to know it got *that* one, not which form it travelled in.
     #[serde(default)]
     pub target: Option<String>,
 }
@@ -810,14 +1040,17 @@ mod tests {
                         looped: false,
                     },
                     engine_rate_hz: Some(60.0),
-                    target: Some(TargetCharacter {
-                        drop: vec!["upper_chest".into()],
-                        proportions: TargetProportions {
-                            scale: 1.1,
-                            group: [(JointGroup::Arm, 0.9)].into_iter().collect(),
-                        },
-                        ..TargetCharacter::new("foreign")
-                    }),
+                    target: Some(
+                        TargetCharacter {
+                            drop: vec!["upper_chest".into()],
+                            proportions: TargetProportions {
+                                scale: 1.1,
+                                group: [(JointGroup::Arm, 0.9)].into_iter().collect(),
+                            },
+                            ..TargetCharacter::new("foreign")
+                        }
+                        .into(),
+                    ),
                 }),
             },
             ClientMessage::Request {

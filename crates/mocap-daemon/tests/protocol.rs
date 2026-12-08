@@ -3,9 +3,9 @@
 use mocap_core::math::Quat;
 use mocap_core::mode::Mode;
 use mocap_core::protocol::{
-    ClientMessage, Command, Event, JobOutcome, JointGroup, RefusalKind, Reply, ServerMessage,
-    SessionId, SessionInfo, SessionOptions, SessionState, SourceSpec, StreamKind, Style,
-    TargetCharacter, TargetProportions, capability,
+    ARMATURE_SCHEMA, ArmatureBone, ClientMessage, Command, Event, JobOutcome, JointGroup,
+    RefusalKind, Reply, ServerMessage, SessionId, SessionInfo, SessionOptions, SessionState,
+    SourceSpec, StreamKind, Style, TargetArmature, TargetCharacter, TargetProportions, capability,
 };
 use mocap_core::stream::{Frame, Subject};
 use mocap_core::wire;
@@ -994,7 +994,7 @@ fn a_client_can_create_a_session_that_names_its_own_output_character() {
             tier: None,
             source: SourceSpec::Push,
             engine_rate_hz: Some(60.0),
-            target: Some(character),
+            target: Some(character.into()),
         }))
         .unwrap()
     else {
@@ -1044,7 +1044,7 @@ fn a_session_naming_a_non_conformant_character_is_refused_with_the_report() {
             tier: None,
             source: SourceSpec::Push,
             engine_rate_hz: None,
-            target: Some(character),
+            target: Some(character.into()),
         }))
         .expect_err("a character missing a required bone cannot be driven");
     let message = err.to_string();
@@ -1177,7 +1177,7 @@ fn a_client_fits_proportions_from_two_rig_descriptions_and_nothing_else() {
             tier: None,
             source: SourceSpec::Push,
             engine_rate_hz: None,
-            target: Some(character),
+            target: Some(character.into()),
         }))
         .unwrap()
     else {
@@ -1245,7 +1245,7 @@ fn a_client_that_supplied_a_character_reads_back_its_joints_and_groups() {
             tier: None,
             source: SourceSpec::Push,
             engine_rate_hz: None,
-            target: Some(character),
+            target: Some(character.into()),
         }))
         .unwrap()
     else {
@@ -1497,4 +1497,352 @@ fn post_back_pressure_with_the_ik_re_apply() {
         }
     }
     let _ = std::fs::remove_file(&src);
+}
+
+// -----------------------------------------------------------------------------------------
+// `CORE-13`: a session is handed an armature, inline
+// -----------------------------------------------------------------------------------------
+
+/// The Mixamo name of every canonical bone that has one. A copy of the table `mocap-cli`'s
+/// `target::tests::mixamo_names` writes, because that one is private to its test module and
+/// `mocap-cli` is not this crate's to change; the point of the copy is that the hierarchy
+/// asserted here is *the same hierarchy* `mocap bake --target` bakes, bone for bone and name
+/// for name. Spelled out rather than derived, so a change to the canonical bone list fails here
+/// instead of silently renaming nothing.
+fn mixamo_names() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = [
+        ("pelvis", "Hips"),
+        ("spine", "Spine"),
+        ("chest", "Spine1"),
+        ("neck", "Neck"),
+        ("head", "Head"),
+        ("jaw", "JawRoot"),
+    ]
+    .iter()
+    .map(|(c, t)| (c.to_string(), t.to_string()))
+    .collect();
+    for (suffix, side) in [("_l", "Left"), ("_r", "Right")] {
+        for (base, mixamo) in [
+            ("eye", "Eye"),
+            ("clavicle", "Shoulder"),
+            ("upper_arm", "Arm"),
+            ("forearm", "ForeArm"),
+            ("hand", "Hand"),
+            ("thigh", "UpLeg"),
+            ("shin", "Leg"),
+            ("foot", "Foot"),
+        ] {
+            out.push((format!("{base}{suffix}"), format!("{side}{mixamo}")));
+        }
+        for digit in ["thumb", "index", "middle", "ring", "pinky"] {
+            for i in 1..=3 {
+                let mut c = digit.chars();
+                let cap = c
+                    .next()
+                    .map(|f| f.to_uppercase().to_string())
+                    .unwrap_or_default()
+                    + c.as_str();
+                out.push((
+                    format!("{digit}_{i}{suffix}"),
+                    format!("{side}Hand{cap}{i}"),
+                ));
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(c, t)| (c, format!("mixamorig:{t}")))
+        .collect()
+}
+
+/// A **foreign armature** as a client would send it: the hierarchy of a canonical BVH export
+/// with every joint renamed, Mixamo where Mixamo has a name for it and `vendor_` otherwise, so
+/// nothing matches by canonical spelling.
+fn foreign_bvh() -> String {
+    let rig = Rig::canonical();
+    let text = mocap_io::bvh::export(&rig, &[mocap_rig::rest_pose(&rig)], 1.0 / 30.0);
+    let names: std::collections::BTreeMap<String, String> = mixamo_names().into_iter().collect();
+    text.lines()
+        .map(|l| {
+            let t = l.trim_start();
+            let Some((kw, name)) = t
+                .split_once(' ')
+                .filter(|(k, _)| *k == "ROOT" || *k == "JOINT")
+            else {
+                return l.to_string();
+            };
+            let indent = &l[..l.len() - t.len()];
+            let renamed = names
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| format!("vendor_{name}"));
+            format!("{indent}{kw} {renamed}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+/// [`foreign_bvh`] imported with `mocap-io` and handed to the protocol type: exactly the route
+/// `mocap bake --target foo.bvh` takes, up to the point where the CLI has a file and a client
+/// has a socket.
+///
+/// The conversion is field for field, which is the join `CORE-13` put in the daemon
+/// (`stages::armature_target`) read backwards — a client does this half, and the two halves
+/// have to be the same six fields or the character does not survive the trip.
+fn imported_armature(name: &str) -> TargetArmature {
+    let canonical = Rig::canonical();
+    let bvh = mocap_io::bvh::Bvh::parse(&foreign_bvh()).expect("the export parses");
+    let a = mocap_io::bvh::armature(
+        &canonical,
+        &bvh,
+        &mocap_io::bvh::ArmatureOptions {
+            name: name.into(),
+            unit_scale: None,
+            z_up: false,
+        },
+    )
+    .expect("the hierarchy imports");
+    TargetArmature {
+        bones: a
+            .bones
+            .iter()
+            .map(|b| ArmatureBone {
+                name: b.name.clone(),
+                parent: b.parent,
+                rest_head: b.rest_head,
+                rest_rotation: b.rest_rotation,
+                length: b.length,
+                like: b.like.clone(),
+            })
+            .collect(),
+        ..TargetArmature::new(name, a.source.clone())
+    }
+}
+
+/// `CORE-13`'s acceptance criterion in full, over a real socket: a session is handed an
+/// **armature** — inline, on the wire — and drives it, on the same imported Mixamo hierarchy
+/// `mocap bake --target` bakes.
+///
+/// Nothing in this test builds a `Rig` or a `TargetRig`: the armature travels as the message and
+/// the daemon joins it to `mocap-rig` (`stages::armature_target`). What it then asserts is that
+/// the character is the armature's and not the Canonical Rig's — the handshake advertises the
+/// capability the form is gated on, the listing names the character, the poses carry its skeleton
+/// id, and `DescribeRig` on the session answers with the armature's own 55 Mixamo-named joints,
+/// which is the one reply a client has no other way to obtain for a character the daemon has
+/// never seen (`CORE-11`).
+#[test]
+fn a_client_can_create_a_session_that_names_an_inline_armature() {
+    let rig = Rig::canonical();
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    assert!(
+        c.capabilities
+            .iter()
+            .any(|s| s == capability::SESSION_ARMATURE),
+        "the form is gated on this name, so it must be advertised: {:?}",
+        c.capabilities
+    );
+    let armature = imported_armature("foreign_rig");
+    assert_eq!(armature.bones.len(), 55, "the hierarchy the CLI bakes");
+    let Reply::SessionCreated { session } = c
+        .request(Command::CreateSession(SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: Some(60.0),
+            target: Some(armature.into()),
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        list[0].target.as_deref(),
+        Some("foreign_rig"),
+        "the listing must name the character the session was given"
+    );
+
+    // The joints the session's poses are in: the armature's own, under its own names.
+    let Reply::Rig(desc) = c
+        .request(Command::DescribeRig {
+            skeleton_id: "foreign_rig".into(),
+            session: Some(session),
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(desc.joints.len(), 55);
+    assert_eq!(
+        desc.joints[0].name, "mixamorig:Hips",
+        "{:?}",
+        desc.joints[0]
+    );
+    assert!(
+        desc.joints.iter().all(|j| j.name != "pelvis"),
+        "it is not the canonical rig"
+    );
+    assert!(
+        desc.joints
+            .iter()
+            .any(|j| j.name == "mixamorig:LeftHandThumb1"),
+        "the fingers are the armature's too"
+    );
+    // `CORE-12`'s geometry, from a rig that was imported rather than loaded: a client can fit
+    // against an armature it sent, which is the same answer it gets for the daemon's own rig.
+    assert!(desc.has_rest_geometry());
+    let root = desc.joints[0].rest.as_ref().expect("the root's geometry");
+    assert_eq!(root.parent, None);
+    assert!(root.length() > 0.0);
+
+    c.request(Command::Subscribe {
+        session,
+        streams: vec![StreamKind::Poses],
+    })
+    .unwrap();
+    c.request(Command::StartCapture { session }).unwrap();
+    for i in 0..6 {
+        c.push_frame(session, frame(&rig, i, 0.05 * i as f32))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let pose = wait_for(&mut c, Duration::from_secs(5), |e| match e {
+        Event::Pose { frame, .. } => Some(frame),
+        _ => None,
+    });
+    assert_eq!(
+        pose.skeleton_id, "foreign_rig",
+        "the poses must name the imported character's skeleton"
+    );
+    assert_eq!(
+        pose.pose.rotations.len(),
+        55,
+        "and carry a rotation per imported bone"
+    );
+    d.shutdown();
+}
+
+/// An imported armature gets **no easier a ride** than a description: a character missing a bone
+/// the retarget requires is refused when the session is created, with `mocap-retarget`'s
+/// conformance report as the reason, and no session is left behind.
+///
+/// **Renaming the bone is not enough to make it missing**, which is worth recording: an armature
+/// whose left forearm is called `unmatchable_segment` still conforms, because `automap` places
+/// that chain structurally rather than by spelling alone. So the bone is *deleted* — with its
+/// children reparented and every index after it renumbered, so the armature stays structurally
+/// valid and the refusal is the conformance report's rather than `Rig::from_armature`'s, which
+/// is asserted separately below.
+#[test]
+fn a_session_naming_a_non_conformant_armature_is_refused_with_the_report() {
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    let mut armature = imported_armature("broken_rig");
+    let i = armature
+        .bones
+        .iter()
+        .position(|b| b.name == "mixamorig:LeftForeArm")
+        .expect("the fixture has a left forearm");
+    let parent = armature.bones[i].parent;
+    armature.bones.remove(i);
+    for b in armature.bones.iter_mut() {
+        b.parent = match b.parent {
+            Some(p) if p == i => parent,
+            Some(p) if p > i => Some(p - 1),
+            p => p,
+        };
+    }
+    assert_eq!(armature.bones.len(), 54);
+    let err = c
+        .request(Command::CreateSession(SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: None,
+            target: Some(armature.into()),
+        }))
+        .expect_err("an armature missing a required bone cannot be driven");
+    let message = err.to_string();
+    assert!(message.contains("not conformant"), "{message}");
+    assert!(message.contains("forearm_l"), "{message}");
+    let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+        panic!()
+    };
+    assert!(list.is_empty(), "{list:?}");
+    d.shutdown();
+}
+
+/// The structural refusals are `Rig::from_armature`'s and reach the client as themselves
+/// (`IO-6`), and the schema refusal is this field's own: an armature a build cannot read is
+/// refused whole rather than half-imported, the way a description's schema is.
+#[test]
+fn an_armature_the_daemon_cannot_build_is_refused_naming_what_is_wrong() {
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    let create = |a: TargetArmature| {
+        Command::CreateSession(SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: None,
+            target: Some(a.into()),
+        })
+    };
+
+    let future = TargetArmature {
+        schema: ARMATURE_SCHEMA + 1,
+        ..imported_armature("from_the_future")
+    };
+    let err = c.request(create(future)).expect_err("an unread schema");
+    assert!(err.to_string().contains("schema"), "{err}");
+
+    let mut two_roots = imported_armature("two_roots");
+    two_roots.bones[1].parent = None;
+    let err = c.request(create(two_roots)).expect_err("a second root");
+    assert!(err.to_string().contains("second root"), "{err}");
+
+    let err = c
+        .request(create(TargetArmature::new("empty", "nothing")))
+        .expect_err("an armature with no bones");
+    assert!(err.to_string().contains("no bones"), "{err}");
+
+    // Every one of them refused *before* anything was inserted.
+    let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+        panic!()
+    };
+    assert!(list.is_empty(), "{list:?}");
+    d.shutdown();
+}
+
+/// What an inline armature costs on the wire, recorded so that reopening the "path, or inline"
+/// question is a measurement and not an opinion (SPEC.md, `CORE-13`).
+///
+/// The fixture is the imported 55-bone Mixamo hierarchy above — the expensive realistic end for
+/// a humanoid, with a `mixamorig:`-prefixed name and a canonical `like` hint per bone. The test
+/// asserts the **byte count**, which is a property of the encoding and the fixture alone; it is
+/// the same discipline `mocap-core`'s `encoding_cost_of_the_reference_frame_is_recorded` applies
+/// to a frame, and the comparison against that 10 399-byte frame is the whole argument: an
+/// armature is sent **once per session**, a frame 60 times a second.
+#[test]
+fn encoding_cost_of_an_inline_armature_is_recorded() {
+    let armature = imported_armature("foreign_rig");
+    assert_eq!(armature.bones.len(), 55);
+    let alone = wire::encode(&armature).unwrap().len();
+    let request = wire::encode(&ClientMessage::Request {
+        id: 1,
+        command: Command::CreateSession(SessionOptions {
+            mode: Mode::Live,
+            tier: None,
+            source: SourceSpec::Push,
+            engine_rate_hz: Some(60.0),
+            target: Some(armature.into()),
+        }),
+    })
+    .unwrap()
+    .len();
+    println!("inline armature: {alone} bytes, in a CreateSession: {request} bytes");
+    assert_eq!(alone, 6709, "the armature's own CBOR body");
+    assert_eq!(request, 6800, "and the message that carries it");
 }

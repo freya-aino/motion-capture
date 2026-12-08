@@ -1,6 +1,6 @@
 # 02 Interchange Format: the Perception Stream
 
-Status: implemented · Owner: freya · Last revised: 2026-12-07
+Status: implemented · Owner: freya · Last revised: 2026-12-08
 
 ## Purpose
 The only contract between extraction and the mapper. It MUST be sufficient for the mapper to work without ever seeing an image, and MUST be producible by non-camera sources (recorded mocap files, other trackers, synthetic generators used to train the policy).
@@ -488,6 +488,191 @@ point (head meets tail within 1e-5 m), which is why a chain length is a sum. Tha
 measurement `ADD-2` could not take; what remains for `ADD-2` is doing it against a real armature
 in Blender, and it is filed there.
 
+## `CORE-13`: a session can be handed a whole armature
+
+`SessionOptions::target` is now an `Option<TargetSpec>`: either the `TargetCharacter` diff it
+always carried, or a `TargetArmature` — the character's own bone list, hierarchy and rest pose,
+**inline in the message**. `ArmatureBone` is `{ name, parent, rest_head, rest_rotation, length,
+like }`, this crate's conventions (right-handed, Y-up, metres, `[x, y, z, w]`), versioned by
+`ARMATURE_SCHEMA` the way the description is versioned by `TARGET_SCHEMA`.
+
+Why it was needed: `IO-6` made an armature importable — `mocap_rig::Rig::from_armature` builds a
+rig from a BVH hierarchy and `mocap bake --target` drives one, 55 of 55 bones on a
+Mixamo-renamed hierarchy — and nothing carried one over the socket, so a character whose
+differences the diff cannot express could be **baked but not streamed**. The limit was this
+field's, not the importer's.
+
+### Inline, not a path — and this one is decided without the owner's ruling
+
+The row's own open question was whether an armature travels as a path or inline. **It travels
+inline.** The reason is the one the row states: a path assumes the daemon shares a filesystem
+with the client, and **no other part of this protocol assumes that**. Frames are pushed, a
+`Calibration` arrives as `ClientMessage::PushCalibration` rather than as a file name (`CORE-5`),
+a style carries its camera's *geometry* rather than a scene reference (`CORE-6`) — the wire is
+self-contained everywhere else, and a daemon on another machine is a configuration the daemon
+already supports (`DaemonConfig::tcp`). A path would also be a refusal with no report: "the
+daemon cannot see that file" is not a conformance verdict and is unactionable by a client that
+can see the file perfectly well.
+
+**This is recorded as a decision taken without the owner's ruling**, because the row filed the
+question and nobody answered it. What would reopen it is a measurement, and the measurement is
+taken below rather than left to opinion.
+
+**The cost, measured.** The imported 55-bone Mixamo hierarchy is **6 709 bytes** of CBOR, **6 800
+bytes** as the whole `CreateSession` request that carries it
+(`mocap-daemon`'s `tests/protocol.rs::encoding_cost_of_an_inline_armature_is_recorded`; the
+measurement lives there because that is where the genuinely imported armature exists). Against
+the 10 399-byte reference frame recorded above that is **0.65 of one frame** — and it is sent
+**once per session**, where a frame is sent 60 times a second.
+
+**`CORE-4` is the nearest precedent for inlining a payload, and an armature falls outside its
+reasoning rather than inside it.** That decision caps latents at
+`stream::MAX_LATENT_VALUES_PER_SUBJECT` = 256 values *because a latent rides in every frame*: a
+wide code is a sustained bandwidth cost, 1.3 KB × 60 × the number of subjects, and the cap is
+per subject because the frame rate and the subject count are what multiply it. None of those
+multipliers exists here. An armature is **session setup**, the same class as the `Calibration`
+`PushCalibration` carries — which has no cap either, for the same reason — and at 6.7 KB once
+per session it is below the cost of two frames of the stream it configures. So **no cap is
+declared**, and declaring one was rejected rather than forgotten: the bound on an armature is
+the character, a humanoid is tens of bones, and a per-bone ceiling would be a number this crate
+cannot justify. What would change that answer is an armature in a *per-frame* message, which is
+not what this field is.
+
+### One field with two forms, not two fields
+
+A session drives exactly one character, and that is held **structurally** rather than by a rule.
+Two optional fields (`target` beside `armature`) would have made "both at once" expressible and
+then needed a precedence rule to resolve it — a rule that can silently disagree with what the
+client meant, about *which character the session drives*. `TargetSpec` makes the case
+unreachable instead, which is the same preference `CORE-12` applied to `RigJoint::rest`
+(per-joint geometry rather than a parallel array that can disagree with `joints`).
+
+A second, sibling field would also not have been free of a cost that has nothing to do with the
+protocol: `SessionOptions` is constructed by exhaustive struct literal in four places in
+`mocap-cli`, so adding a field is a change to that crate while retyping `target` is not
+(`target: None` compiles against any `Option<T>`). That is a Rust fact rather than a wire fact
+and it is **not** why the design is this way — it agreed with the argument above rather than
+making it — but it is recorded so that nobody re-derives the shape and wonders.
+
+It **serialises untagged**, so neither form's bytes move: a `TargetSpec::Character` encodes
+exactly as a bare `TargetCharacter` always did — which is what keeps `ADD-2`'s proportion fit, a
+real client sending this map today, working byte for byte — and a `TargetSpec::Armature` encodes
+as the armature alone. Both identities are asserted
+(`a_described_character_and_an_inline_armature_are_one_field_and_do_not_overlap`), along with the
+property that neither form decodes as the other.
+
+Untagged *serialisation* is the whole of what is derived. **The `Deserialize` is hand-written**,
+because the derive would have cost the error text: untagged decoding tries each variant and,
+having failed both, reports neither's reason. Measured, by deriving it and reading the refusal:
+a description with `names` typed as `nmes` is refused as
+
+```
+data did not match any variant of untagged enum TargetSpec
+```
+
+which is the one thing `TargetCharacter`'s `deny_unknown_fields` exists to avoid — the key is a
+mistake, and a refusal that cannot say *which* key gives a client nothing to act on. That is the
+same argument `RefusalKind` hand-writes its `Deserialize` for, in the same file, and it takes the
+same remedy.
+
+**The hand-written decoder chooses the form by its keys and returns that form's own error
+verbatim.** `bones` and `source` are required fields of an armature and unknown keys to a
+description, and both types are `deny_unknown_fields`, so **the discrimination is exact for any
+legal input**: no legal description can carry either key, and no legal armature can be missing
+both. `source` is consulted as well as `bones` so that an armature which forgot its bones is
+refused as an armature rather than as a description with two unknown keys. Anything else — a map
+with neither key, or a value that is not a map — is read as the description, the form that
+predates the other.
+
+That makes the two key sets disjoint **by requirement rather than by accident**, which is a
+constraint on growing either type and is asserted rather than remembered: the same test reads
+both field sets off serialized values and holds their intersection to `schema` and `name`, so a
+description that ever gained a `source` key fails here instead of being discovered by a client
+whose character decoded as the wrong form.
+
+The refusals that buys, measured rather than predicted
+(`a_malformed_target_is_refused_with_its_own_forms_reason`, printed under `--nocapture`):
+
+| What is wrong | The refusal |
+| --- | --- |
+| `names` typed as `nmes` | ``unknown field `nmes`, expected one of `schema`, `name`, `drop`, `insert`, `proportions`, `names`, `mapping` `` |
+| an armature with no `bones` | ``missing field `bones` `` |
+| a bone carrying `rest_tail` | ``unknown field `rest_tail`, expected one of `name`, `parent`, `rest_head`, `rest_rotation`, `length`, `like` `` |
+| a `length` that is a string | `invalid type: string "long", expected f64` |
+| a target that is not a map | `invalid type: sequence, expected map` |
+
+**What it costs is one buffered value, and one word of fidelity.** The input is read into a
+`ciborium::value::Value` before the form is chosen, because the keys have to be seen first and
+serde's own buffering type is private. That is a measured cost on a message already sized here —
+6 800 bytes, once per session — and the per-frame path never reaches this type. The fidelity cost
+is in the table above: a wrong-typed number reads as `expected f64` rather than `expected f32`,
+because the buffer holds CBOR's number model rather than the field's width. The offending value
+and the key are both named, which is what a client acts on. Like untagged, it needs a
+self-describing format, which CBOR is.
+
+The alternatives that would have moved the described form's bytes stay rejected: an externally
+tagged enum breaks a working client, and an internally tagged one needs a `kind` key the existing
+form never carried.
+
+### The frame travels, not the tail — and that is the one difference from `RestBone`
+
+`CORE-12`'s `RestBone` carries `head`, `tail` and `parent`, and explicitly refused a rest
+rotation as "the input to a *retarget*, not to a fit". An armature is the other direction and
+the other question: a fit reads lengths and spans, while **building a rig** needs the bone's
+*frame*. `tail - head` fixes the bone's direction and says nothing about its roll, so a receiver
+handed head and tail would have to invent one — which is exactly what `mocap_rig::ArmatureBone`
+refuses to make it do ("an importer states the frame rather than a direction and this type never
+has to guess a roll"). So an armature bone carries `rest_rotation` with `length` beside it:
+`an_armature_bone_carries_a_frame_a_tail_cannot_express` rolls a bone about its own Y and
+asserts the head, the tail *and* the length are all unchanged, so the two bones differ in
+exactly the quantity a tail cannot report.
+
+`parent` is an index into this armature's own `bones`, root first, every parent before its
+children — the same reading `RestBone::parent` has, and `None` is the root rather than
+"unknown". `like` names the canonical bone whose **per-bone parameters** a bone takes (group,
+limits, rotation order, optionality) and is a *hint*, not an identity claim and not a mapping:
+an armature file carries no limits at all, and a character whose limits are either wide open or
+closed shut is one no cleanup stage can clamp. Both of those are `#[serde(default)]`, so a
+sender that omits the keys and one that sends explicit nulls mean the same thing.
+
+### The join is the daemon's, because this crate names no workspace crate
+
+`tools/check_deps.py` keeps `mocap-core` NEUTRAL, so it declares the armature's shape and cannot
+reach `mocap_rig::rig::Armature` — exactly the split `CORE-8` made for `JointGroup` and `CORE-12`
+for `RestBone`. `mocap-daemon`'s `stages::armature_target` joins the two field for field, then
+`Rig::from_armature`, then `TargetRig::automapped`: the same code `mocap bake --target` runs
+after the parse, which is why a character that bakes also streams. Nothing is derived on the way
+through, and nothing is judged there either — the structural refusals are `from_armature`'s and
+the verdict on whether the character can be *driven* is the conformance report's.
+
+### Version impact: minor, and it is the first addition that needs a capability for a *field*
+
+The field is additive and `#[serde(default)]`, and the **described** form is ignorable exactly as
+`CORE-10` left it: a daemon whose options have no `target` skips it and keeps the rest. The
+**armature** form is not ignorable, and that is stated rather than glossed: an older daemon's
+`target` is an `Option<TargetCharacter>` with `deny_unknown_fields`, so `source` and `bones` do
+not decode and the whole `CreateSession` is refused as `Undecodable` rather than quietly
+creating a canonical session.
+
+That is the same obligation an added *command* carries, so it takes the same remedy:
+`capability::SESSION_ARMATURE` = `session_armature`, which `capability::ADDITIVE` now publishes
+and which the daemon advertises (`DMN-19`). A client looks for it in the handshake before sending
+an armature; one that does not see it sends a description, or nothing.
+`an_inline_armature_is_gated_on_a_capability_because_an_older_daemon_cannot_read_it` asserts both
+halves — the described form still decodes into an older daemon's options, the armature does not —
+and `a_client_can_create_a_session_that_names_an_inline_armature` asserts the daemon advertises
+the name over a real socket before it uses the form.
+
+**Being refused loudly is better here than being ignored quietly, and that is the one place this
+differs from `CORE-10`.** An ignored description leaves a canonical session a client can detect
+from `SessionInfo::target`; an armature is sent by a client that has a character and no other way
+to name it, and reading back "no character" after a session has already started is a worse answer
+than not getting the session. `ADDITIVE`'s doc now says so: it lists additive commands **and**
+the one additive payload that cannot be skipped.
+
+**`SessionInfo::target` is `TargetSpec::name()`**, whichever form arrived. A client that asked for
+a character wants to know it got *that* one, not which form it travelled in.
+
 ## What still does not happen
 
 Each of these is a type and a test; the work that makes it *do* something is in another crate,
@@ -519,12 +704,16 @@ and for two of them the daemon half has now landed while the client half has not
   maps bones against the canonical list rather than the session's rig (`ADD-10`), which is why a
   session whose character renamed its joints reports those groups **not fitted** rather than
   fitted against the wrong bones.
-- **`CORE-10`**: a session can be given a character and its poses are that character's
-  (`DMN-12`), but no imported character has ever been driven **by a session** — the characters a
-  session can be handed are the canonical bone list renamed and reproportioned, because this
-  field is a diff and nothing carries an armature over the socket. `IO-6` imports a BVH armature
-  and `mocap bake --target` drives one, so the gap is now the protocol's rather than the
-  importer's — and no engine or DCC has consumed the result either way.
+- **`CORE-10`/`CORE-13`**: a session can be given a character and its poses are that
+  character's (`DMN-12`), and as of `CORE-13` an **imported** character too: the 55-bone
+  Mixamo-renamed hierarchy `mocap bake --target` bakes is handed to a session inline and driven,
+  over a real socket, with its own 55 joints read back from `DescribeRig` (`DMN-19`). What has
+  still never happened is a client sending one: the armature on the wire is assembled by a test
+  from `mocap-io`'s importer, and **no DCC has exported a character into a session** — the
+  Blender addon has no armature client half at all (it sends the `CORE-10` diff a proportion fit
+  produces), and no engine or DCC has consumed the result either way. The addon's capability
+  mirror does not yet know `session_armature`, which is a filed addon item rather than a
+  protocol gap.
 
 No camera-staged or reduced output has been looked at by anyone, and no rig-described output has
 been consumed by a client.
@@ -684,41 +873,52 @@ follows the state back. If that round trip ever becomes frequent rather than not
 change is the one in `tools/check_docs.py`, not the name of this file.
 
 **An empty registry here never meant the protocol does everything it describes.** `CORE-6`,
-`CORE-7`, `CORE-8`, `CORE-10`, `CORE-11` and now `CORE-12` are each a type and a test in this
-crate, and for several of them the work that makes the field *do* something lives in another
-crate — see "What still does not happen" above, which is the honest list. Those remainders are
+`CORE-7`, `CORE-8`, `CORE-10`, `CORE-11`, `CORE-12` and now `CORE-13` are each a type and a test
+in this crate, and for several of them the work that makes the field *do* something lives in
+another crate — see "What still does not happen" above, which is the honest list. Those remainders are
 filed in the registries of the crates that owe them, not here, because this crate has done its
 part: the field exists, it travels, and a consumer that ignores it is the one in deficit.
 `CORE-12` was the one item of a different kind — a field this crate did **not** have — and it has
 it now, so the distinction has closed rather than been argued away.
 
-**The registry is empty: nothing is outstanding in this crate.** `CORE-12` landed as
-`RigJoint::rest` with the geometry asserted on both profiles over a real socket and a proportion
-fit computed from two descriptions (see "`CORE-12`: the described rig carries its rest geometry").
-What is left of its acceptance criterion is the client half — a fit against a real armature in
-Blender — which is filed as `ADD-2` in [the addon's spec](../../addons/blender/SPEC.md), the
-registry that owes it.
+**The registry is empty: nothing is outstanding in this crate.** `CORE-13` landed as
+`SessionOptions::target: Option<TargetSpec>` with the imported 55-bone Mixamo hierarchy driven by
+a session over a real socket, its joints read back from `DescribeRig`, and the conformance
+refusal still carrying its report (see "`CORE-13`: a session can be handed a whole armature").
+What is left of its acceptance criterion is a **client** that sends one: the Blender addon has no
+armature half and its capability mirror does not know `session_armature`, which is filed in
+[the addon's spec](../../addons/blender/SPEC.md) — the registry that owes it — exactly as
+`CORE-12`'s client half was filed there as `ADD-2` and has since landed.
 
-**The rename back to `README.md` was queued and then did not happen, which is worth recording.**
-`CORE-12` landing emptied this registry, and by the rule above that makes the file a `README.md`
-— the second such crossing in a day, after `ADD-2` filed `CORE-12` against a crate that had just
-become a README. Before the rename was made, `IO-6` landed an armature importer and the seam it
-could not cross turned out to be *this* field: `CORE-13` is now filed, the registry is not empty,
-and the name stands.
+**This file crossed the SPEC/README boundary four times in two days, and the rule changed rather
+than the name.** `CORE-11` emptied the registry and the spec became a `README.md` the same day;
+`ADD-2` filed `CORE-12` and the name followed the state back to `SPEC.md`; `CORE-12` landed;
+`IO-6` filed `CORE-13`; `CORE-13` landed. Each crossing is a repository-wide edit, because every
+inbound link names the file — `tools/check_docs.py` caught all 26 of them one of those times,
+which is what it is for, but catching an edit is not the same as the edit being worth making.
 
-So the churn resolved itself rather than being resolved. That is luck, not a working rule, and
-the lesson is kept here deliberately: the useful question about a crate's documentation is whether
-it describes a working crate, which does not change when one item is filed against it for an
-afternoon. If this boundary is crossed again, the thing to change is the rule in
-`tools/check_docs.py` — let a `README.md` carry a registry, so the name says "documented" rather
-than "nothing outstanding" — and not the name of this file.
+So the transform is now **one-way**, and `tools/check_docs.py` says why in its own docstring: a
+`README.md` may carry a registry, and the name means "this crate has been complete at least
+once" — a fact that cannot be undone — rather than "this crate has nothing outstanding", which
+flips. That is also the more faithful reading of the instruction this convention came from, which
+asked that a fully-implemented spec *become* a README and said nothing about becoming a spec
+again; the back-transform was invented here, and it was the part that did not work.
+
+The registry below therefore stays in this file, empty today, and a future `CORE-14` goes into it
+without renaming anything.
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `CORE-13` | **An imported armature cannot reach a session.** `SessionOptions::target` is a `TargetCharacter` — a *diff* against the Canonical Rig — and `IO-6` has made an armature importable on the other side of that seam: `mocap_rig::Rig::from_armature` builds a rig from a BVH hierarchy and `mocap bake --target` drives one, with 55 of 55 bones driven on a Mixamo-renamed hierarchy. Nothing carries an armature over the socket, so the limit is now this field's rather than the importer's absence, and a character whose differences the diff format cannot express can be baked but not streamed. | A session is handed an armature — by path, or inline — and drives it, asserted over the socket on the same imported hierarchy `mocap-cli` bakes; the conformance refusal still carries its report. Whether a path or an inline armature is itself the open question: a path assumes the daemon shares a filesystem with the client, which no other part of this protocol assumes. | `IO-6` (landed) | P4 |
+| — | Nothing is outstanding in this crate. | — | — | — |
 
 ## Open questions
 None. The three that stood here since the founding are answered in the body above: the wire
 encoding is CBOR (`CORE-2`, "The encoding is CBOR"), latents ride inline within a per-subject cap
 (`CORE-4`, "Latents ride inline, within a budget"), and a frame references a calibration rather
 than carrying one (`CORE-5`, "Calibration is referenced, not embedded").
+
+`CORE-13`'s own question — a path or an inline armature — is answered in the body as **inline**,
+and that answer is flagged where it is made: it is a decision taken **without the owner's
+ruling**, on the argument the row itself gave and on a measurement it did not have (6 709 bytes,
+once per session, against a 10 399-byte frame sent 60 times a second). What would reopen it is a
+bigger measurement, not a preference.

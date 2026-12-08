@@ -32,7 +32,7 @@ All subcommands are declared from the start, so each one lands by filling in a h
 
 **`--target` takes two formats, told apart by extension** (`IO-6`). A `.toml` file is a **rig description**: how the character differs from the Canonical Rig — its name, the bones it does not have, the extra undriven ones it does, its per-group proportions, its bone names and, optionally, an explicit mapping instead of `mocap_retarget::automap`. A `.bvh` file is an **armature**, imported by `mocap_io::bvh::armature` and `mocap_rig::Rig::from_armature`, and the character is whatever the hierarchy says it is; its name is the file stem, since an armature file carries none. Anything else is refused by name, naming both formats, rather than handed to the TOML parser to fail on line 1 with a message about TOML.
 
-The description came first because, until `IO-6`, **nothing in the workspace imported an armature** — `mocap_rig::Rig::from_toml` accepts only the canonical bone list in order — and a diff against the Canonical Rig cannot express a character it has no entry for. It is not superseded: it is the protocol type a client sends over the socket (`CORE-10`), and it is still the only way to say "the Canonical Rig, but shorter arms". What it could not say is "this character".
+The description came first because, until `IO-6`, **nothing in the workspace imported an armature** — `mocap_rig::Rig::from_toml` accepts only the canonical bone list in order — and a diff against the Canonical Rig cannot express a character it has no entry for. It is not superseded: it is one of the two forms a client can send over the socket (`CORE-10`, and `CORE-13` for the armature alongside it), and it is still the only way to say "the Canonical Rig, but shorter arms". What it could not say is "this character".
 
 Neither format gets an easier ride: both end at `mocap_retarget::TargetRig`, so the mapping is `automap`'s and a non-conformant character is refused with the conformance report either way. The described test character is foreign in every way that matters — Mixamo naming, no `upper_chest`, no toes, an extra undriven neck segment, 0.85x arms and 1.15x legs — so the bake exercises the hub rather than the identity case; the imported one is the canonical hierarchy exported to BVH and renamed (Mixamo where Mixamo has a name, `vendor_<canonical>` otherwise), which arrives as 55 bones, all 55 driven, and bakes to a `.glb` carrying *its* bone names. What a BVH hierarchy cannot carry — bone roll, and the tail of a bone whose tail is not its child's head — is measured in [mocap-io](../mocap-io/SPEC.md#armature-import), not here.
 
@@ -69,7 +69,7 @@ sidecar was rejected — a third `--target` artefact with its own schema and its
 which can sit beside the wrong armature or contradict it, and which nothing makes a user write,
 to carry two scalars. The `.toml` description could carry them, but it is
 `mocap_core::protocol::TargetCharacter`, a protocol type a client sends over the socket and
-owned by [mocap-core](../mocap-core/SPEC.md), and on that path there is no file to import: they
+owned by [mocap-core](../mocap-core/README.md), and on that path there is no file to import: they
 would be dead keys on a shared type. Flags are in `--help`, are in the shell history of the run
 that produced the `.glb`, and come back on every bake's report.
 

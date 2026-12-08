@@ -639,7 +639,7 @@ fn world_space_positions_are_unconstrained_in_depth() {
 }
 
 // --------------------------------------------------------------------------------------------
-// The inline latent budget (SPEC.md, "Latents ride inline, within a budget")
+// The inline latent budget (README.md, "Latents ride inline, within a budget")
 // --------------------------------------------------------------------------------------------
 
 fn subject_with_latents(widths: &[usize]) -> Subject {

@@ -1,10 +1,10 @@
 # mocap-daemon
 
-Status: implemented (CPU reference pipeline) · Owner: freya · Last revised: 2026-12-07
+Status: implemented (CPU reference pipeline) · Owner: freya · Last revised: 2026-12-08
 
 One Rust process owning GPU contexts, models and simulation, serving a local socket (Unix domain socket / named pipe, TCP loopback option).
 
-- Protocol: Perception Stream messages ([mocap-core](../mocap-core/SPEC.md)) plus a control API: sessions, config, start/stop capture, recording, take loading, style (`s`, text, camera), retarget and bake requests, shutdown. Handshake exchanges schema versions and capabilities; incompatible majors are refused.
+- Protocol: Perception Stream messages ([mocap-core](../mocap-core/README.md)) plus a control API: sessions, config, start/stop capture, recording, take loading, style (`s`, text, camera), retarget and bake requests, shutdown. Handshake exchanges schema versions and capabilities; incompatible majors are refused.
 - Pipelines run as tasks connected by bounded channels: `capture → extraction → (record) → mapper → retarget → client`. Back-pressure: drop oldest in Live mode, block in Transfer mode.
 - Extraction and the policy may share one wgpu device through a single submission queue owned by the daemon.
 - Client: [Blender addon](../../addons/blender/SPEC.md). Process model details: [architecture](../../docs/architecture.md).
@@ -449,11 +449,13 @@ The target used to be a property of the **daemon**: `SessionOptions` carried no 
 stage factory is an in-process Rust hook rather than protocol, so every session a
 target-configured daemon created drove the same one. It is now a property of the **session**.
 `SessionOptions::target` carries a `TargetCharacter` — mocap-core's diff against the Canonical
-Rig (`CORE-10`), the same description `mocap bake --target` reads from a file — and
-`stages::stages_for` resolves it:
+Rig (`CORE-10`), the same description `mocap bake --target` reads from a file — or, since
+`CORE-13`, a whole armature inline (*A session drives an inline armature* below), and
+`stages::stages_for` resolves either:
 
-1. **the session's own** character, built with `mocap_retarget::target::build` (the builder
-   `CORE-10` moved out of `mocap-cli`, since mocap-core may name no workspace crate);
+1. **the session's own** character, built with `stages::target_rig`: a description goes to
+   `mocap_retarget::target::build` (the builder `CORE-10` moved out of `mocap-cli`, since
+   mocap-core may name no workspace crate), an armature to `stages::armature_target`;
 2. else **the daemon's** factory, which is `DaemonConfig::stages` — the character
    `retarget_onto` installed, if any;
 3. else **`Identity`**, which is what that factory is by default: the Canonical Rig retargeted
@@ -485,23 +487,103 @@ stage adds **no style of its own**, which is still asserted, with the post-proce
 as the baseline. `CLI-3` was therefore right not to use `RetargetStage` — a bake wants the whole
 `Pipeline` — and wrong only in reading the omission as a defect in the stage.
 
+### A session drives an inline armature (`CORE-13`, `DMN-19`)
+
+`SessionOptions::target` now carries either the `CORE-10` diff or a whole `TargetArmature`
+inline, and `stages::target_rig` resolves both into the same `TargetRig`. The armature half is
+`stages::armature_target`, and it is **this crate's join**: `mocap-core` declares the armature's
+shape and may name no workspace crate, so it cannot name a `Rig` — the same split `CORE-8` made
+for `JointGroup` and `CORE-12` for `RestBone`.
+
+**The join is six fields and nothing else.** `mocap_core::protocol::ArmatureBone` →
+`mocap_rig::rig::ArmatureBone`, field for field: `name`, `parent`, `rest_head`, `rest_rotation`,
+`length`, `like`. Nothing is derived on the way through, deliberately — the protocol type carries
+the bone's *frame* rather than its tail precisely so this function never has to invent a roll —
+and nothing is judged here either:
+
+- the **schema** is refused first and refused whole (`armature schema 2 is not supported`), the
+  way `mocap_retarget::target::build` refuses a description's, so an armature this build cannot
+  read is not half-imported;
+- the **structural** refusals are `Rig::from_armature`'s and reach the client as themselves: an
+  empty armature, a second root, a bone before its parent, two bones with one name, a non-finite
+  frame, a bone with no length, a `like` naming a bone the Canonical Rig does not have;
+- the verdict on whether the character can be **driven** is the conformance report's, through
+  `TargetRig::automapped` — which is the same `RetargetError::NotConformant` a description is
+  refused with, so **an imported armature gets no easier a ride than a described one**.
+
+**It is the route `mocap bake --target` already takes, one step in.** The CLI parses a `.bvh`
+with `mocap_io::bvh::armature`, then `Rig::from_armature`, then `TargetRig::automapped`; a
+session starts from an armature that arrived on the wire instead of off a disk the daemon may not
+share, and everything after the parse is the same code. That is why a character that bakes also
+streams, and it is why nothing about the retarget, the post pass or the causality gate changes
+for an imported character — it is a foreign `Rig` like any other.
+
+`stages::session_rig` resolves the armature the same way, so `Command::DescribeRig` with
+`session: Some(..)` answers with the **armature's own** joints, names, groups and rest geometry.
+That matters more here than for a described character: a client that sent an armature named every
+bone itself, and `CORE-11`'s session argument is the only way it can learn the order its poses
+arrive in.
+
+**Advertised and implemented in the same change.** `capability::SESSION_ARMATURE` is in
+`CAPABILITIES`, which is now **12** names, and
+`the_additive_commands_are_advertised_exactly_when_they_are_implemented` holds it to the same
+two-way contract as `describe_rig` and `bake_reduce`. It is the first name there that gates a
+*payload* rather than a command, and the argument is the same one: a daemon predating the form
+cannot decode a `CreateSession` carrying an armature at all — `TargetCharacter` is
+`deny_unknown_fields`, so `source` and `bones` make the whole message `Undecodable` (`DMN-16`) —
+so advertising it unimplemented would make a client send a message nothing reads.
+
+**What is asserted, over a real socket** (`tests/protocol.rs`), on the hierarchy `mocap-cli`
+bakes: a canonical BVH export with every joint Mixamo-renamed (`mixamorig:Hips`, and
+`vendor_<canonical>` for the three Mixamo has no name for), imported with `mocap_io::bvh::armature`
+and handed to the daemon as the protocol type.
+
+- `a_client_can_create_a_session_that_names_an_inline_armature`: the handshake advertises
+  `session_armature` **before** the form is used; all **55** bones arrive; the listing names the
+  character; `DescribeRig` on the session answers 55 joints under the armature's own names, with
+  no `pelvis` anywhere and `CORE-12`'s rest geometry present on every one; and the session's poses
+  carry `skeleton_id = "foreign_rig"` with 55 rotations. Nothing in the test builds a `Rig` or a
+  `TargetRig` — the armature travels as the message.
+- `a_session_naming_a_non_conformant_armature_is_refused_with_the_report`: the left forearm
+  deleted (children reparented, indices renumbered, so the armature is structurally valid and
+  simply undrivable), refused with `not conformant` and `forearm_l` in the message, and no session
+  left behind. **Renaming the bone is not enough to make it missing** — an armature whose forearm
+  is called `unmatchable_segment` still conforms, because `automap` places that chain structurally
+  rather than by spelling — which is worth knowing and is recorded in the test.
+- `an_armature_the_daemon_cannot_build_is_refused_naming_what_is_wrong`: an unread schema, a
+  second root and an empty armature, each refused naming its own fault, each leaving no session.
+- `encoding_cost_of_an_inline_armature_is_recorded`: **6 709 bytes** of CBOR for the armature,
+  **6 800** for the `CreateSession` that carries it — the measurement `CORE-13`'s "inline, not a
+  path" decision rests on, asserted as a byte count because that is a property of the encoding
+  and the fixture alone.
+
+#### What this does not establish
+**No client has sent an armature.** The armature on the wire is assembled by a test from
+`mocap-io`'s BVH importer, which is the same importer `mocap bake --target` uses — so what is
+proved is that the protocol carries a *real imported hierarchy* and that the daemon drives it,
+not that a DCC can hand one over. The Blender addon has no armature client half at all: it sends
+the `CORE-10` diff a proportion fit produces, and its capability mirror does not yet list
+`session_armature`. That is an addon item, not a daemon one.
+
+**The fixture is a renamed canonical skeleton, not a vendor rig.** It is foreign in every way the
+retarget cares about — different names, a frame per bone derived from offsets rather than from a
+rest pose, proportions the importer measured — but it was exported from `Rig::canonical()`, so a
+character with a genuinely different chain count or a deformation layer of its own is still
+unasserted. An imported rig carries **no deformation channels** by construction
+(`Rig::from_armature`), so every canonical channel reads as unsupported for such a session, which
+is not a conformance fault and is also not a tested feature.
+
 ### What this does not establish
-**No real character has ever been driven.** The targets in the tests are the Canonical Rig's own
-bone list at different proportions under a different name — foreign enough that the effector
-re-solve does real work and the identity case is excluded, which is asserted, but not an imported
-armature. `IO-6` has since made one importable — a BVH hierarchy becomes a `Rig` and `mocap
-bake --target` accepts it — but **no imported armature has ever reached a session**: the route is
-the CLI's, and `SessionOptions::target` is still a diff against the Canonical Rig, so there is no
-rigged character from a DCC tool anywhere in *this* evidence, and no engine or DCC has consumed a
-retargeted session (*The streamed feed*'s own disclaimer applies unchanged). The retarget
-profiles are Live versus Transfer *option sets*: that they differ is asserted, that the Live one
-is good enough for a game character is not. And a *session-named* character is the same kind of
-character: a description a client could send today describes a renamed, reproportioned Canonical
-Rig, because `TargetCharacter` is a diff against that rig — and that is now the whole of the
-limit, rather than the absence of an importer: `IO-6` imports a BVH armature and a *bake* drives
-one, but nothing carries an armature over the socket. So "a session can name the character it
-drives" is true, "an imported character has been driven" is true of a bake, and "an imported
-character has been driven *by a session*" is still false.
+**No character from a DCC tool has ever been driven.** The *described* targets in the tests are
+the Canonical Rig's own bone list at different proportions under a different name — foreign enough
+that the effector re-solve does real work and the identity case is excluded, which is asserted.
+Since `CORE-13`/`DMN-19` an **imported** armature reaches a session too, so "an imported character
+has been driven by a session" is now true; what it was imported *from* is a BVH export of
+`Rig::canonical()` with every joint renamed, produced by a test. So there is still no rigged
+character authored in a DCC tool anywhere in this evidence, no client has sent an armature, and
+no engine or DCC has consumed a retargeted session (*The streamed feed*'s own disclaimer applies
+unchanged). The retarget profiles are Live versus Transfer *option sets*: that they differ is
+asserted, that the Live one is good enough for a game character is not.
 
 A session driving a character — however it was named — now gets the post-processing pass as well,
 on the Canonical Rig before the retarget. What it does **not** get is a physically aligned pose
@@ -518,7 +600,7 @@ by `Session` and already keyed by `camera_id`. `camera::CameraTable` is that tab
 staging geometry, rebuilt whole whenever a calibration arrives (`Mapper::set_calibration`, called
 in input order with the frames, so a frame is staged against the cameras known when it arrived).
 This was chosen over widening the protocol because it needs no change to
-[mocap-core](../mocap-core/SPEC.md) at all, and because the session had a client-populated camera
+[mocap-core](../mocap-core/README.md) at all, and because the session had a client-populated camera
 table already; what it does **not** reach is a camera that exists only in the client's scene, which
 is the remainder recorded as `DMN-6` below.
 
@@ -597,8 +679,10 @@ to be each other's inverse here, because this is the crate that depends on both.
 advertised while the command behind it is unimplemented, and an implemented command may not go
 unadvertised, since a correctly written client would never send it — and
 `the_additive_commands_are_advertised_exactly_when_they_are_implemented` holds both. Since
-`ADD-3`, `bake_reduce` is advertised too, and the same test holds it to the same contract —
-*Reduced keys on a bake* below.
+`ADD-3`, `bake_reduce` is advertised too, and since `CORE-13` so is `session_armature` — the
+first of the three to gate a *payload* rather than a command — and the same test holds each of
+them to the same contract (*Reduced keys on a bake* and *A session drives an inline armature*
+below).
 
 **The command names a session (`CORE-11`).** `Command::DescribeRig` carries
 `session: Option<SessionId>`; with `Some`, the skeleton described is that session's own character
@@ -657,11 +741,12 @@ the addon to ask, deleting its mirror of the Canonical Rig's grouping, and asser
 the real `mocap serve` — including the 53-joint toe-less answer reached through the protocol
 rather than simulated; `ADD-9` then made bone matching follow a described rig's joints. What is
 still unconsumed is narrower: the addon's own UI maps bones against the canonical name list, so
-a connected session's rig is not yet what the panel, the applier or the bake writer index by. The character a session can be given is still a renamed, reproportioned Canonical
-Rig, because `SessionOptions::target` carries a diff and nothing carries an armature over the
-socket (`IO-6` imports one, and only the CLI's bake path reads it), so "a client reads back the
-layout of the character it configured" does not mean an imported character has been described to
-a session, let alone driven by one. `a_client_that_supplied_a_character_reads_back_its_joints_and_groups`
+a connected session's rig is not yet what the panel, the applier or the bake writer index by. A
+session can now be given an *imported* armature as well as a diff (`CORE-13`, *A session drives
+an inline armature* above), and such a session describes as the armature's own joints — but the
+armature in that evidence is assembled by a test, so "a client reads back the layout of the
+character it configured" still does not mean a **client** has configured an imported one.
+`a_client_that_supplied_a_character_reads_back_its_joints_and_groups`
 is the assertion, over a real socket, including the 53-joint toe-less case and its rest
 geometry; a daemon-wide character (`DaemonConfig::retarget_onto`) still describes as the
 canonical rig. **A fit has now been computed in Blender as well as over a socket.** The
