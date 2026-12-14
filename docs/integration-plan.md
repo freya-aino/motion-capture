@@ -403,8 +403,10 @@ after P3.
 
 ## Appendix: the full work registry
 
-Every numbered item in the workspace, in component order, so nothing is left unordered. The
-detail and the acceptance criterion are in the owning SPEC's **Missing work** table; the phase
+Every numbered item in the workspace is ordered either here or in **Progress** above,
+and `tools/check_docs.py` enforces that union: an id referenced anywhere in the specs
+and carried by neither table is an error, because it is work nobody ordered. The detail
+and the acceptance criterion are in the owning SPEC's **Missing work** table; the phase
 is this document's.
 
 | Id | Item | Owner | Depends on | Phase |
@@ -414,6 +416,7 @@ is this document's.
 | `CORE-2` | The wire encoding recorded as decided | [`mocap-core`](../crates/mocap-core/README.md) | DEC-7 | P3 |
 | `CORE-4` | Latents inline or in a side channel | [`mocap-core`](../crates/mocap-core/README.md) | — | P3 |
 | `CORE-5` | Calibration in or out of the stream | [`mocap-core`](../crates/mocap-core/README.md) | — | P3 |
+| `CORE-13` | `SessionOptions::target` carries an inline armature as well as a diff | [`mocap-core`](../crates/mocap-core/README.md) | `CORE-12` | P3 |
 | `RIG-2` | `limits::project` | [`mocap-rig`](../crates/mocap-rig/SPEC.md) | DEC-4 | P1 |
 | `RIG-1` | Release gated on the measured pivots | [`mocap-rig`](../crates/mocap-rig/SPEC.md) | DEC-3 | P1 |
 | `RIG-3` | `CanonicalOptions` stops owning contact thresholds | [`mocap-rig`](../crates/mocap-rig/SPEC.md) | `CORE-3` | P1 |
@@ -433,8 +436,6 @@ is this document's.
 | `RL-2` | The rest of the curriculum as clips | [`mocap-rl`](../crates/mocap-rl/SPEC.md) | — | P3 |
 | `RL-6` | `walk` as the training-loop benchmark | [`mocap-rl`](../crates/mocap-rl/SPEC.md) | `RL-2` | P3 |
 | `RL-4` | The two modes configured | [`mocap-rl`](../crates/mocap-rl/SPEC.md) | — | P3 |
-| `NN-1` | The motion prior and its reward term | [`mocap-rl`](../crates/mocap-rl/SPEC.md) | `NN-1` | P3 |
-
 | `RL-5` | The learned motion-prior reward term | [`mocap-rl`](../crates/mocap-rl/SPEC.md) | `NN-1` | P3 |
 | `RL-12` | **A crawl can be placed but not *stated*: two of `CONTACT_BONES`' nine slots name the wrong link.** The generator was never the blocker — that premise was measured and falsified. `WholeBody` already takes four simultaneous targets and reaches all four to 1.7e-7 m with 6e-8 m of penetration. What fails is the layout: a capsule's contact spheres sit at its bone's head *and tail*, so a kneeling leg rests on the **thigh's distal** sphere (r = 0.09038955) while `shin_l/r` is the only knee slot, leaving it 0.03398815 m up — and a hand rests on `middle_3_l`, not on the `hand_l` palm, which sits 0.080141 m up. Fixing it is a slot change that bumps `OBS_SCHEMA` 2 → 3 and **invalidates every checkpoint**, so it is a decision, not a passing correction | [`mocap-rl`](../crates/mocap-rl/SPEC.md) | a decision on the contact slots | P4 |
 | `RL-3` | Perturbation training | [`mocap-rl`](../crates/mocap-rl/SPEC.md) | solver | P4 |
@@ -453,6 +454,7 @@ is this document's.
 | `NN-2` | A device smoke test that distinguishes causes | [`mocap-nn`](../crates/mocap-nn/README.md) | — | P3 |
 | `BURN-1` | `export_weights() -> FoldedWeights` | [`mocap-burn`](../crates/mocap-burn/SPEC.md) | — | P3 |
 | `BURN-2` | Distillation losses | [`mocap-burn`](../crates/mocap-burn/SPEC.md) | — | P3 |
+| `BURN-8` | Wire `BURN-1`'s calibration pass into `mocap export`, so an int8 artefact is not weight-only | [`mocap-burn`](../crates/mocap-burn/SPEC.md) | `BURN-1` | P3 |
 | `BURN-7` | A real int8 kernel: accumulation precision, and the speed and VRAM a Live tier gains | [`mocap-burn`](../crates/mocap-burn/SPEC.md) | GPU | P4 |
 | `BURN-4` | ViT support | [`mocap-burn`](../crates/mocap-burn/SPEC.md) | GPU (for measurement) | P4 |
 | `BURN-3` | Golden-tensor parity against PyTorch | [`mocap-burn`](../crates/mocap-burn/SPEC.md) | PyTorch env | P4 |
@@ -484,26 +486,24 @@ is this document's.
 | `DMN-2` | `RefusalKind` populated | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `CORE-1` | P3 |
 | `DMN-1` | A `GpuProbe` seam | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | — | P3 |
 | `DMN-5` | Budget enforcement tested against pressure | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `DMN-1` | P3 |
-
-
 | `CORE-6` | `protocol::Style` gains optional camera geometry (a named camera cannot describe a Blender scene camera) | [`mocap-core`](../crates/mocap-core/README.md) | `DMN-6` | P3 |
 | `IO-5` | `clip_glb` binds the placeholder through the canonical table, stale for a target rig | [`mocap-io`](../crates/mocap-io/SPEC.md) | `CLI-3` | P3 |
 | `RET-8` | `conformance` ignores the rig's new channel-support verdict; plus a stale 5.2.3 claim | [`mocap-retarget`](../crates/mocap-retarget/SPEC.md) | `RIG-4` | P3 |
 | `RET-9` | The `angle_to` noise floor is misstated as 7e-4; measured, a true 1e-4 reads exactly 0 | [`mocap-retarget`](../crates/mocap-retarget/SPEC.md) | `CORE-7` | P3 |
 | `CORE-7` | A bake cannot ask for reduced keys (`Curve`/`ReduceOptions` must move here) | [`mocap-core`](../crates/mocap-core/README.md) | `ADD-3` | P3 |
 | `CORE-8` | Nothing describes the session's rig, so clients mirror the joint grouping | [`mocap-core`](../crates/mocap-core/README.md) | `ADD-3` | P3 |
-
 | `STY-6` | Two camera seams, one dead (`StyleParams::camera` is read by nobody) | [`mocap-style`](../crates/mocap-style/SPEC.md) | `DMN-6` | P3 |
 | `DMN-8` | No session can retarget onto a character; `RetargetStage` is in no shipped factory | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `DMN-7` | P3 |
 | `DMN-14` | Nothing reads `Style::view`, so a client sending camera geometry is still abstained on | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `CORE-6`, `STY-6` | P3 |
 | `DMN-15` | The IK re-apply is reachable per session but **off by default**: the measurements support shipping it and what is unsettled is which machine a Live verdict is about | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `DEC-11` | P3 |
 | `DMN-12` | Resolve a session-supplied target character; refusal carries the conformance report | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `CORE-10` | P3 |
 | `DMN-13` | Answer `DescribeRig` from the session rig and advertise the capability | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `CORE-8` | P3 |
+| `DMN-19` | A session drives an inline armature; the daemon advertises it in the handshake | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | `CORE-13` | P3 |
 | `RET-10` | Call `Rig::reindex` in `target::build` and delete the stale-index workarounds it made unnecessary | [`mocap-retarget`](../crates/mocap-retarget/SPEC.md) | `RIG-9` | P3 |
-
 | `CLI-4` | A timing race in `record`'s own test (23 of 24 frames under load) | [`mocap-cli`](../crates/mocap-cli/SPEC.md) | — | P3 |
 | `CLI-5` | **There is no daemon binary**: no `serve` subcommand, so nothing starts a daemon a client can connect to | [`mocap-cli`](../crates/mocap-cli/SPEC.md) | `ADD-5` | P3 |
 | `CLI-7` | No clean way to stop a daemon: nothing sends `Shutdown` and SIGTERM is unhandled — **needs a dependency decision** | [`mocap-cli`](../crates/mocap-cli/SPEC.md) | `CLI-5` | P3 |
+| `CLI-11` | `--target` reads a glTF `.glb` skin as well as a `.bvh` hierarchy and the TOML diff | [`mocap-cli`](../crates/mocap-cli/SPEC.md) | `IO-7` | P4 |
 | `ADD-10` | The addon's UI maps bones against the canonical name list, so a connected session's own rig is not what the panel, the applier or the bake writer index by | [blender addon](../addons/blender/SPEC.md) | `ADD-6` | P4 |
 | `PHY-8` | Action parameterisation: `normalise`/`denormalise` non-injective at the shoulders (D4's surviving half) | [`mocap-physics`](../crates/mocap-physics/SPEC.md) | `RIG-2` | P3 |
 | `DMN-3` | The process model and runtime decided | [`mocap-daemon`](../crates/mocap-daemon/SPEC.md) | DEC-9 | P3 |

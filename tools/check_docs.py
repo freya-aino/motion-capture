@@ -37,6 +37,131 @@ def markdown_files():
             yield p
 
 
+ITEM = re.compile(
+    r"`((?:CORE|RIG|PHY|RL|STY|RET|NN|BURN|VIS|DATA|TRAIN|IO|DMN|CLI|ADD)-\d+)`"
+)
+PLAN = "docs/integration-plan.md"
+#: Ids a spec names deliberately without them being open work: a renamed or absorbed item
+#: discussed in the past tense, or a placeholder for an id that does not exist yet. Each needs
+#: a reason, because the point of the check is that an unordered id is work nobody ordered.
+EXEMPT = {
+    "PHY-7": "absorbed: its finding closed inside mocap-physics' SPEC, the row retired with it",
+    "CORE-14": "a placeholder for a future id, named by mocap-core's README to say the registry "
+    "stays in that file",
+}
+
+
+def spec_files():
+    """Every document that can carry a work-item id."""
+    yield from sorted(ROOT.glob("docs/*.md"))
+    yield from sorted(ROOT.glob("docs/research/*.md"))
+    yield from sorted(ROOT.glob("crates/*/SPEC.md"))
+    yield from sorted(ROOT.glob("crates/*/README.md"))
+    yield ROOT / "addons" / "blender" / "SPEC.md"
+
+
+def plan_section(lines, heading):
+    """The rows of one `##` section of the integration plan, as first-cell id sets."""
+    start = next(i for i, l in enumerate(lines) if l.startswith(heading))
+    ids, duplicated = [], []
+    for l in lines[start + 1 :]:
+        if l.startswith("## ") and not l.startswith(heading):
+            break
+        if l.startswith("|"):
+            for found in ITEM.findall(l.split("|")[1]):
+                if found in ids:
+                    duplicated.append(found)
+                ids.append(found)
+    return ids, duplicated
+
+
+def registry_rows(doc):
+    """The ids filed in a component's own **Missing work** table."""
+    lines = doc.read_text().splitlines()
+    try:
+        start = next(i for i, l in enumerate(lines) if l.strip() == "## Missing work")
+    except StopIteration:
+        return set()
+    out = set()
+    for l in lines[start + 1 :]:
+        if l.startswith("## "):
+            break
+        if l.startswith("|"):
+            out |= set(ITEM.findall(l.split("|")[1]))
+    return out
+
+
+def check_registry(errors):
+    """The work registry is the ordering spine: every id is ordered, once, by one owner.
+
+    Three ways it goes wrong, all of them seen in this repo. An id is **ordered** if the plan
+    carries it in its appendix (outstanding) or in Progress (landed); referenced and ordered
+    nowhere means work nobody planned -- `BURN-8` sat in open-questions' prose alone. An id
+    **twice in the appendix** has two owners and two acceptance criteria, which the plan's own
+    "one id, one owner" rule forbids -- a copy of `RL-5` was filed under `NN-1`, depending on
+    itself. And an id **filed in a crate's registry but absent from the appendix** is work with
+    a criterion but no phase, so nothing says when it happens.
+    """
+    lines = (ROOT / PLAN).read_text().splitlines()
+    appendix, duplicated = plan_section(lines, "## Appendix")
+    progress, _ = plan_section(lines, "## Progress")
+    for dup in sorted(set(duplicated)):
+        errors.append(f"{PLAN}: {dup} appears twice in the appendix; one id, one owner")
+    ordered = set(appendix) | set(progress)
+    referenced = {}
+    for doc in spec_files():
+        if not doc.exists():
+            continue
+        for found in ITEM.findall(doc.read_text()):
+            referenced.setdefault(found, doc.relative_to(ROOT).as_posix())
+    for found, where in sorted(referenced.items()):
+        if found not in ordered and found not in EXEMPT:
+            errors.append(
+                f"{where}: {found} is referenced but ordered nowhere -- file it in "
+                f"{PLAN}'s appendix (outstanding) or Progress (landed), or exempt it with a reason"
+            )
+    for crate in sorted((ROOT / "crates").iterdir()):
+        if not crate.is_dir():
+            continue
+        for doc in (crate / "SPEC.md", crate / "README.md"):
+            if not doc.exists():
+                continue
+            for found in sorted(registry_rows(doc) - set(appendix)):
+                errors.append(
+                    f"{doc.relative_to(ROOT)}: {found} is filed as missing work but is not in "
+                    f"{PLAN}'s appendix, so nothing orders it"
+                )
+
+
+#: A crate named in the first cell of a markdown table row, either bare or as a link.
+TABLE_CRATE = re.compile(r"^\|\s*(?:\[)?`?(mocap-[a-z]+)`?(?:\])?[^|]*\|")
+
+
+def check_crate_tables(errors):
+    """Every crate appears in the two tables that are supposed to enumerate all of them.
+
+    architecture.md's table is where each crate's permitted dependencies are declared and
+    docs/README.md's index is how a reader finds its spec, so a crate missing from either is
+    invisible exactly where it matters. `mocap-burn` was absent from the first.
+
+    This reads table **rows**, not the whole file. A document-wide substring test passes with
+    the row deleted, because these documents also name their crates in prose -- which is how
+    the first version of this check sat green against a tree with the row removed by hand.
+    """
+    for rel, what in (
+        ("docs/architecture.md", "the crate table"),
+        ("docs/README.md", "the component index"),
+    ):
+        rows = set()
+        for line in (ROOT / rel).read_text().splitlines():
+            found = TABLE_CRATE.match(line)
+            if found:
+                rows.add(found.group(1))
+        for crate in sorted((ROOT / "crates").iterdir()):
+            if crate.is_dir() and crate.name not in rows:
+                errors.append(f"{rel}: {crate.name} is missing from {what}")
+
+
 def main() -> int:
     errors = []
     for crate in sorted((ROOT / "crates").iterdir()):
@@ -73,6 +198,8 @@ def main() -> int:
         )
         if needs_header and not REQUIRED_FRONT.search(text):
             errors.append(f"{rel}: missing 'Status · Owner · Last revised' header")
+    check_registry(errors)
+    check_crate_tables(errors)
     for e in errors:
         print("ERROR:", e, file=sys.stderr)
     if not errors:
