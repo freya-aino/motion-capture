@@ -8,6 +8,19 @@ A great deal of this workspace is implemented, tested and **not validated agains
 - Every spec (docs, and a crate's `SPEC.md` or `README.md`) starts with a header block: `Status` (draft / agreed / implemented), `Owner`, `Last revised`.
 - Every spec ends with an **Open questions** section. Resolved questions move into the body; unresolved ones are mirrored in [open-questions.md](open-questions.md).
 - Keywords MUST / SHOULD / MAY are used loosely, MUST marks things other specs depend on.
+- A claim about the code can be **tagged so it cannot go stale quietly**, and
+  `tools/check_docs.py` checks the tag against the source:
+  `<!-- absent: <crate>::<Symbol> -->` says a symbol does not exist and fails when it
+  appears; `<!-- pinned-by: <test> -->` says a test asserts the sentence and fails when that
+  test is renamed or deleted. (Written with metavariables on purpose: a real tag here would
+  be a real claim, and this file is describing the form, not asserting anything.) Both are opt-in, and they go on claims that have
+  already gone stale once — four rows here described landed work as missing, each contradicted
+  by a test sitting in the repo. Checking *every* identifier a spec cites was measured and
+  rejected: 172 of 462 resolve to no definition and almost none are stale, being bone names,
+  serde fields, dataset keys and Blender's own API.
+- Wording the workspace has measured and withdrawn is listed in [retracted](retracted.md) as
+  patterns, so a retraction cannot be half-applied; quoting or striking one through is how you
+  cite it without re-asserting it.
 
 ## Index
 Cross-cutting documents live here; each component documents itself next to its code, in

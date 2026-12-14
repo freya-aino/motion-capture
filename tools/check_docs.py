@@ -241,6 +241,70 @@ def check_retracted(errors):
                     break
 
 
+#: `<!-- absent: mocap-physics::RapierBackend -->` -- the claim is that this symbol does not
+#: exist, so the check fails when it starts to.
+ABSENT = re.compile(r"<!--\s*absent:\s*(mocap-[a-z]+)::([A-Za-z_][A-Za-z0-9_]*)\s*-->")
+#: `<!-- pinned-by: some_test_name -->` -- the claim is asserted by that test, so the check
+#: fails when the test is renamed or deleted and the citation stops meaning anything.
+PINNED = re.compile(r"<!--\s*pinned-by:\s*([A-Za-z_][A-Za-z0-9_]*)\s*-->")
+#: What counts as defining a symbol in Rust.
+RUST_DEF = r"\b(?:fn|struct|enum|trait|type|const|static|mod|union)\s+{}\b"
+
+
+def check_claims(errors):
+    """Tagged claims about the code, checked against the code.
+
+    Two tags, both opt-in, because **blanket citation-checking was measured and rejected**:
+    of 462 snake_case identifiers the specs cite, 172 resolve to no definition, and almost
+    none of those are stale. They are bone names (`foot_l`, `upper_chest`), serde field names
+    (`value_coef`, `max_buffer_size`), dataset annotation keys (`joints_vis`) and Blender's own
+    API (`matrix_local`). A check needing 172 exemptions is an exemption list with a check
+    attached, so instead a spec opts a claim in:
+
+    * `<!-- absent: <crate>::<Symbol> -->` beside a claim that something is unwritten. The
+      check fails when the symbol appears, because that is when the claim stops being true.
+      `export_weights() -> FoldedWeights` was documented as unwritten for as long as it took
+      someone to read the trainer.
+    * `<!-- pinned-by: <test> -->` beside a claim a test asserts. The check fails when the
+      test is gone, so a renamed test cannot leave the sentence it justified standing alone.
+      `export --mode live exits 3 by design` outlived the test that made it true.
+
+    Tags go on the rows that have already gone stale once, not on everything. A spec may
+    discuss a renamed test in the past tense -- four do -- and that stays prose, untagged.
+    """
+    defined = {}
+    for crate in sorted((ROOT / "crates").iterdir()):
+        if crate.is_dir():
+            defined[crate.name] = "\n".join(
+                f.read_text(errors="ignore") for f in sorted(crate.rglob("*.rs"))
+            )
+    tests = set()
+    for f in sorted(ROOT.glob("crates/*/**/*.rs")):
+        tests |= set(re.findall(r"#\[(?:tokio::)?test\]\s*(?:#\[[^\]]*\]\s*)*(?:async\s+)?fn\s+([a-z0-9_]+)", f.read_text(errors="ignore")))
+    for f in sorted(ROOT.glob("addons/blender/**/*.py")):
+        tests |= set(re.findall(r"^\s*def (test_[A-Za-z0-9_]+)", f.read_text(errors="ignore"), re.M))
+
+    for spec in spec_files():
+        if not spec.exists():
+            continue
+        rel = spec.relative_to(ROOT).as_posix()
+        for line_no, line in enumerate(spec.read_text().splitlines(), 1):
+            for crate, symbol in ABSENT.findall(line):
+                if crate not in defined:
+                    errors.append(f"{rel}:{line_no}: absent: names {crate}, which is not a crate")
+                elif re.search(RUST_DEF.format(re.escape(symbol)), defined[crate]):
+                    errors.append(
+                        f"{rel}:{line_no}: this claims {crate}::{symbol} does not exist, and it "
+                        f"now does -- the claim of absence is stale"
+                    )
+            for test in PINNED.findall(line):
+                if test not in tests:
+                    errors.append(
+                        f"{rel}:{line_no}: pinned-by names {test}, which is not a test -- "
+                        f"renamed or deleted, so the claim it justified is unsupported"
+                    )
+
+
 def main() -> int:
     errors = []
     for crate in sorted((ROOT / "crates").iterdir()):
@@ -280,6 +344,7 @@ def main() -> int:
     check_registry(errors)
     check_crate_tables(errors)
     check_retracted(errors)
+    check_claims(errors)
     for e in errors:
         print("ERROR:", e, file=sys.stderr)
     if not errors:
