@@ -273,8 +273,8 @@ constructs. Intel integrated graphics, with a render node (`/dev/dri/renderD128`
 manifests and driver libraries present under `/run/opengl-driver`, but neither loader installed —
 no `libvulkan.so.1` and no `libEGL.so.1` — so neither of the two APIs the build can try finds
 anything to enumerate. This is a more precise statement than the inherited one
-([mocap-burn](../mocap-burn/SPEC.md) says "no Vulkan ICD installed"): the ICDs are here, the
-loader that would find them is not.
+("no Vulkan ICD installed", which the specs carried until this crate measured it): the ICDs
+are here, the loader that would find them is not.
 
 ```
 $ cargo run -p mocap-nn --example gpu_smoke --features wgpu

@@ -32,14 +32,15 @@ say per milestone which exit criteria are met and which are not, and why. Per-co
 counts and blockers are in [status](status.md).
 
 Three blockers account for nearly every unmet criterion: **no datasets** (pending in S3; `mocap-data` has an
-`S3Store` whose transport and request signing are unimplemented seams, `DATA-6`), **no usable GPU** (Intel integrated graphics with no Vulkan
-ICD, so `wgpu` cannot be instantiated at all) and **no dynamics solver** (the Rapier backend is
+`S3Store` whose transport and request signing are unimplemented seams, `DATA-6`), **no usable GPU** (the Vulkan *loader* is missing — `libvulkan.so.1` absent, and
+`libEGL.so.1` too; the Intel ICD manifests and Mesa libs *are* present, so `NN-2` measured 0
+adapters and `wgpu` cannot be instantiated at all) and **no dynamics solver** (the Rapier backend is
 unwritten, `PHY-4`; `rapier3d` itself resolves, so this one waits on a dependency go-ahead rather
 than on the network).
 
 ### M0 — done
 Workspace, `legacy/`, crate skeletons, config system, and CI running fmt, clippy, tests,
-`tools/check_deps.py` and `tools/check_docs.py`. `cargo test` is green on CPU and the
+`tools/check_deps.py`, `tools/check_docs.py` and the addon's suite (`addons/blender/tests/run_tests.py`). `cargo test` is green on CPU and the
 dependency rule — including the Burn seam — is enforced. Both exit criteria met.
 
 ### M1 🟡 — the framework work is done, the gates are not

@@ -27,6 +27,7 @@ The design lives in **[docs/](docs/README.md)** (cross-cutting) and the spec nex
 cargo test --workspace
 python3 tools/check_deps.py
 python3 tools/check_docs.py
+python3 addons/blender/tests/run_tests.py
 cargo run -p mocap-cli -- check-config config/example.toml
 ```
 

@@ -149,7 +149,7 @@ Refusals asserted by name: a cache built with one set of backbone weights, or on
 
 ## Blocked
 - **Real training runs**: no datasets locally. They are pending in S3, and while `mocap-data` now has an `S3Store`, it has never spoken to a bucket — its transport and its request signing are unimplemented seams (`DATA-6`). Every loop here is therefore exercised against deterministic stub backends only.
-- **Anything needing a GPU**: the development machine has Intel integrated graphics with no Vulkan ICD, so the `wgpu` path is unrun (`mocap-burn`'s M1 performance gate with it).
+- **Anything needing a GPU**: the development machine has Intel integrated graphics and no Vulkan *loader* (`libvulkan.so.1` absent; the ICD manifests are present, `NN-2`), so the `wgpu` path is unrun (`mocap-burn`'s M1 performance gate with it).
 - **The OpenPose / OpenSeeFace annotation port**: needs external programs.
 
 ## Missing work

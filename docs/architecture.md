@@ -28,7 +28,7 @@ addons/blender/  addon spec + mocap_blender package (pure Python)
 config/ tools/   example configs; dependency and docs checks, weight export
 legacy/          Python prototype (reference only)
 ```
-CI runs fmt, clippy, tests, `tools/check_deps.py` (separation rule) and `tools/check_docs.py` (every crate has a spec, every link resolves).
+CI runs fmt, clippy, tests, `tools/check_deps.py` (separation rule), `tools/check_docs.py` (every crate has a spec, every link resolves) and the addon's own suite (`addons/blender/tests/run_tests.py`; no Blender on the runner, so the Blender-gated sessions skip with an explained reason).
 
 ## Cargo workspace
 The Python prototype now lives in `legacy/` (reference only) and the workspace is at the repo root. What is actually implemented in each crate, and what blocks it: [status](status.md).
@@ -41,11 +41,12 @@ The Python prototype now lives in `legacy/` (reference only) and the workspace i
 | `mocap-vision` | Architecture configs/validation and constant tables; multi-camera fusion (`VIS-1`) | core, data, io, **rig** (the fusion skeleton solve routes through the Canonical Rig's own IK rather than a second implementation; `rig` is neutral, so the rule holds) |
 | `mocap-train` | Framework-free training: the `TrainBackend` seam, loops, schedules, checkpoints, the loss oracle, metrics, distillation and the Live gap. Readers and augmentation are `mocap-data`'s; SAM is `mocap-nn`'s | core, data, io, vision |
 | `mocap-rig` | **Canonical Rig**: reference humanoid skeleton (55 bones, five-digit hands), FK, IK setup and solvers, rig description format. Neutral: usable by both sides | core |
-| `mocap-physics` | Physical Body definition, `PhysicsBackend` trait, kinematic backend, Rapier backend (declared, unfetchable), later GPU sim | core, rig |
+| `mocap-physics` | Physical Body definition, `PhysicsBackend` trait, kinematic backend, Rapier backend (declared and unwritten — `rapier3d` resolves; `PHY-4`), later GPU sim | core, rig |
 | `mocap-rl` | Environments, PPO, policy networks, reward terms, training harness | core, data, rig, physics, style, nn |
 | `mocap-style` | Style temperature, motion-intent transforms, text conditioning | core, rig |
 | `mocap-retarget` | Retargeting engine (retarget-in/out, rig mapping), animation post-processing, deformation channels (squash/stretch), export | core, rig, physics |
 | `mocap-nn` | Tensor-framework seam: Burn devices, conversions, generic blocks, SAM and optimisation, MLP/actor-critic, PPO, running normalisation, checkpoint framing | core, data |
+| `mocap-burn` | Extraction models on the Burn seam: blocks, `PyramidTransformer`, heads, `YoloBackbone`, `ConvNextV2`, the IoU family, `BurnTrainer`, weight folding | core, data, vision, train, nn |
 | `mocap-daemon` | Process hosting both systems, protocol server | all of the above |
 | `mocap-cli` | Developer CLI: train, evaluate, record, replay, export | all |
 

@@ -14,3 +14,6 @@ jobs:
       - run: cargo test --workspace
       - run: python3 tools/check_deps.py
       - run: python3 tools/check_docs.py
+      # The addon's own suite. No Blender on the runner, so the five Blender-gated
+      # sessions skip with an explained reason; everything else runs.
+      - run: python3 addons/blender/tests/run_tests.py

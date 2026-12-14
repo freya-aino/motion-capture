@@ -1,6 +1,6 @@
 # 10 Component Status
 
-Status: draft · Owner: freya · Last revised: 2026-12-06
+Status: draft · Owner: freya · Last revised: 2026-12-08
 
 Per-component state of the workspace, with the test count each component carries and what
 blocks it from going further. It is deliberately separate from [roadmap](roadmap.md): the
@@ -25,28 +25,29 @@ crate, summed over a crate's test binaries, CPU only, default features).
 | `mocap-rig` | 126 | Implemented. 55 deform + 27 system bones, FK, limits, analytic and whole-body IK, canonical solve. | Three defects in [open-questions](open-questions.md): the foot-lock release gate, `limits::compose`/`decompose` outside the π-ball, and the Transfer/Live contact-threshold disagreement. No real motion has been solved through it. |
 | `mocap-physics` | 97 | Implemented. Body description as data, `PhysicsBackend` trait, kinematic backend, metrics. | The Rapier backend is unwritten (`PHY-4`), so there is **no dynamics solver**: no articulated-body inertia, no constraint solve, no solved contact forces. `PHY-1` fixed the grounding (the foot and toe **boxes** — not a capsule radius, as D1 said) and `PHY-3` added the self-penetration metric; `PHY-2` then measured D2 to be a **rig-limits** question (hip adduction is a free-leg range), carried by `RIG-8`. |
 | `mocap-rl` | 157 | Implemented, unvalidated. Observation/action layouts, reward, episodes, `TrackingEnv`, PPO, checkpoints, evaluation harness. | No mocap corpus and no GPU, so no trained policy. No dynamics backend, so `fall_rate` is structurally unreachable and no number here is a dynamics result. Noise profiles are read in radians against a metres-valued format. |
-| `mocap-style` | 64 | Implemented (procedural layer in full), unvalidated. Eight operators, `s = 0` identity asserted bitwise over every subset of the stack. | The learned style module needs stylised clips; the text encoder is undecided; camera-referenced staging needs a silhouette metric; plausibility-vs-`s` needs a trained policy. |
-| `mocap-retarget` | 155 | Implemented (deterministic path in full), unvalidated. Conformance, auto-mapping, stages 1–6, post-processing, keyframe reduction, layer separation. | Retarget-**in** from a foreign skeleton is not written. The learned residual needs licences, paired data and meshes. Stage 6 can only assert penetration is non-increasing, because a legal canonical pose is not penetration-free. |
+| `mocap-style` | 64 | Implemented (procedural layer in full), unvalidated. Nine operators, `s = 0` identity asserted bitwise over every subset of the stack. | The learned style module needs stylised clips; the text encoder is undecided; camera-referenced staging needs a silhouette metric; plausibility-vs-`s` needs a trained policy. |
+| `mocap-retarget` | 155 | Implemented (deterministic path in full), unvalidated. Conformance, auto-mapping, stages 1–6, post-processing, keyframe reduction, layer separation. | Retarget-**in** landed (`RET-1`, `incoming.rs`), but **no real foreign skeleton has been through it** — every source in its tests is `fixture::foreign` or another clone of `Rig::canonical()`. The learned residual needs licences, paired data and meshes. Stage 6 can only assert penetration is non-increasing, because a legal canonical pose is not penetration-free. |
 | `mocap-nn` | 85 | Implemented; **documented as [README](../crates/mocap-nn/README.md), its registry empty**. Device seam, conversions, generic blocks, SAM, MLP/ActorCritic, PPO, running norm, checkpoint framing, the `Vqvae` motion prior and its trainer, distillation, int8 activation site hooks (`quant::act`). | Nothing is filed against this crate. `wgpu` unrun (the Vulkan **loader** is missing (`libvulkan.so.1` absent, and `libEGL.so.1` too, so the GL path fails identically) — the Intel ICD manifests and Mesa driver libs *are* present and a render node exists, so the earlier "no Vulkan ICD" wording was wrong; measured by `NN-2`'s smoke check, which reports 0 adapters over `Backends(VULKAN | GL)`). |
-| `mocap-burn` | 86 | Implemented on CPU (`flex`). Blocks, `PyramidTransformer`, heads, `YoloBackbone`, `ConvNextV2`, IoU family, SAM, `BurnTrainer`. | No GPU: the M1 throughput gate, cross-backend numeric agreement, the VRAM report and the deformable-attention spike have no CPU stand-in. No PyTorch environment and no network, so golden-tensor parity skips. `export_weights() -> FoldedWeights` is unwritten, which blocks Live export. |
+| `mocap-burn` | 86 | Implemented on CPU (`flex`). Blocks, `PyramidTransformer`, heads, `YoloBackbone`, `ConvNextV2`, IoU family, SAM, `BurnTrainer`. | No GPU: the M1 throughput gate, cross-backend numeric agreement, the VRAM report and the deformable-attention spike have no CPU stand-in. No PyTorch environment and no network, so golden-tensor parity skips. `export_weights() -> FoldedWeights` **landed** (`BURN-1`) and no longer blocks Live export; what is unwritten is wiring the calibration pass into `mocap export`, so the int8 artefact is weight-only (`BURN-8`). |
 | `mocap-data` | 187 | Implemented against fixtures. `ObjectStore` with a conformance suite, seven dataset readers, prefetch loader, splits, feature cache. | **No reader is validated against real data** — no corpus is present and none can be downloaded. `S3Store` needs the service's endpoint and credentials. HAKE, FreiHAND and COFW readers need a real annotation file to write against. `DATA-3` has since landed seven augmentations and keypoints through preprocessing (the flip permutes indices via `mocap_core::flip`, not just the coordinates); `DATA-7` is what remains (keypoints through `Batch`). |
 | `mocap-train` | 125 | Implemented against stub backends. `TrainBackend` seam, `fit`, schedules, checkpoints, loss oracle, metrics log, distillation loop, Live gap, feature-cache rules, export envelope. | No datasets, no GPU: every loop is exercised against deterministic stubs. The Live gap covers detection boxes only, the one head that exists. |
 | `mocap-vision` | 182 | Declarative layer only. Stage/cascade configs with eager shape validation, output contracts, SMPL-X map, quality ladder, noise-profile format. | Framework-free by mandate, so no model lives here. The Live backbone bake-off needs a GPU; dataset metrics and measured noise statistics need corpora; SMPL-X use needs a licence answer. |
 | `mocap-io` | 46 | Implemented. Take container with a truncation and corruption sweep, BVH import, glTF `.glb` export validated against headless Blender 5.2. | The container has no checksum (~6 % of single-byte flips decode to a well-formed frame). The exported `.glb` declares an unreferenced skin. No FBX writer; no engine importer tested. |
 | `mocap-daemon` | 208 | Implemented. Transports, sessions, jobs, back-pressure, budget governor, quality ladder, causality harness, style and retarget stages. | `DMN-1`/`DMN-5` have since asserted the probe contract (`None` is unmeasured, never zero) and driven the governor over a scripted load profile; a **real** probe still needs a device API, so Live enforcement remains untested against hardware. Refusals carry a machine-readable `RefusalKind` beside the free-text reason (`CORE-1`), including `Undecodable` for a message the daemon cannot decode — which it now answers and skips rather than dropping the connection (`DMN-16`). Process model and async-runtime choices still open. |
-| `mocap-cli` | 118 | Implemented. `check-config`, `train`, `eval`, `export`, `record`, `replay`, `bench`. | `export --mode live` exits 3 by design until `mocap-burn` can fold weights. `bench` reports GPU/VRAM as *not measured*, so a Live verdict is **undecided**, not a pass, and will stay so until a reference machine exists. |
+| `mocap-cli` | 118 | Implemented. `check-config`, `train`, `eval`, `export`, `serve`, `record`, `replay`, `bake`, `rollout`, `bench`, `gate`. | `export --mode live` is no longer refused up front — folding landed (`BURN-1`) — and the exit-3 path now survives only for an artefact nothing could fold. `bench` reports GPU/VRAM as *not measured*, so a Live verdict is **undecided**, not a pass, and will stay so until a reference machine exists. |
 
 Workspace total: **1876** Rust tests (1176 when the integration plan was written), all passing,
-three ignored. Verified by a full `cargo test --workspace --no-fail-fast` run on 2026-12-07, exit 0,
+three ignored. Verified by a full `cargo test --workspace --no-fail-fast` run on 2026-12-08, exit 0,
 alongside **433** Python tests for the Blender addon (`python3 addons/blender/tests/run_tests.py`,
 6 skipped — all six are the meta-tests that assert a skip is explained, so everything else ran).
 That Python suite now costs 114 s, up from 34 s, and the increase is almost entirely real work
 rather than overhead: about 45 s is `ADD-3`'s end-to-end bake of a 70-frame take, and ~14 s is
 `ADD-1`'s real daemon inside Blender. The daemon solves a whole take before sending a frame, at
 ~0.9 s a frame, which is why `ADD-1`'s take is twelve frames: the reduction ratio is 34.5% at
-twelve against 34.1% at seventy-one, so the full clip is baked where no Blender is paid for. Per-crate counts in the table above are that run's own figures, attributed by package,
-and two of them were cross-checked against a separate `cargo test -p <crate>`: `mocap-core` 232 and
-`mocap-daemon` 195 agree.
+twelve against 34.1% at seventy, so the full clip is baked where no Blender is paid for. Per-crate counts in the table above are that run's own figures, attributed by package,
+and two of them were cross-checked against a separate `cargo test -p <crate>`: `mocap-core` 240 and
+`mocap-daemon` 208 agree. The counts are **passing** tests, which is why a `#[test]` tally runs
+higher where a crate has ignored tests: `mocap-daemon` carries 208 passing plus 2 ignored.
 
 ## What comes next per component
 
@@ -73,13 +74,49 @@ One item each: the next thing to build, by the ordering in the [integration plan
 
 ## Blender addon
 
-`python3 addons/blender/tests/run_tests.py` — **144** tests, 1 skipped.
+`python3 addons/blender/tests/run_tests.py` — **433** tests, 6 skipped. The six skips are the
+meta-tests that assert a skip is explained: each one fires only when the session it guards *can*
+run in this environment, so six skips mean every guarded session actually ran.
 
 The `bpy`-free half (CBOR codec, wire framing, protocol builders, client and handshake,
-coordinate conversion, Faceit matching, runtime dispatch) is covered. Nothing in `ui/` is
-verified beyond import and registration, because Blender's UI cannot be exercised outside
-Blender. The headless `blender -b` session is written and skipped: the manifest pins
-`ADD-1` has since settled this: the shipped baseline was extracted from **5.2.2** (`rest_pose.toml` records it) while the installed Blender is **5.2.3**, which reproduces that baseline byte-identically — so the meta-rig is stable across the bump; the manifest pins 5.2.2, the extraction version, and the session **runs** against a real Rigify meta-rig in `blender -b`. `ADD-3` then added the bake: five Actions on five NLA tracks (body, hands, face, deformation, confidence), the layer partition asserted against `canonical_rig.toml` — **167 tests**. Keys are **dense** (the reduction needs `CORE-7`), the daemon is still the Python mock, and most of `ui/` is still unexercised (`ADD-2`).
+coordinate conversion, Faceit matching, runtime dispatch) is covered against stubs. Three things
+this section used to list as absent have since landed, and the earlier wording — 144 tests with
+the headless session "written and skipped", the daemon a Python mock, the keys dense and `ui/`
+unexercised — is withdrawn on all four counts:
+
+- **The headless session runs.** `ADD-1` settled the version question: the shipped baseline was
+  extracted from Blender **5.2.2** ([`rest_pose.toml`](../crates/mocap-rig/data/rest_pose.toml)
+  records it) while the Blender installed here is **5.2.3**, which re-extracts that baseline
+  byte-identically — so the Rigify meta-rig is stable across the bump. The manifest stays pinned
+  at 5.2.2, the extraction version, so a user on 5.2.2 is not told to upgrade for a difference
+  that does not exist; raising the pin needs a re-extraction, not an edit. The caveat is that
+  5.2.2 produced the data but has never *hosted* the addon: every headless session here has run
+  on 5.2.3, against a real Rigify meta-rig.
+- **A real daemon runs inside Blender.** A real `mocap serve` is launched inside `blender -b` and
+  bakes a real take. The Python mock is still what the fast tests talk to, but it is no longer
+  the only daemon under test.
+- **The bake is real and its keys are reduced.** `ADD-3` bakes a take into five Actions on five
+  NLA tracks (body, hands, face, deformation, confidence), with the layer partition asserted
+  against [`canonical_rig.toml`](../crates/mocap-rig/data/canonical_rig.toml). Poses still arrive
+  **dense on the wire** — the reduction is a key set, not a decimation of the stream — and
+  `mocap-retarget`'s `reduce` owns the algorithm: the addon sends `Command::Bake`'s `reduce`,
+  reads `Event::BakeKeys` back and never reduces itself, because a second implementation of a
+  fixed point is the one thing that could disagree with it. Confidence is exempt and stays one
+  key per frame.
+- **`ui/` is exercised.** Every panel draws and every operator runs in `blender -b`, checked
+  against real RNA.
+
+What is still unverified is narrower than "most of `ui/`", and it is bounded by what a headless
+run can see rather than by effort. A `draw` is called, so what each panel *asks* for — its
+properties, operators, text and icons — is checked; but no region is ever laid out, so whether
+Blender then arranges it legibly is invisible here. The stream operator's modal path cannot run
+under `-b` at all: it needs a window to deliver timer events. The body that timer runs is
+`runtime.drain`, which is driven on the main thread exactly as the timer would drive it, so what
+stays unexercised is Blender's own modal dispatch, not the work it dispatches.
+
+The remaining feature gaps need a decision or a protocol stream rather than effort: `ADD-2`'s
+Physical Body overlay has no `StreamKind` carrying a simulated body, and `ADD-10`/`ADD-6` wait on
+which bones a Rigify rig should drive.
 
 ## The three blockers, in order of how much they hold up
 
