@@ -11,9 +11,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
       - run: python3 tools/check_deps.py
       - run: python3 tools/check_docs.py
       # The addon's own suite. No Blender on the runner, so the five Blender-gated
       # sessions skip with an explained reason; everything else runs.
-      - run: python3 addons/blender/tests/run_tests.py
+      # `shell: bash` is load-bearing: it sets pipefail, which the default `bash -e {0}`
+      # does not, so without it the pipe into tee would swallow a failing suite.
+      - run: python3 addons/blender/tests/run_tests.py 2>&1 | tee addon.log
+        shell: bash
+      # Runs the Rust suite one package at a time -- a workspace run cannot say which of the
+      # two `tests/protocol.rs` binaries belongs to which crate -- and then checks every test
+      # figure in docs/status.md against what it just measured. This replaces a bare
+      # `cargo test --workspace`: it runs the same tests and then checks the claims about them.
+      - run: python3 tools/check_test_counts.py --python-log addon.log

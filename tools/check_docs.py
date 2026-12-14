@@ -162,6 +162,85 @@ def check_crate_tables(errors):
                 errors.append(f"{rel}: {crate.name} is missing from {what}")
 
 
+RETRACTED = "docs/retracted.md"
+#: A row of docs/retracted.md: pattern, why, and the files allowed to quote it.
+RETRACTED_ROW = re.compile(r"^\|\s*`(.+?)`\s*\|(.+?)\|(.*?)\|\s*$")
+
+
+def quoted(line, hit):
+    """Is this occurrence inside double quotes, i.e. cited rather than asserted?
+
+    These specs retract wording by quoting it -- `the earlier "no Vulkan ICD" wording was
+    wrong` -- and that sentence is copied into six files. Without this, the check's own
+    evidence is its loudest failure, and the allowlist needed to silence it would cover so
+    many files that the check would no longer be checking them.
+    """
+    before, after = line[: hit.start()], line[hit.end() :]
+    if before.count('"') % 2 == 1:
+        return True  # an odd number of quotes before it: we are inside a quoted span
+    if "~~" in before and "~~" in after:
+        return True  # struck through: this repo's own markup for a claim it has withdrawn
+    return before.rstrip().endswith("\u201c") and after.lstrip().startswith("\u201d")
+
+
+def check_retracted(errors):
+    """Wording this workspace measured and withdrew must not survive anywhere else.
+
+    The specs retract claims explicitly -- "the earlier X wording was wrong", "is withdrawn" --
+    and a retraction only holds where the old wording is gone. The `NN-2` correction landed in
+    four files and missed two, which is what this exists to catch. docs/retracted.md carries
+    the patterns and, per row, the files that may still quote one because they are where the
+    retraction is recorded.
+    """
+    doc = ROOT / RETRACTED
+    if not doc.exists():
+        errors.append(f"{RETRACTED} is missing; the retracted-wording check has nothing to read")
+        return
+    rules = []
+    for line in doc.read_text().splitlines():
+        found = RETRACTED_ROW.match(line)
+        if not found or found.group(1) in ("Pattern", "---"):
+            continue
+        allowed = {a.strip(" `") for a in found.group(3).split(",") if a.strip()}
+        # A markdown table cell must escape its pipes, so `a\|b` reaches us meaning
+        # alternation, not a literal pipe. Undo that before compiling or the alternation
+        # silently becomes a character nothing matches.
+        raw = found.group(1).replace(r"\|", "|")
+        try:
+            rules.append((raw, re.compile(raw, re.I), allowed))
+        except re.error as exc:
+            errors.append(f"{RETRACTED}: {found.group(1)!r} is not a regular expression ({exc})")
+    if not rules:
+        errors.append(f"{RETRACTED}: no patterns found; the table's format must have changed")
+    for spec in spec_files():
+        if not spec.exists():
+            continue
+        rel = spec.relative_to(ROOT).as_posix()
+        if rel == RETRACTED:
+            continue  # the table states every pattern it defines
+        in_fence = False
+        for line_no, line in enumerate(spec.read_text().splitlines(), 1):
+            if line.startswith("```"):
+                in_fence = not in_fence
+                continue
+            # A fence is a command or transcribed output -- `gpu_smoke`'s own diagnostic names
+            # both causes, correctly -- and prose must not be edited to contradict a program.
+            if in_fence:
+                continue
+            for raw, pattern, allowed in rules:
+                if rel in allowed:
+                    continue
+                for hit in pattern.finditer(line):
+                    if quoted(line, hit):
+                        continue  # a citation: these specs retract wording by quoting it
+                    errors.append(
+                        f"{rel}:{line_no}: retracted wording {raw!r} asserted -- see "
+                        f"{RETRACTED}; fix the claim, quote it if you are citing the "
+                        f"retraction, or add this file to that row's 'Allowed in'"
+                    )
+                    break
+
+
 def main() -> int:
     errors = []
     for crate in sorted((ROOT / "crates").iterdir()):
@@ -200,6 +279,7 @@ def main() -> int:
             errors.append(f"{rel}: missing 'Status · Owner · Last revised' header")
     check_registry(errors)
     check_crate_tables(errors)
+    check_retracted(errors)
     for e in errors:
         print("ERROR:", e, file=sys.stderr)
     if not errors:

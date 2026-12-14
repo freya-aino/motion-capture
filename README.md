@@ -18,7 +18,7 @@ Two operating modes share one contract: **Transfer** (offline, bidirectional, hi
 | `docs/` | Cross-cutting specs (vision, architecture, modes, roadmap, open questions) and `research/` surveys |
 | `addons/blender/` | Blender addon spec and the `mocap_blender` extension package (stub) |
 | `config/` | Example configs (`example.toml`, `train.example.toml`) |
-| `tools/` | Repo checks (`check_deps.py`, `check_docs.py`) and the weight export script |
+| `tools/` | Repo checks (`check_deps.py`, `check_docs.py`, `check_test_counts.py`) and the weight export script |
 | `legacy/` | Python/PyTorch prototype, kept as reference |
 
 The design lives in **[docs/](docs/README.md)** (cross-cutting) and the spec next to each crate (draft, iterative) — `SPEC.md` until that crate's registry first empties, `README.md` from then on, one-way. Milestone **M0 is done**: the Cargo workspace (`crates/`), config system, Perception Stream schema + validation, CI and the extraction/mapper dependency check (`tools/check_deps.py`) exist, and the Python prototype lives in `legacy/`. M1 is in progress: the framework-agnostic data model and training loop, a Burn port of the face-box detector and a `mocap train` command exist and are tested on synthetic data; real-data training waits for the datasets (S3).
@@ -28,6 +28,7 @@ cargo test --workspace
 python3 tools/check_deps.py
 python3 tools/check_docs.py
 python3 addons/blender/tests/run_tests.py
+python3 tools/check_test_counts.py   # runs the Rust suite per crate, checks status.md's figures
 cargo run -p mocap-cli -- check-config config/example.toml
 ```
 

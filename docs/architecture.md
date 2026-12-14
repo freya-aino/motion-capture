@@ -28,7 +28,7 @@ addons/blender/  addon spec + mocap_blender package (pure Python)
 config/ tools/   example configs; dependency and docs checks, weight export
 legacy/          Python prototype (reference only)
 ```
-CI runs fmt, clippy, tests, `tools/check_deps.py` (separation rule), `tools/check_docs.py` (every crate has a spec and a row in the table below, every link resolves, every work-item id is ordered by the plan) and the addon's own suite (`addons/blender/tests/run_tests.py`; no Blender on the runner, so the Blender-gated sessions skip with an explained reason).
+CI runs fmt, clippy, tests, `tools/check_deps.py` (separation rule), `tools/check_docs.py` (every crate has a spec and a row in the table below, every link resolves, every work-item id is ordered by the plan, no retracted wording has come back), `tools/check_test_counts.py` (the Rust suite per crate, and every test figure in [status](status.md) against what it measured) and the addon's own suite (`addons/blender/tests/run_tests.py`; no Blender on the runner, so the Blender-gated sessions skip with an explained reason).
 
 ## Cargo workspace
 The Python prototype now lives in `legacy/` (reference only) and the workspace is at the repo root. What is actually implemented in each crate, and what blocks it: [status](status.md).
