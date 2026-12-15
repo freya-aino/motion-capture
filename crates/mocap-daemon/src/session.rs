@@ -53,6 +53,9 @@ pub struct Session {
     source: Mutex<Option<JoinHandle<()>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     rig: Arc<Rig>,
+    /// The simulator this session's mapper aligns on, read off it when it was built
+    /// (`DMN-21`): what `SessionInfo::align` reports.
+    align: Option<mocap_core::protocol::AlignSimulator>,
 }
 
 /// Session-wide settings from the daemon.
@@ -93,6 +96,7 @@ impl Session {
             source: Mutex::new(None),
             worker: Mutex::new(None),
             rig: env.rig.clone(),
+            align: stages.mapper.aligns(),
             options,
         });
         let me = s.clone();
@@ -143,6 +147,8 @@ impl Session {
             // answers for both forms (`CORE-13`) — a client that sent an armature reads back the
             // name it gave it, the same way a client that sent a description does.
             target: self.options.target.as_ref().map(|t| t.name().to_string()),
+            // Read off the session's mapper when it was built, not off the request (`DMN-21`).
+            align: self.align,
         }
     }
 
@@ -379,6 +385,7 @@ impl Session {
         let mut last_report = Instant::now();
         let mut validator = mocap_core::validate::StreamValidator::default();
         let mut engine_out = vec![];
+        let mut assists = vec![];
         while let Some(input) = self.input.pop() {
             let (frame, arrived) = match input {
                 Input::Calibration(c) => {
@@ -430,6 +437,9 @@ impl Session {
                 },
                 false,
             );
+            // Physics alignment's figures for this frame (`DMN-21`), after its poses so a client
+            // has the pose an assist belongs to by the time the assist arrives.
+            stages.mapper.drain_assists(&mut assists);
             for p in poses {
                 stages.engine.push(p.clone(), &mut engine_out);
                 self.publish(
@@ -437,6 +447,16 @@ impl Session {
                     Event::Pose {
                         source: self.id,
                         frame: p,
+                    },
+                    false,
+                );
+            }
+            for assist in assists.drain(..) {
+                self.publish(
+                    StreamKind::Assist,
+                    Event::Assist {
+                        session: self.id,
+                        assist,
                     },
                     false,
                 );
@@ -520,6 +540,7 @@ mod tests {
             source,
             engine_rate_hz: None,
             target: None,
+            align: None,
         }
     }
 

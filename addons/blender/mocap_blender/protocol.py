@@ -36,6 +36,8 @@ __all__ = [
     "CAPABILITY_BAKE_REDUCE",
     "CAPABILITY_DESCRIBE_RIG",
     "CAPABILITY_SESSION_ARMATURE",
+    "CAPABILITY_SESSION_ALIGN",
+    "CAPABILITY_ALIGN_RAPIER",
     "ADDITIVE_CAPABILITIES",
     "CANONICAL_SKELETON",
     "JointGroup",
@@ -94,12 +96,21 @@ CAPABILITY_DESCRIBE_RIG = "describe_rig"
 #: `TargetCharacter` with `deny_unknown_fields`, so an armature's keys make the whole
 #: `CreateSession` undecodable rather than quietly creating a canonical session.
 CAPABILITY_SESSION_ARMATURE = "session_armature"
+#: `DMN-21`: `SessionOptions::align` asks for physics alignment, `SessionInfo::align` reports
+#: what a session aligns on, and `StreamKind.ASSIST` carries each frame's figures. Gates the
+#: stream: an older daemon cannot decode a `Subscribe` that names it. The request field itself
+#: is ignorable, so read `SessionInfo.align` back rather than assuming it was honoured.
+CAPABILITY_SESSION_ALIGN = "session_align"
+#: The daemon was built with a solver and aligns on `"Rapier"`; without it that is refused.
+CAPABILITY_ALIGN_RAPIER = "align_rapier"
 
 #: `capability::ADDITIVE`, for a client that mirrors the list.
 ADDITIVE_CAPABILITIES = (
     CAPABILITY_BAKE_REDUCE,
     CAPABILITY_DESCRIBE_RIG,
     CAPABILITY_SESSION_ARMATURE,
+    CAPABILITY_SESSION_ALIGN,
+    CAPABILITY_ALIGN_RAPIER,
 )
 
 #: `mocap_core::topology::CANONICAL_BODY`: the topology id `PoseFrame.skeleton_id` carries for
@@ -211,7 +222,9 @@ class StreamKind:
     POSES = "Poses"
     ENGINE = "Engine"
     GOVERNOR = "Governor"
-    ALL = (FRAMES, POSES, ENGINE, GOVERNOR)
+    #: Gated on `CAPABILITY_SESSION_ALIGN` (`DMN-21`).
+    ASSIST = "Assist"
+    ALL = (FRAMES, POSES, ENGINE, GOVERNOR, ASSIST)
 
 
 class Mode:

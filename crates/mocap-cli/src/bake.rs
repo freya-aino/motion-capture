@@ -226,6 +226,7 @@ fn solve(c: &mut mocap_daemon::Client, opts: &BakeOptions) -> Fallible<(Session,
         // The character is the daemon's, not this command's: `CORE-10`'s per-session
         // target is for a client that names one, and no subcommand here does.
         target: None,
+        align: None,
     }))?
     else {
         return Err("expected a session".into());

@@ -5,13 +5,26 @@
 //! describes. The styled canonical solve is the reference; [`AlignedMapper`] plays it on the
 //! Physical Body and hands post-processing what the body did. Each frame records how much
 //! residual root wrench the body needed to follow, so a session can see how far its input is
-//! from something a body could do unaided ([`AlignedMapper::report`]).
+//! from something a body could do unaided: a client reads it as [`Event::Assist`] on
+//! [`StreamKind::Assist`] (`DMN-21`), and in process it is [`AlignedMapper::report`].
+//!
+//! # Asking for it
+//!
+//! A session asks with `SessionOptions::align` (`DMN-21`), gated on
+//! [`capability::SESSION_ALIGN`]; a daemon can be given a default for sessions that do not ask
+//! (`DaemonConfig::align`, which is what `mocap serve --align` sets). Either way it is the
+//! shipped stage factory that aligns, [`crate::pipeline::default_stages`] reading the session's
+//! options, so there is one mapper and not an aligning copy of it. `SessionInfo::align` says
+//! what a session actually aligns on, read off its mapper, and a session whose stages would not
+//! do what it asked is refused rather than run unaligned.
+//!
+//! [`Event::Assist`]: mocap_core::protocol::Event::Assist
+//! [`StreamKind::Assist`]: mocap_core::protocol::StreamKind::Assist
+//! [`capability::SESSION_ALIGN`]: mocap_core::protocol::capability::SESSION_ALIGN
 //!
 //! # Off by default, and why
 //!
-//! [`crate::pipeline::default_stages`] does not align. A daemon opts in with
-//! [`stages_aligning`], as it opts into the IK re-apply with
-//! [`crate::stages::stages_reapplying_ik`] (`DMN-15`), and for two reasons rather than out of
+//! Without a request or a daemon default, nothing aligns, for two reasons rather than out of
 //! caution:
 //!
 //! - **On a solver, Live is undecided rather than shown to fit.** `RapierBackend` aligns a
@@ -22,19 +35,20 @@
 //! - **On `KinematicBackend` it is a stand-in.** The body cannot fall, its joints do not react
 //!   on the root, and the assist figure it reports is the stand-in's (D9), not a measurement of
 //!   the reference.
-//!
-//! A session gets alignment by being created on a daemon configured with it; there is no
-//! protocol field yet, so a client cannot ask for it per session.
 
 use crate::pipeline::Mapper;
 use mocap_core::calibration::Calibration;
 use mocap_core::pose::PoseFrame;
-use mocap_core::protocol::Style;
+use mocap_core::protocol::{AlignSimulator, Style, TrackAssist};
 use mocap_core::stream::Frame;
 use mocap_physics::align::{AlignOptions, AlignReport, Aligner, body_for};
 use mocap_physics::{Body, KinematicBackend, PhysicsBackend, PhysicsError};
 use mocap_rig::Rig;
 use std::collections::BTreeMap;
+
+/// The most per-frame figures an undrained [`AlignedMapper`] keeps. A session drains every
+/// frame, so it never comes near this.
+pub const MAX_PENDING: usize = 4096;
 
 /// A physics backend chosen at run time.
 pub type BoxedBackend = Box<dyn PhysicsBackend<Error = PhysicsError> + Send>;
@@ -50,6 +64,29 @@ pub enum AlignBackend {
 }
 
 impl AlignBackend {
+    /// The backend a protocol request names, or why this build cannot honour it.
+    pub fn from_request(simulator: AlignSimulator) -> Result<AlignBackend, String> {
+        match simulator {
+            AlignSimulator::Kinematic => Ok(AlignBackend::Kinematic),
+            #[cfg(feature = "rapier")]
+            AlignSimulator::Rapier => Ok(AlignBackend::Rapier),
+            #[cfg(not(feature = "rapier"))]
+            AlignSimulator::Rapier => Err("physics alignment on Rapier was asked for, and this \
+                 daemon was built without the `rapier` feature (it does not advertise \
+                 `align_rapier`)"
+                .into()),
+        }
+    }
+
+    /// The protocol's name for this backend.
+    pub fn simulator(self) -> AlignSimulator {
+        match self {
+            AlignBackend::Kinematic => AlignSimulator::Kinematic,
+            #[cfg(feature = "rapier")]
+            AlignBackend::Rapier => AlignSimulator::Rapier,
+        }
+    }
+
     pub fn build(self, body: Body) -> BoxedBackend {
         match self {
             AlignBackend::Kinematic => Box::new(KinematicBackend::new(body, 1)),
@@ -69,6 +106,10 @@ pub struct AlignedMapper<M: Mapper> {
     /// unseen for longer than [`AlignOptions::max_frame_gap`] is dropped (see `map`).
     tracks: BTreeMap<u64, Aligner<BoxedBackend>>,
     reports: BTreeMap<u64, AlignReport>,
+    /// Every frame's figures since the session last drained them ([`Mapper::drain_assists`]),
+    /// at most [`MAX_PENDING`]: a mapper used outside a session, which nobody drains, keeps the
+    /// newest rather than growing for ever.
+    pending: Vec<TrackAssist>,
 }
 
 impl<M: Mapper> AlignedMapper<M> {
@@ -90,6 +131,7 @@ impl<M: Mapper> AlignedMapper<M> {
             opts,
             tracks: BTreeMap::new(),
             reports: BTreeMap::new(),
+            pending: Vec::new(),
         })
     }
 
@@ -115,6 +157,14 @@ impl<M: Mapper> Mapper for AlignedMapper<M> {
         self.inner.set_calibration(calibration);
     }
 
+    fn aligns(&self) -> Option<AlignSimulator> {
+        Some(self.backend.simulator())
+    }
+
+    fn drain_assists(&mut self, out: &mut Vec<TrackAssist>) {
+        out.append(&mut self.pending);
+    }
+
     fn map(&mut self, frame: &Frame, style: &Style) -> Vec<PoseFrame> {
         let poses = self.inner.map(frame, style);
         let mut out = Vec::with_capacity(poses.len());
@@ -136,7 +186,23 @@ impl<M: Mapper> Mapper for AlignedMapper<M> {
                 );
             }
             self.reports.insert(reference.track_id, report);
+            self.pending.push(TrackAssist {
+                track_id: reference.track_id,
+                frame_index: reference.frame_index,
+                timestamp: reference.timestamp,
+                assist_force: report.assist_force,
+                assist_torque: report.assist_torque,
+                root_error: report.root_error,
+                joint_error: report.joint_error,
+                contacts: report.contacts as u32,
+                reset: report.reset,
+                diverged: report.diverged,
+            });
             out.push(PoseFrame { pose, ..reference });
+        }
+        if self.pending.len() > MAX_PENDING {
+            let excess = self.pending.len() - MAX_PENDING;
+            self.pending.drain(..excess);
         }
         // Drop the tracks that have gone. A live tracker can mint a new id every time a
         // performer re-enters the frame, and every id kept a whole simulated body — on Rapier a
@@ -160,34 +226,13 @@ impl<M: Mapper> Mapper for AlignedMapper<M> {
     }
 }
 
-/// [`crate::pipeline::default_stages`] with physics alignment between the style stack and
-/// post-processing.
-///
-/// Refused here, once, for the daemon's `rig`, rather than per session: a daemon configured
-/// with a backend or options the aligner will not take fails to be configured.
-pub fn stages_aligning(
-    rig: &Rig,
-    backend: AlignBackend,
-    opts: AlignOptions,
-) -> Result<std::sync::Arc<crate::pipeline::StageFactory>, PhysicsError> {
-    Aligner::new(backend.build(body_for(rig)?), opts)?;
-    Ok(std::sync::Arc::new(move |session, rig| {
-        crate::pipeline::stages_with(
-            session,
-            rig,
-            crate::stages::session_post_options(session.mode),
-            Some((backend, opts)),
-        )
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pipeline::{CanonicalMapper, default_stages};
     use mocap_core::mode::Mode;
     use mocap_core::pose::Pose;
-    use mocap_core::protocol::{SessionOptions, SourceSpec};
+    use mocap_core::protocol::{AlignRequest, SessionOptions, SourceSpec};
     use mocap_core::stream::Subject;
 
     const FPS: f64 = 30.0;
@@ -226,6 +271,7 @@ mod tests {
             source: SourceSpec::Push,
             engine_rate_hz: Some(60.0),
             target: None,
+            align: None,
         }
     }
 
@@ -297,21 +343,32 @@ mod tests {
         assert!(m.report(109).is_none(), "the last newcomer left 0.8 s ago");
     }
 
-    /// The aligning factory is `default_stages` plus alignment and nothing else: the same frames
-    /// come out with the same tracks and timestamps, and on a take the body cannot follow
-    /// unaided they come out different — so the stage is really in the pipeline, and
-    /// `default_stages` (which every other test of the shipped path drives) is not touched.
+    /// A session that asks for alignment runs the shipped factory plus alignment and nothing
+    /// else: the same frames come out with the same tracks and timestamps, and on a take the
+    /// body cannot follow unaided they come out different — so the stage is really in the
+    /// pipeline, and the unaligned path every other test of the shipped stages drives is not
+    /// touched. Its mapper says it aligns, which is what `SessionInfo::align` reports, and its
+    /// figures drain once each, in frame order.
     #[test]
-    fn the_aligning_factory_is_the_default_stages_plus_alignment() {
+    fn a_session_that_asks_gets_the_shipped_stages_plus_alignment() {
         let rig = Rig::canonical();
-        let factory = stages_aligning(&rig, AlignBackend::Kinematic, AlignOptions::default())
-            .expect("accepted");
         let clip = frames(&rig, 30, |i| vec![(1, floating(&rig, i))]);
         let style = Style::default();
         for mode in [Mode::Live, Mode::Transfer] {
-            let opts = session(mode);
-            let (mut aligned, mut plain) = (factory(&opts, &rig), default_stages(&opts, &rig));
-            let mut differed = false;
+            let plain_opts = session(mode);
+            let asked = SessionOptions {
+                align: Some(AlignRequest {
+                    simulator: AlignSimulator::Kinematic,
+                }),
+                ..plain_opts.clone()
+            };
+            let (mut aligned, mut plain) = (
+                default_stages(&asked, &rig),
+                default_stages(&plain_opts, &rig),
+            );
+            assert_eq!(aligned.mapper.aligns(), Some(AlignSimulator::Kinematic));
+            assert_eq!(plain.mapper.aligns(), None);
+            let (mut differed, mut drained) = (false, vec![]);
             for f in &clip {
                 let (a, b) = (aligned.mapper.map(f, &style), plain.mapper.map(f, &style));
                 assert_eq!(a.len(), b.len());
@@ -322,20 +379,58 @@ mod tests {
                     );
                 }
                 differed |= a != b;
+                aligned.mapper.drain_assists(&mut drained);
+                let mut none = vec![];
+                plain.mapper.drain_assists(&mut none);
+                assert!(none.is_empty(), "an unaligned mapper has no figures");
             }
             assert!(differed, "{mode:?}: alignment never changed a frame");
+            let indices: Vec<u64> = drained.iter().map(|a| a.frame_index).collect();
+            assert_eq!(
+                indices,
+                (0..30).collect::<Vec<_>>(),
+                "{mode:?}: one per frame"
+            );
+            assert!(drained[0].reset, "the first frame starts the body");
+            let last = drained.last().unwrap();
+            assert!((last.assist_force - 1.0).abs() < 1e-3, "{mode:?}: {last:?}");
+            let mut again = vec![];
+            aligned.mapper.drain_assists(&mut again);
+            assert!(again.is_empty(), "drained once");
         }
     }
 
-    /// Options the aligner would refuse fail the daemon's configuration, not a session.
+    /// A build without the solver names why it cannot align on one, rather than aligning on
+    /// something else.
+    #[cfg(not(feature = "rapier"))]
     #[test]
-    fn options_the_aligner_refuses_fail_the_configuration() {
+    fn a_build_without_the_solver_refuses_rapier_by_name() {
+        let e = AlignBackend::from_request(AlignSimulator::Rapier).unwrap_err();
+        assert!(e.contains("rapier") && e.contains("align_rapier"), "{e}");
+        assert_eq!(
+            AlignBackend::from_request(AlignSimulator::Kinematic),
+            Ok(AlignBackend::Kinematic)
+        );
+    }
+
+    /// An undrained mapper keeps the newest figures and no more than [`MAX_PENDING`].
+    #[test]
+    fn an_undrained_mapper_keeps_a_bounded_backlog() {
         let rig = Rig::canonical();
-        let bad = AlignOptions {
-            root_hz: 0.0,
-            ..AlignOptions::default()
-        };
-        assert!(stages_aligning(&rig, AlignBackend::Kinematic, bad).is_err());
+        let mut m = mapper(&rig);
+        let style = Style::default();
+        let n = MAX_PENDING as u64 / 2 + 10;
+        for f in frames(&rig, n, |_| vec![(1, rest(&rig)), (2, rest(&rig))]) {
+            m.map(&f, &style);
+        }
+        let mut out = vec![];
+        m.drain_assists(&mut out);
+        assert_eq!(out.len(), MAX_PENDING);
+        assert_eq!(
+            out.last().unwrap().frame_index,
+            n - 1,
+            "the newest are kept"
+        );
     }
 
     /// On the solver, where alignment means something: a standing take is held up with a few per

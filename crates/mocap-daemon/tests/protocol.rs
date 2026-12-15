@@ -3,9 +3,10 @@
 use mocap_core::math::Quat;
 use mocap_core::mode::Mode;
 use mocap_core::protocol::{
-    ARMATURE_SCHEMA, ArmatureBone, ClientMessage, Command, Event, JobOutcome, JointGroup,
-    RefusalKind, Reply, ServerMessage, SessionId, SessionInfo, SessionOptions, SessionState,
-    SourceSpec, StreamKind, Style, TargetArmature, TargetCharacter, TargetProportions, capability,
+    ARMATURE_SCHEMA, AlignRequest, AlignSimulator, ArmatureBone, ClientMessage, Command, Event,
+    JobOutcome, JointGroup, RefusalKind, Reply, ServerMessage, SessionId, SessionInfo,
+    SessionOptions, SessionState, SourceSpec, StreamKind, Style, TargetArmature, TargetCharacter,
+    TargetProportions, capability,
 };
 use mocap_core::stream::{Frame, Subject};
 use mocap_core::wire;
@@ -322,6 +323,7 @@ fn pushed_frames_become_poses_and_engine_output() {
             source: SourceSpec::Push,
             engine_rate_hz: Some(60.0),
             target: None,
+            align: None,
         }))
         .unwrap()
     else {
@@ -460,6 +462,7 @@ fn take_replay_is_recorded_identically() {
             },
             engine_rate_hz: None,
             target: None,
+            align: None,
         }))
         .unwrap()
     else {
@@ -739,6 +742,7 @@ fn backpressure(mode: Mode) -> (u64, u64) {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: None,
+            align: None,
         }))
         .unwrap()
     else {
@@ -797,6 +801,7 @@ fn live_sessions_report_the_governor() {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: None,
+            align: None,
         }))
         .unwrap()
     else {
@@ -814,7 +819,8 @@ fn live_sessions_report_the_governor() {
             tier: Some("huge".into()),
             source: SourceSpec::Push,
             engine_rate_hz: None,
-            target: None
+            target: None,
+            align: None,
         }))
         .is_err()
     );
@@ -881,6 +887,7 @@ fn a_live_session_records_an_engine_clip() {
             },
             engine_rate_hz: Some(60.0),
             target: None,
+            align: None,
         }))
         .unwrap()
     else {
@@ -995,6 +1002,7 @@ fn a_client_can_create_a_session_that_names_its_own_output_character() {
             source: SourceSpec::Push,
             engine_rate_hz: Some(60.0),
             target: Some(character.into()),
+            align: None,
         }))
         .unwrap()
     else {
@@ -1045,6 +1053,7 @@ fn a_session_naming_a_non_conformant_character_is_refused_with_the_report() {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: Some(character.into()),
+            align: None,
         }))
         .expect_err("a character missing a required bone cannot be driven");
     let message = err.to_string();
@@ -1178,6 +1187,7 @@ fn a_client_fits_proportions_from_two_rig_descriptions_and_nothing_else() {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: Some(character.into()),
+            align: None,
         }))
         .unwrap()
     else {
@@ -1246,6 +1256,7 @@ fn a_client_that_supplied_a_character_reads_back_its_joints_and_groups() {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: Some(character.into()),
+            align: None,
         }))
         .unwrap()
     else {
@@ -1347,6 +1358,7 @@ fn a_client_that_supplied_a_character_reads_back_its_joints_and_groups() {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: None,
+            align: None,
         }))
         .unwrap()
     else {
@@ -1416,6 +1428,7 @@ fn post_back_pressure_with_the_ik_re_apply() {
                 },
                 engine_rate_hz: Some(60.0),
                 target: None,
+                align: None,
             }))
             .unwrap()
         else {
@@ -1637,6 +1650,7 @@ fn a_client_can_create_a_session_that_names_an_inline_armature() {
             source: SourceSpec::Push,
             engine_rate_hz: Some(60.0),
             target: Some(armature.into()),
+            align: None,
         }))
         .unwrap()
     else {
@@ -1748,6 +1762,7 @@ fn a_session_naming_a_non_conformant_armature_is_refused_with_the_report() {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: Some(armature.into()),
+            align: None,
         }))
         .expect_err("an armature missing a required bone cannot be driven");
     let message = err.to_string();
@@ -1774,6 +1789,7 @@ fn an_armature_the_daemon_cannot_build_is_refused_naming_what_is_wrong() {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: Some(a.into()),
+            align: None,
         })
     };
 
@@ -1824,6 +1840,7 @@ fn encoding_cost_of_an_inline_armature_is_recorded() {
             source: SourceSpec::Push,
             engine_rate_hz: Some(60.0),
             target: Some(armature.into()),
+            align: None,
         }),
     })
     .unwrap()
@@ -1831,4 +1848,227 @@ fn encoding_cost_of_an_inline_armature_is_recorded() {
     println!("inline armature: {alone} bytes, in a CreateSession: {request} bytes");
     assert_eq!(alone, 6709, "the armature's own CBOR body");
     assert_eq!(request, 6800, "and the message that carries it");
+}
+
+// --------------------------------------------------------------------------------------------
+// `DMN-21`: a session asks for physics alignment and reads what it measured
+// --------------------------------------------------------------------------------------------
+
+fn aligned(simulator: AlignSimulator) -> Option<AlignRequest> {
+    Some(AlignRequest { simulator })
+}
+
+fn options_aligned(align: Option<AlignRequest>) -> SessionOptions {
+    SessionOptions {
+        mode: Mode::Transfer,
+        tier: None,
+        source: SourceSpec::Push,
+        engine_rate_hz: None,
+        target: None,
+        align,
+    }
+}
+
+fn listed(c: &mut Client, session: SessionId) -> SessionInfo {
+    let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+        panic!()
+    };
+    list.into_iter()
+        .find(|s| s.session == session)
+        .expect("the session is listed")
+}
+
+/// A pelvis that floats 0.3 m after the first frame: a reference the body can follow only with
+/// its whole weight held up, so the figure a client reads is unmistakable.
+fn floating_frame(rig: &Rig, i: u64) -> Frame {
+    let mut p = mocap_rig::rest_pose(rig);
+    if i > 0 {
+        p.root_position[1] += 0.3;
+    }
+    let mut f = Frame::new("push", i, i as f64 / 30.0);
+    let mut s = Subject::new(1);
+    s.body = Some(mocap_rig::canonical::observe(rig, &p, true));
+    f.subjects.push(s);
+    f
+}
+
+/// The criterion end to end, over a socket: the client sees the capability, asks for
+/// alignment, reads back that the session aligns, and receives one assist per frame for its
+/// track — after the frame's pose, in order, with the figure that says the body was held up.
+#[test]
+fn a_client_asks_for_alignment_and_reads_each_tracks_assist() {
+    let rig = Rig::canonical();
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    assert!(
+        c.capabilities
+            .iter()
+            .any(|n| n == capability::SESSION_ALIGN),
+        "{:?}",
+        c.capabilities
+    );
+    let Reply::SessionCreated { session } = c
+        .request(Command::CreateSession(options_aligned(aligned(
+            AlignSimulator::Kinematic,
+        ))))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        listed(&mut c, session).align,
+        Some(AlignSimulator::Kinematic)
+    );
+    c.request(Command::Subscribe {
+        session,
+        streams: vec![StreamKind::Poses, StreamKind::Assist],
+    })
+    .unwrap();
+    c.request(Command::StartCapture { session }).unwrap();
+    // Two seconds: the root's 2 Hz pull has settled well before the last frame.
+    const N: u64 = 60;
+    for i in 0..N {
+        c.push_frame(session, floating_frame(&rig, i)).unwrap();
+    }
+    let (mut assists, mut posed) = (vec![], vec![]);
+    wait_for(&mut c, Duration::from_secs(5), |e| {
+        match e {
+            Event::Pose { frame, .. } => posed.push(frame.frame_index),
+            Event::Assist { session: s, assist } => {
+                assert_eq!(s, session);
+                assert!(
+                    posed.contains(&assist.frame_index),
+                    "the assist for frame {} came before its pose",
+                    assist.frame_index
+                );
+                assists.push(assist);
+            }
+            _ => {}
+        }
+        (assists.len() as u64 == N).then_some(())
+    });
+    let indices: Vec<u64> = assists.iter().map(|a| a.frame_index).collect();
+    assert_eq!(
+        indices,
+        (0..N).collect::<Vec<_>>(),
+        "one per frame, in order"
+    );
+    assert!(assists.iter().all(|a| a.track_id == 1));
+    assert!(assists[0].reset, "the track's first frame starts the body");
+    let held = &assists[N as usize - 1];
+    assert!((held.assist_force - 1.0).abs() < 1e-3, "{held:?}");
+    assert!(
+        !held.reset && !held.diverged && held.root_error < 0.07,
+        "{held:?}"
+    );
+    d.shutdown();
+}
+
+/// A session that does not ask is not aligned, says so, and sends no assist even to a
+/// subscriber of the stream: the stream is the figures of an alignment, not a promise of one.
+#[test]
+fn a_session_that_does_not_ask_reports_no_alignment_and_sends_no_assist() {
+    let rig = Rig::canonical();
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    let Reply::SessionCreated { session } = c
+        .request(Command::CreateSession(options_aligned(None)))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(listed(&mut c, session).align, None);
+    c.request(Command::Subscribe {
+        session,
+        streams: vec![StreamKind::Poses, StreamKind::Assist],
+    })
+    .unwrap();
+    c.request(Command::StartCapture { session }).unwrap();
+    for i in 0..6 {
+        c.push_frame(session, floating_frame(&rig, i)).unwrap();
+    }
+    let mut poses = 0;
+    wait_for(&mut c, Duration::from_secs(5), |e| {
+        match e {
+            Event::Pose { .. } => poses += 1,
+            Event::Assist { assist, .. } => panic!("an unaligned session sent {assist:?}"),
+            _ => {}
+        }
+        (poses == 6).then_some(())
+    });
+    d.shutdown();
+}
+
+/// A daemon given a default aligns the sessions that do not ask, and they say so; one that asks
+/// for itself is still answered.
+#[test]
+fn a_daemon_default_aligns_a_session_that_does_not_ask() {
+    let d = start(|c| c.align = aligned(AlignSimulator::Kinematic));
+    let mut c = connect(&d);
+    let Reply::SessionCreated { session } = c
+        .request(Command::CreateSession(options_aligned(None)))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        listed(&mut c, session).align,
+        Some(AlignSimulator::Kinematic)
+    );
+    d.shutdown();
+}
+
+/// What a daemon cannot perform it refuses, when the session is created, and leaves nothing
+/// behind: a simulator this build lacks, by name, and a request the daemon's own stage factory
+/// would leave unmet — a session that reported alignment it did not perform would be a silent
+/// zero.
+#[test]
+fn alignment_the_daemon_cannot_perform_is_refused() {
+    let d = start(|c| {
+        c.stages = Arc::new(|_, _| Stages {
+            extraction: Box::new(PassThrough),
+            mapper: Box::new(Slow(Duration::ZERO)),
+            retarget: Box::new(Identity),
+            engine: Box::new(mocap_daemon::pipeline::EngineResampler::new(60.0)),
+        });
+    });
+    let mut c = connect(&d);
+    let err = c
+        .request(Command::CreateSession(options_aligned(aligned(
+            AlignSimulator::Kinematic,
+        ))))
+        .expect_err("these stages do not align")
+        .to_string();
+    assert!(err.contains("do not perform it"), "{err}");
+    if !cfg!(feature = "rapier") {
+        let err = c
+            .request(Command::CreateSession(options_aligned(aligned(
+                AlignSimulator::Rapier,
+            ))))
+            .expect_err("no solver in this build")
+            .to_string();
+        assert!(err.contains("align_rapier"), "{err}");
+    }
+    let Reply::Sessions(list) = c.request(Command::ListSessions).unwrap() else {
+        panic!()
+    };
+    assert!(list.is_empty(), "{list:?}");
+    d.shutdown();
+}
+
+/// `align_rapier` is advertised exactly when the build can honour it.
+#[test]
+fn the_solver_capability_is_advertised_exactly_when_built() {
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    let advertised = c.capabilities.iter().any(|n| n == capability::ALIGN_RAPIER);
+    assert_eq!(advertised, cfg!(feature = "rapier"));
+    let created = c.request(Command::CreateSession(options_aligned(aligned(
+        AlignSimulator::Rapier,
+    ))));
+    assert_eq!(created.is_ok(), advertised, "{created:?}");
+    if let Ok(Reply::SessionCreated { session }) = created {
+        assert_eq!(listed(&mut c, session).align, Some(AlignSimulator::Rapier));
+    }
+    d.shutdown();
 }

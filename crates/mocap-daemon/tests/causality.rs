@@ -126,6 +126,7 @@ fn options(target: Option<TargetCharacter>) -> SessionOptions {
         source: SourceSpec::Push,
         engine_rate_hz: Some(60.0),
         target: target.map(Into::into),
+        align: None,
     }
 }
 
@@ -257,6 +258,7 @@ fn the_retargeting_factory_really_retargets() {
         source: SourceSpec::Push,
         engine_rate_hz: Some(60.0),
         target: None,
+        align: None,
     };
     let style = Style {
         s: 1.0,
@@ -353,6 +355,7 @@ fn the_camera_staged_factory_really_stages() {
         source: SourceSpec::Push,
         engine_rate_hz: Some(60.0),
         target: None,
+        align: None,
     };
     let run = |camera: Option<&str>| {
         let mut stages = camera_staged(&options, &rig);
@@ -401,6 +404,7 @@ fn causality_holds_with_several_tracks_in_one_frame() {
         source: SourceSpec::Push,
         engine_rate_hz: None,
         target: None,
+        align: None,
     };
     let report = check(
         &|| default_stages(&options, &rig),
@@ -506,8 +510,7 @@ fn the_ik_re_apply_at_thirty_hertz_is_causal() {
 /// not run over a stage that does nothing.
 #[test]
 fn physics_alignment_is_causal() {
-    use mocap_daemon::align::{AlignBackend, stages_aligning};
-    use mocap_physics::align::AlignOptions;
+    use mocap_core::protocol::{AlignRequest, AlignSimulator};
     let rig = Rig::canonical();
     let rest = mocap_rig::kinematics::rest_pose(&rig);
     let frames: Vec<Frame> = (0..12u64)
@@ -524,12 +527,19 @@ fn physics_alignment_is_causal() {
             f
         })
         .collect();
-    let factory = stages_aligning(&rig, AlignBackend::Kinematic, AlignOptions::default())
-        .expect("the canonical rig has a body");
-    let opts = options(None);
+    // The shipped factory, asked for alignment the way a session asks (`DMN-21`): the gate runs
+    // over the path a client gets, not over a factory built for the test.
+    let plain = options(None);
+    let opts = SessionOptions {
+        align: Some(AlignRequest {
+            simulator: AlignSimulator::Kinematic,
+        }),
+        ..plain.clone()
+    };
+    let factory = default_stages;
 
     let mut on = factory(&opts, &rig);
-    let mut off = default_stages(&opts, &rig);
+    let mut off = default_stages(&plain, &rig);
     let mut differed = false;
     for f in &frames {
         differed |= on.mapper.map(f, &Style::default()) != off.mapper.map(f, &Style::default());

@@ -64,7 +64,8 @@ class ExternallyTagged(unittest.TestCase):
 
     def test_stream_kinds_keep_rust_pascal_case(self):
         self.assertEqual(
-            list(protocol.StreamKind.ALL), ["Frames", "Poses", "Engine", "Governor"]
+            list(protocol.StreamKind.ALL),
+            ["Frames", "Poses", "Engine", "Governor", "Assist"],
         )
 
     def test_variant_helpers(self):

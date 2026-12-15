@@ -40,9 +40,24 @@ pub mod capability {
     /// The daemon reads [`super::TargetSpec::Armature`] in [`super::SessionOptions::target`]:
     /// a session can be handed a whole armature inline rather than a diff (`CORE-13`).
     pub const SESSION_ARMATURE: &str = "session_armature";
+    /// The daemon reads [`super::SessionOptions::align`], reports it back in
+    /// [`super::SessionInfo::align`], and sends [`super::Event::Assist`] to a subscriber of
+    /// [`super::StreamKind::Assist`] (`DMN-21`). A client checks for it before subscribing to
+    /// that stream, which an older daemon cannot decode; the option itself an older daemon
+    /// ignores, and `SessionInfo::align` is how a client sees that it did.
+    pub const SESSION_ALIGN: &str = "session_align";
+    /// The daemon was built with a solver and can honour [`super::AlignSimulator::Rapier`].
+    /// Without it, a session asking for Rapier is refused when it is created, by name.
+    pub const ALIGN_RAPIER: &str = "align_rapier";
 
     /// Every capability this module names, for a client that mirrors the list.
-    pub const ADDITIVE: &[&str] = &[BAKE_REDUCE, DESCRIBE_RIG, SESSION_ARMATURE];
+    pub const ADDITIVE: &[&str] = &[
+        BAKE_REDUCE,
+        DESCRIBE_RIG,
+        SESSION_ARMATURE,
+        SESSION_ALIGN,
+        ALIGN_RAPIER,
+    ];
 }
 
 pub type SessionId = u64;
@@ -200,6 +215,60 @@ pub enum StreamKind {
     Engine,
     /// Budget governor reports (Live).
     Governor,
+    /// Physics alignment's per-frame figures, one [`Event::Assist`] per track per frame, for a
+    /// session that aligns (`DMN-21`). Gated on [`capability::SESSION_ALIGN`]: a daemon that
+    /// predates the variant cannot decode a `Subscribe` naming it.
+    Assist,
+}
+
+/// The simulator a session's physics alignment runs on (`DMN-21`).
+///
+/// Alignment plays the styled solve on the physical body and reports how much help the body
+/// needed to follow it (`mocap-physics`' `align`, `DEC-41`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlignSimulator {
+    /// The dependency-free kinematic backend. A stand-in: its body cannot fall, so its assist
+    /// figures are not measurements of the reference.
+    Kinematic,
+    /// The Rapier multibody solver; a daemon has it only if it advertises
+    /// [`capability::ALIGN_RAPIER`].
+    Rapier,
+}
+
+/// What a session asks of physics alignment (`DMN-21`). A struct rather than the bare simulator
+/// so that alignment's own options can join it additively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlignRequest {
+    pub simulator: AlignSimulator,
+}
+
+/// One track's alignment figures for one frame: [`Event::Assist`]'s payload, and what
+/// `mocap-physics`' `AlignReport` measured, plus the frame it belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackAssist {
+    pub track_id: u64,
+    /// The frame this belongs to, as [`crate::pose::PoseFrame`] numbers it, so a client can
+    /// pair it with the pose it was aligned into.
+    pub frame_index: u64,
+    pub timestamp: f64,
+    /// Mean magnitude of the residual force holding the pelvis on the reference this frame, as
+    /// a **fraction of body weight**: how far the reference is from something the body could do
+    /// unaided. A floating reference reads 1.
+    pub assist_force: f32,
+    /// Mean magnitude of the residual torque, N m.
+    pub assist_torque: f32,
+    /// Distance from the aligned pelvis to the reference's, metres.
+    pub root_error: f32,
+    /// Largest angle between an aligned joint and the reference's, radians.
+    pub joint_error: f32,
+    /// Contact points with the ground after the frame.
+    pub contacts: u32,
+    /// The body was started on the reference this frame: a track's first frame, a gap, a
+    /// clock that did not advance, or a divergence.
+    pub reset: bool,
+    /// The body left the reference and was restarted on it; the figures are the ones that
+    /// diverged.
+    pub diverged: bool,
 }
 
 /// Schema version of a [`TargetCharacter`] description.
@@ -543,6 +612,18 @@ pub struct SessionOptions {
     /// so the armature form is gated on [`capability::SESSION_ARMATURE`].
     #[serde(default)]
     pub target: Option<TargetSpec>,
+    /// Physics alignment for this session (`DMN-21`): `None` takes the daemon's default, which
+    /// is no alignment unless the daemon was started with one.
+    ///
+    /// An older daemon ignores the field — `SessionOptions` refuses no unknown field — and
+    /// [`SessionInfo::align`] is how a client sees that it did. A daemon that cannot honour the
+    /// request (a simulator it was not built with, a rig its body cannot be built for) refuses
+    /// the session when it is created rather than running it unaligned.
+    ///
+    /// Not written at all when `None`, so a client that does not use it sends exactly the bytes
+    /// it sent before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<AlignRequest>,
 }
 
 /// Geometry of the camera a style is staged for, in **this crate's conventions**: right-handed,
@@ -936,6 +1017,13 @@ pub struct SessionInfo {
     /// character wants to know it got *that* one, not which form it travelled in.
     #[serde(default)]
     pub target: Option<String>,
+    /// The simulator this session's poses are aligned on, or `None` for a session that does not
+    /// align (`DMN-21`). It is read off the stages the session runs, not off the request, so a
+    /// daemon that predates the field — which ignores the request and reports nothing — reads
+    /// as "I asked for alignment and the session has none". Not written when `None`, for the
+    /// same reason as [`SessionOptions::align`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<AlignSimulator>,
 }
 
 /// Summary of a Take header.
@@ -1015,6 +1103,13 @@ pub enum Event {
         job: JobId,
         outcome: JobOutcome,
     },
+    /// Physics alignment's figures for one track and one frame (`DMN-21`), sent only to a
+    /// subscriber of [`StreamKind::Assist`] — so a client that predates the variant, which
+    /// cannot subscribe to that stream, never receives one.
+    Assist {
+        session: SessionId,
+        assist: TrackAssist,
+    },
 }
 
 #[cfg(test)]
@@ -1051,6 +1146,7 @@ mod tests {
                         }
                         .into(),
                     ),
+                    align: None,
                 }),
             },
             ClientMessage::Request {

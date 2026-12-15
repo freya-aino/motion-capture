@@ -45,7 +45,7 @@ pub const DEFAULT_TCP_PORT: u16 = 9510;
 /// implemented command may not be left unadvertised — a correctly written client would never
 /// send it. `the_additive_commands_are_advertised_exactly_when_they_are_implemented` holds both
 /// directions.
-pub const CAPABILITIES: [&str; 12] = [
+pub const CAPABILITIES: [&str; 13] = [
     "frames",
     "poses",
     "engine",
@@ -69,7 +69,22 @@ pub const CAPABILITIES: [&str; 12] = [
     // the form cannot decode the `CreateSession` that carries it at all, so a client must not
     // send one blind.
     mocap_core::protocol::capability::SESSION_ARMATURE,
+    // `DMN-21`: `SessionOptions::align` is honoured or refused, `SessionInfo::align` reports what
+    // a session aligns on, and `StreamKind::Assist` carries the figures. Gates the stream: an
+    // older daemon cannot decode a `Subscribe` that names it.
+    mocap_core::protocol::capability::SESSION_ALIGN,
 ];
+
+/// Everything [`CAPABILITIES`] names, and what this build adds to it: `align_rapier` only when
+/// the daemon was built with a solver, since a client asking for Rapier from one without is
+/// refused.
+pub fn capabilities() -> Vec<&'static str> {
+    let mut all = CAPABILITIES.to_vec();
+    if cfg!(feature = "rapier") {
+        all.push(mocap_core::protocol::capability::ALIGN_RAPIER);
+    }
+    all
+}
 
 pub struct DaemonConfig {
     pub socket: Option<PathBuf>,
@@ -82,6 +97,10 @@ pub struct DaemonConfig {
     pub rig: Arc<Rig>,
     pub stages: Arc<StageFactory>,
     pub gpu: Arc<dyn Fn() -> Box<dyn GpuProbe> + Send + Sync>,
+    /// Physics alignment for a session that does not ask for any (`DMN-21`): resolved into
+    /// `SessionOptions::align` when the session is created, the way `engine_rate_hz` is, so the
+    /// stages and `SessionInfo` see one answer. `None`, the default, aligns nothing unasked.
+    pub align: Option<mocap_core::protocol::AlignRequest>,
 }
 
 impl DaemonConfig {
@@ -99,6 +118,7 @@ impl DaemonConfig {
             rig: Arc::new(rig),
             stages: Arc::new(default_stages),
             gpu: Arc::new(|| Box::new(NoGpu)),
+            align: None,
         }
     }
 
@@ -350,7 +370,7 @@ fn serve_connection(inner: &Arc<Inner>, conn: Box<dyn Conn>) -> Result<(), wire:
                     ServerMessage::Welcome {
                         protocol: PROTOCOL_VERSION,
                         server: SERVER_NAME.into(),
-                        capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
+                        capabilities: capabilities().iter().map(|s| s.to_string()).collect(),
                     },
                     Policy::Block,
                 );
@@ -521,12 +541,35 @@ fn handle(
             if opts.engine_rate_hz.is_none() {
                 opts.engine_rate_hz = Some(cfg.sim_hz);
             }
+            // Physics alignment the same way: the session's own request, else the daemon's
+            // default (`DMN-21`). A simulator this build lacks is refused by name, before
+            // anything is built.
+            if opts.align.is_none() {
+                opts.align = cfg.align;
+            }
+            if let Some(request) = opts.align {
+                crate::align::AlignBackend::from_request(request.simulator)?;
+            }
             // The character this session drives: its own if it named one, else the daemon's
             // (`DMN-12`, `crate::stages::stages_for`). Resolved *before* anything is inserted,
             // so a description that does not conform leaves no session behind — and the refusal
             // is `mocap-retarget`'s conformance report, which this daemon does not paraphrase.
             let stages = crate::stages::stages_for(&opts, &cfg.rig, cfg.stages.as_ref())
                 .map_err(|e| e.to_string())?;
+            // What was asked is what runs, or there is no session. The stages are read back
+            // rather than trusted: a daemon given its own stage factory, or a rig the body
+            // cannot be built for, yields a mapper that does not align, and a session reporting
+            // alignment it does not perform would be the silent zero `D9` was.
+            if let Some(request) = opts.align
+                && stages.mapper.aligns() != Some(request.simulator)
+            {
+                return Err(format!(
+                    "physics alignment on {:?} was asked for, and this daemon's stages for the \
+                     session do not perform it (they align on {:?}); the session was not created",
+                    request.simulator,
+                    stages.mapper.aligns()
+                ));
+            }
             let env = SessionEnv {
                 rig: cfg.rig.clone(),
                 budget: cfg.budget,
@@ -860,6 +903,7 @@ mod tests {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: None,
+            align: None,
         };
         let Ok(Reply::SessionCreated { session }) =
             handle(&inner, 1, &outbox, Command::CreateSession(opts))
@@ -944,6 +988,7 @@ mod tests {
                 source: SourceSpec::Push,
                 engine_rate_hz: None,
                 target: None,
+                align: None,
             }),
         ) else {
             panic!("create")
@@ -1030,6 +1075,7 @@ mod tests {
                 source: SourceSpec::Push,
                 engine_rate_hz: None,
                 target: None,
+                align: None,
             })
         };
         let e = handle(&inner, 1, &outbox, opts(Mode::Live)).expect_err("must not fit");
@@ -1082,6 +1128,7 @@ mod tests {
                 source: SourceSpec::Push,
                 engine_rate_hz: None,
                 target: None,
+                align: None,
             }),
         )
         .expect("create");
@@ -1124,6 +1171,7 @@ mod tests {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: None,
+            align: None,
         };
         let mut stages = (cfg.stages)(&opts, &cfg.rig);
         let pose = mocap_core::pose::PoseFrame {
@@ -1234,6 +1282,7 @@ mod tests {
                 source: SourceSpec::Push,
                 engine_rate_hz: None,
                 target: Some(canonical_armature("advertised").into()),
+                align: None,
             }),
         );
         assert!(
@@ -1241,14 +1290,43 @@ mod tests {
             "an advertised capability must be implemented: {created:?}"
         );
 
-        // And nothing else is advertised unimplemented: every additive name is one of those
-        // three.
+        // `DMN-21`: alignment, asked for and read back. The stream and the refusals are
+        // asserted over a socket in `tests/protocol.rs`.
+        assert!(CAPABILITIES.contains(&capability::SESSION_ALIGN));
+        let created = handle(
+            &inner,
+            4,
+            &outbox,
+            Command::CreateSession(SessionOptions {
+                mode: Mode::Transfer,
+                tier: None,
+                source: SourceSpec::Push,
+                engine_rate_hz: None,
+                target: None,
+                align: Some(mocap_core::protocol::AlignRequest {
+                    simulator: mocap_core::protocol::AlignSimulator::Kinematic,
+                }),
+            }),
+        );
+        assert!(
+            matches!(created, Ok(Reply::SessionCreated { .. })),
+            "an advertised capability must be implemented: {created:?}"
+        );
+        // `align_rapier` is advertised by a build with the solver and only by one.
+        assert_eq!(
+            capabilities().contains(&capability::ALIGN_RAPIER),
+            cfg!(feature = "rapier")
+        );
+
+        // And nothing else is advertised unimplemented: every additive name is one of those.
         for additive in capability::ADDITIVE {
             assert!(
                 [
                     capability::DESCRIBE_RIG,
                     capability::BAKE_REDUCE,
-                    capability::SESSION_ARMATURE
+                    capability::SESSION_ARMATURE,
+                    capability::SESSION_ALIGN,
+                    capability::ALIGN_RAPIER,
                 ]
                 .contains(additive),
                 "{additive} is additive and this test says nothing about it"
@@ -1377,6 +1455,7 @@ mod tests {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: Some(character("sessions", 1.3).into()),
+            align: None,
         };
         let Ok(Reply::SessionCreated { session }) =
             handle(&inner, 1, &outbox, Command::CreateSession(opts))
@@ -1403,6 +1482,7 @@ mod tests {
                 source: SourceSpec::Push,
                 engine_rate_hz: None,
                 target: None,
+                align: None,
             }),
         ) else {
             panic!("create")
@@ -1433,6 +1513,7 @@ mod tests {
                 source: SourceSpec::Push,
                 engine_rate_hz: None,
                 target: Some(desc.into()),
+                align: None,
             }),
         )
         .expect_err("a missing forearm cannot be driven");

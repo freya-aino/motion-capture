@@ -44,6 +44,18 @@ pub trait Mapper: Send {
     /// frame is styled against are the ones that arrived before it. A mapper that reads no
     /// camera ignores it, which is why this has a default body.
     fn set_calibration(&mut self, _calibration: &Calibration) {}
+
+    /// The simulator this mapper aligns its poses on, or `None` if it does not (`DMN-21`). What
+    /// `SessionInfo::align` reports, so it is read off the stages a session runs rather than
+    /// off what it asked for. A wrapping mapper forwards it.
+    fn aligns(&self) -> Option<mocap_core::protocol::AlignSimulator> {
+        None
+    }
+
+    /// Moves the per-frame alignment figures produced since the last call into `out`
+    /// (`DMN-21`). The session calls it after every frame and sends each as an `Event::Assist`.
+    /// A mapper that does not align has none; a wrapping mapper forwards it.
+    fn drain_assists(&mut self, _out: &mut Vec<mocap_core::protocol::TrackAssist>) {}
 }
 
 /// Canonical solve with the Canonical Rig (causal, Live solver). Style here is limited to what
@@ -140,8 +152,8 @@ pub type StageFactory = dyn Fn(&SessionOptions, &Rig) -> Stages + Send + Sync;
 /// skate removal, no jitter or pop limiting, no limit clamp, no deformation channels. It now has
 /// the cleanup and the channels; the IK re-apply and the contact locks stay out, for a measured
 /// cost, and by default there is **no physics alignment** in front of it — the stage exists
-/// ([`crate::align`], `DMN-20`) and is opt-in per daemon — so it runs on the canonical solve's
-/// output. `PostMapper` has both arguments and the figures.
+/// ([`crate::align`], `DMN-20`) and runs for a session that asks (`SessionOptions::align`,
+/// `DMN-21`) or on a daemon given a default — so it runs on the canonical solve's output. `PostMapper` has both arguments and the figures.
 ///
 /// `s = 0` is unaffected, bitwise: the style stack is identity at `s = 0` operator by operator
 /// and the stage adds no bypass, and the post pass's deformation step is exactly off at `s = 0`
@@ -165,16 +177,28 @@ pub fn stages_with_post_options(
     rig: &Rig,
     post: mocap_retarget::post::PostOptions,
 ) -> Stages {
-    stages_with(opts, rig, post, None)
+    let align = opts.align.and_then(|request| {
+        match crate::align::AlignBackend::from_request(request.simulator) {
+            Ok(backend) => Some((backend, mocap_physics::align::AlignOptions::default())),
+            Err(e) => {
+                // The server refuses such a session before it is built
+                // (`check_alignment`); a factory called some other way runs unaligned and says so.
+                tracing::error!("{e}; running without physics alignment");
+                None
+            }
+        }
+    });
+    stages_with(opts, rig, post, align)
 }
 
 /// The one builder of the shipped mapper: [`stages_with_post_options`] with, optionally, physics
-/// alignment between the style stack and post-processing ([`crate::align::stages_aligning`]).
+/// alignment between the style stack and post-processing ([`crate::align`]), which is what
+/// `SessionOptions::align` resolves to there (`DMN-21`).
 ///
-/// With `align` at `None` this is exactly `default_stages`' mapper, so the aligning factory
-/// differs from it in the alignment and nothing else. A rig the aligner refuses — which
-/// [`crate::align::stages_aligning`] has already checked for the daemon's own — is logged and
-/// gets the unaligned mapper rather than no session.
+/// With `align` at `None` this is exactly the unaligned mapper, so an aligned session differs
+/// from an unaligned one in the alignment and nothing else. A rig the aligner refuses is logged
+/// and gets the unaligned mapper; the server reads [`Mapper::aligns`] back and refuses a session
+/// whose request that left unmet, so a client is never told it is aligned when it is not.
 pub fn stages_with(
     opts: &SessionOptions,
     rig: &Rig,

@@ -13,11 +13,12 @@ use mocap_core::math::Quat;
 use mocap_core::mode::Mode;
 use mocap_core::pose::{Contact, Pose, PoseFrame};
 use mocap_core::protocol::{
-    ARMATURE_SCHEMA, ArmatureBone, CameraView, ClientMessage, Command, DaemonStatus, Event,
-    GovernorStatus, JobOutcome, JointGroup, PROTOCOL_VERSION, RefusalKind, Reply, RestBone,
-    RigDescription, RigJoint, ServerMessage, SessionId, SessionInfo, SessionOptions, SessionState,
-    SourceSpec, StreamKind, Style, TARGET_SCHEMA, TakeSummary, TargetArmature, TargetCharacter,
-    TargetInsert, TargetProportions, TargetSpec, capability,
+    ARMATURE_SCHEMA, AlignRequest, AlignSimulator, ArmatureBone, CameraView, ClientMessage,
+    Command, DaemonStatus, Event, GovernorStatus, JobOutcome, JointGroup, PROTOCOL_VERSION,
+    RefusalKind, Reply, RestBone, RigDescription, RigJoint, ServerMessage, SessionId, SessionInfo,
+    SessionOptions, SessionState, SourceSpec, StreamKind, Style, TARGET_SCHEMA, TakeSummary,
+    TargetArmature, TargetCharacter, TargetInsert, TargetProportions, TargetSpec, TrackAssist,
+    capability,
 };
 use mocap_core::stream::{Frame, Subject, Transform, compatible};
 use mocap_core::wire::{decode, encode};
@@ -158,6 +159,7 @@ fn session_options() -> SessionOptions {
         source: SourceSpec::Push,
         engine_rate_hz: Some(60.0),
         target: Some(target_character().into()),
+        align: None,
     }
 }
 
@@ -263,6 +265,7 @@ fn session_info() -> SessionInfo {
         dropped: 2,
         recording: Some("out.take".into()),
         target: Some("foreign".into()),
+        align: None,
     }
 }
 
@@ -521,6 +524,7 @@ fn stream_kind_variant(k: &StreamKind) -> &'static str {
         StreamKind::Poses => "Poses",
         StreamKind::Engine => "Engine",
         StreamKind::Governor => "Governor",
+        StreamKind::Assist => "Assist",
     }
 }
 
@@ -532,9 +536,10 @@ fn every_stream_kind_survives_a_cbor_round_trip() {
             StreamKind::Poses,
             StreamKind::Engine,
             StreamKind::Governor,
+            StreamKind::Assist,
         ],
         stream_kind_variant,
-        &["Frames", "Poses", "Engine", "Governor"],
+        &["Frames", "Poses", "Engine", "Governor", "Assist"],
     );
 }
 
@@ -574,6 +579,7 @@ fn all_commands() -> Vec<Command> {
             },
             engine_rate_hz: None,
             target: None,
+            align: None,
         }),
         Command::CloseSession { session: 1 },
         Command::StartCapture { session: 1 },
@@ -745,6 +751,21 @@ fn bake_keys() -> Vec<(Curve, Vec<u64>)> {
     ]
 }
 
+fn track_assist() -> TrackAssist {
+    TrackAssist {
+        track_id: 2,
+        frame_index: 41,
+        timestamp: 41.0 / 30.0,
+        assist_force: 1.0,
+        assist_torque: 0.25,
+        root_error: 0.062,
+        joint_error: 0.088,
+        contacts: 0,
+        reset: false,
+        diverged: false,
+    }
+}
+
 fn event_variant(e: &Event) -> &'static str {
     match e {
         Event::Frame { .. } => "Frame",
@@ -755,6 +776,7 @@ fn event_variant(e: &Event) -> &'static str {
         Event::BakeKeys { .. } => "BakeKeys",
         Event::Progress { .. } => "Progress",
         Event::JobFinished { .. } => "JobFinished",
+        Event::Assist { .. } => "Assist",
     }
 }
 
@@ -799,6 +821,10 @@ fn every_event_survives_a_cbor_round_trip() {
                 job: 1,
                 outcome: JobOutcome::Cancelled,
             },
+            Event::Assist {
+                session: 1,
+                assist: track_assist(),
+            },
         ],
         event_variant,
         &[
@@ -810,6 +836,7 @@ fn every_event_survives_a_cbor_round_trip() {
             "BakeKeys",
             "Progress",
             "JobFinished",
+            "Assist",
         ],
     );
 }
@@ -1533,9 +1560,17 @@ fn describe_rig_is_gated_on_a_capability_because_an_older_daemon_cannot_read_it(
     assert_eq!(capability::BAKE_REDUCE, "bake_reduce");
     assert_eq!(capability::DESCRIBE_RIG, "describe_rig");
     assert_eq!(capability::SESSION_ARMATURE, "session_armature");
+    assert_eq!(capability::SESSION_ALIGN, "session_align");
+    assert_eq!(capability::ALIGN_RAPIER, "align_rapier");
     assert_eq!(
         capability::ADDITIVE,
-        ["bake_reduce", "describe_rig", "session_armature"],
+        [
+            "bake_reduce",
+            "describe_rig",
+            "session_armature",
+            "session_align",
+            "align_rapier"
+        ],
         "every capability this crate names"
     );
     // And the reply is only ever sent in answer to it, so an older client never sees it either.
@@ -1612,6 +1647,7 @@ fn session_options_from_a_peer_predating_the_target_decode_with_none() {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: None,
+            align: None,
         },
         "no character asked for is a canonical session, not a default character"
     );
@@ -2227,4 +2263,121 @@ fn a_malformed_target_is_refused_with_its_own_forms_reason() {
     ] {
         println!("{what}: {why}");
     }
+}
+
+// --------------------------------------------------------------------------------------------
+// `DMN-21`: a session asks for physics alignment and reads what it measured
+// --------------------------------------------------------------------------------------------
+
+/// The request is additive: a daemon that predates it skips it and creates the session
+/// unaligned, and an older client skips the answer. That is why `SessionInfo::align` exists — it
+/// is read off the session's stages, so "I asked and the session has none" is visible rather than
+/// assumed — and why a request nobody makes costs nothing: the field is not written at all, so
+/// the bytes are the ones a client sent before it existed.
+#[test]
+fn an_alignment_request_is_ignorable_by_a_peer_that_does_not_know_it() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct EarlierOptions {
+        mode: Mode,
+        tier: Option<String>,
+        source: SourceSpec,
+        engine_rate_hz: Option<f32>,
+        target: Option<TargetSpec>,
+    }
+    let asked = SessionOptions {
+        align: Some(AlignRequest {
+            simulator: AlignSimulator::Kinematic,
+        }),
+        ..session_options()
+    };
+    let earlier = decode::<EarlierOptions>(&encode(&asked).unwrap()).unwrap();
+    assert_eq!(earlier.mode, Mode::Live);
+    assert_eq!(earlier.target, session_options().target);
+
+    // A request nobody makes is not on the wire, and an older client's options decode as none.
+    let unasked = session_options();
+    assert_eq!(unasked.align, None);
+    let then = EarlierOptions {
+        mode: unasked.mode,
+        tier: unasked.tier.clone(),
+        source: unasked.source.clone(),
+        engine_rate_hz: unasked.engine_rate_hz,
+        target: unasked.target.clone(),
+    };
+    assert_eq!(encode(&unasked).unwrap(), encode(&then).unwrap());
+    assert_eq!(
+        decode::<SessionOptions>(&encode(&then).unwrap()).unwrap(),
+        unasked
+    );
+    round_trip(&asked);
+
+    // The answer: an older client reads the rest of the listing, and an older daemon's
+    // listing reads as "not aligned".
+    #[derive(Debug, Deserialize)]
+    struct EarlierInfo {
+        session: SessionId,
+        target: Option<String>,
+    }
+    let info = SessionInfo {
+        session: 3,
+        mode: Mode::Live,
+        tier: "canonical".into(),
+        state: SessionState::Capturing,
+        frames_in: 0,
+        frames_out: 0,
+        dropped: 0,
+        recording: None,
+        target: None,
+        align: Some(AlignSimulator::Rapier),
+    };
+    let read = decode::<EarlierInfo>(&encode(&info).unwrap()).unwrap();
+    assert_eq!((read.session, read.target), (3, None));
+    let none = SessionInfo {
+        align: None,
+        ..info
+    };
+    let bytes = encode(&none).unwrap();
+    assert_eq!(decode::<SessionInfo>(&bytes).unwrap().align, None);
+    round_trip(&none);
+}
+
+/// The stream is what the capability gates: a daemon that predates `StreamKind::Assist`
+/// cannot decode a `Subscribe` naming it, so a client looks for `session_align` before it
+/// asks. And the event is sent only to that stream's subscribers, so an older client — which
+/// cannot subscribe to it — never receives a variant it cannot decode.
+#[test]
+fn the_assist_stream_is_gated_on_its_capability() {
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    enum EarlierStreamKind {
+        Frames,
+        Poses,
+        Engine,
+        Governor,
+    }
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    enum EarlierCommand {
+        Subscribe {
+            session: SessionId,
+            streams: Vec<EarlierStreamKind>,
+        },
+    }
+    let old = Command::Subscribe {
+        session: 1,
+        streams: vec![StreamKind::Poses],
+    };
+    assert!(decode::<EarlierCommand>(&encode(&old).unwrap()).is_ok());
+    let new = Command::Subscribe {
+        session: 1,
+        streams: vec![StreamKind::Poses, StreamKind::Assist],
+    };
+    assert!(
+        decode::<EarlierCommand>(&encode(&new).unwrap()).is_err(),
+        "an older daemon cannot read it, which is what the capability is for"
+    );
+    round_trip(&Event::Assist {
+        session: 1,
+        assist: track_assist(),
+    });
 }

@@ -530,6 +530,14 @@ impl<M: Mapper> Mapper for PostMapper<M> {
         self.inner.set_calibration(calibration);
     }
 
+    fn aligns(&self) -> Option<mocap_core::protocol::AlignSimulator> {
+        self.inner.aligns()
+    }
+
+    fn drain_assists(&mut self, out: &mut Vec<mocap_core::protocol::TrackAssist>) {
+        self.inner.drain_assists(out);
+    }
+
     fn map(&mut self, frame: &Frame, style: &Style) -> Vec<PoseFrame> {
         let poses = self.inner.map(frame, style);
         let (rig, opts, tracks) = (&self.rig, &self.opts, &mut self.tracks);
@@ -768,6 +776,7 @@ mod tests {
             source: SourceSpec::Push,
             engine_rate_hz: None,
             target: None,
+            align: None,
         }
     }
 

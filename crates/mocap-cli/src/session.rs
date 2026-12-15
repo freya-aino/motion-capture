@@ -254,6 +254,7 @@ fn record_on(c: &mut Client, opts: &RecordOptions) -> Fallible<(String, u64, Sto
         // The character is the daemon's, not this command's: `CORE-10`'s per-session
         // target is for a client that names one, and no subcommand here does.
         target: None,
+        align: None,
     }))?)?;
     // Subscribing with no streams still delivers session-state events, which is all `record`
     // needs: the frames go to the Take, not over the wire.
@@ -401,6 +402,7 @@ fn replay_on(c: &mut Client, opts: &ReplayOptions) -> Fallible<Replayed> {
         // The character is the daemon's, not this command's: `CORE-10`'s per-session
         // target is for a client that names one, and no subcommand here does.
         target: None,
+        align: None,
     }))?)?;
     c.request(Command::Subscribe {
         session,

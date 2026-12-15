@@ -54,11 +54,11 @@ enum AlignArg {
 }
 
 impl AlignArg {
-    fn backend(self) -> mocap_daemon::align::AlignBackend {
+    fn simulator(self) -> mocap_core::protocol::AlignSimulator {
         match self {
-            AlignArg::Kinematic => mocap_daemon::align::AlignBackend::Kinematic,
+            AlignArg::Kinematic => mocap_core::protocol::AlignSimulator::Kinematic,
             #[cfg(feature = "rapier")]
-            AlignArg::Rapier => mocap_daemon::align::AlignBackend::Rapier,
+            AlignArg::Rapier => mocap_core::protocol::AlignSimulator::Rapier,
         }
     }
 }
@@ -188,8 +188,9 @@ enum Command {
         /// Loopback TCP address to listen on. Remote addresses are refused.
         #[arg(long)]
         tcp: Option<SocketAddr>,
-        /// Run physics alignment between the style stack and post-processing in every session
-        /// (`DEC-41`'s refinement layer), on this simulator. Off by default.
+        /// Run physics alignment between the style stack and post-processing (`DEC-41`'s
+        /// refinement layer), on this simulator, in every session that does not ask for its own
+        /// over the protocol (`DMN-21`). Off by default: without it only sessions that ask align.
         #[arg(long, value_enum)]
         align: Option<AlignArg>,
     },
@@ -388,7 +389,7 @@ fn dispatch(command: Command) -> Result<(), Failure> {
         Command::Serve { socket, tcp, align } => Ok(serve::serve(&serve::ServeOptions {
             socket,
             tcp,
-            align: align.map(AlignArg::backend),
+            align: align.map(AlignArg::simulator),
         })?),
         Command::Shutdown { socket } => Ok(serve::shutdown(socket.as_deref())?),
         Command::Record {
@@ -1121,7 +1122,8 @@ mod tests {
         }
     }
 
-    /// Physics alignment is opt-in per daemon, by name of the simulator.
+    /// A daemon-wide alignment default, by name of the simulator; a session may still ask for
+    /// its own (`DMN-21`).
     #[test]
     fn serve_takes_an_alignment_backend() {
         let cli = Cli::try_parse_from(["mocap", "serve", "--align", "kinematic"]).unwrap();

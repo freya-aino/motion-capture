@@ -127,7 +127,8 @@ what the daemon does.
 pass of its own (`mocap-physics`' grounding and `KinematicBackend` replay — which is where that
 bake's "physics alignment" step is, `mocap_physics::align` on the kinematic stand-in). The daemon runs it in every session's mapper
 (`mocap-daemon`'s `DMN-11`, `stages::PostMapper`), and by default **without** physics alignment in
-front of it: the alignment stage exists (`DMN-20`) but is opt-in per daemon, so a default
+front of it: the alignment stage exists (`DMN-20`) but is opt-in — per session (`DMN-21`) or as a daemon
+default — so a default
 session applies the pass to the canonical solve's output. The daemon switches both `checks` and `reapply_ik` off — for cost,
 with the figures above, and the second of those means **the daemon's sessions do not de-skate**:
 they keep the temporal cleanup and the channels only. Nothing is excluded there for causality,

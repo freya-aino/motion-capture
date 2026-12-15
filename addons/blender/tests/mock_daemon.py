@@ -40,9 +40,14 @@ CAPABILITIES = [
     # `CORE-13`: `SessionOptions::target` may carry an inline armature. This mock advertises the
     # name because the real daemon does and `test_daemon_launch.py` holds the two lists equal,
     # **not** because this mock builds a rig from one -- it stores whatever `target` it is sent
-    # and answers `DescribeRig` from the canonical rig either way. No addon code path sends an
-    # armature yet; that client half is its own item.
+    # and answers `DescribeRig` from the canonical rig either way. The addon sends one since
+    # `ADD-12`; the tests that care use their own handlers.
     "session_armature",
+    # `DMN-21`: `SessionOptions::align` and the `Assist` stream. Advertised because the real
+    # daemon does, and **not** honoured: this mock aligns nothing and never sends an assist. No
+    # addon code path asks for alignment. `align_rapier` is absent, as it is from a daemon built
+    # without the solver, which is the one this suite launches.
+    "session_align",
 ]
 
 

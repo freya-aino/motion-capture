@@ -34,8 +34,9 @@ pub struct ServeOptions {
     pub socket: Option<PathBuf>,
     /// Loopback TCP address to listen on. Remote addresses are refused.
     pub tcp: Option<SocketAddr>,
-    /// Physics alignment for every session, on this simulator; `None` runs without it.
-    pub align: Option<mocap_daemon::align::AlignBackend>,
+    /// Physics alignment for a session that does not ask for its own, on this simulator
+    /// (`DaemonConfig::align`); `None` aligns only the sessions that ask (`DMN-21`).
+    pub align: Option<mocap_core::protocol::AlignSimulator>,
 }
 
 impl ServeOptions {
@@ -95,12 +96,11 @@ pub fn start(opts: &ServeOptions) -> Fallible<Daemon> {
     let mut config = DaemonConfig::new(Rig::canonical());
     config.socket = socket;
     config.tcp = tcp;
-    if let Some(backend) = opts.align {
-        config.stages = mocap_daemon::align::stages_aligning(
-            &config.rig,
-            backend,
-            mocap_physics::align::AlignOptions::default(),
-        )?;
+    if let Some(simulator) = opts.align {
+        // Refused here, before anything is bound, if this build cannot honour it — rather than
+        // on the first session a client creates.
+        mocap_daemon::align::AlignBackend::from_request(simulator)?;
+        config.align = Some(mocap_core::protocol::AlignRequest { simulator });
     }
     Ok(Daemon::start(config)?)
 }
@@ -118,12 +118,13 @@ pub fn serve(opts: &ServeOptions) -> Fallible<()> {
         None => println!(
             "stages  the daemon's shipped factory: pass-through extraction, the canonical solve \
              behind the procedural style stack, post-processing, an identity retarget, the \
-             engine resampler"
+             engine resampler; physics alignment for a session that asks for it"
         ),
-        Some(backend) => println!(
-            "stages  the shipped factory with physics alignment on {backend:?} between the style \
-             stack and post-processing. The joints follow the solve under the oracle action, \
-             not a trained policy, and the root is held on it by a residual wrench"
+        Some(simulator) => println!(
+            "stages  the shipped factory, with physics alignment on {simulator:?} between the \
+             style stack and post-processing for every session that does not ask for its own. \
+             The joints follow the solve under the oracle action, not a trained policy, and the \
+             root is held on it by a residual wrench"
         ),
     }
     // Said on every run, because a daemon that is listening is not a motion capture system:

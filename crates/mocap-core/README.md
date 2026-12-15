@@ -1,6 +1,6 @@
 # 02 Interchange Format: the Perception Stream
 
-Status: implemented · Owner: freya · Last revised: 2026-12-15
+Status: implemented · Owner: freya · Last revised: 2026-12-16
 
 ## Purpose
 The only contract between extraction and the mapper. It MUST be sufficient for the mapper to work without ever seeing an image, and MUST be producible by non-camera sources (recorded mocap files, other trackers, synthetic generators used to train the policy).
@@ -673,6 +673,27 @@ the one additive payload that cannot be skipped.
 **`SessionInfo::target` is `TargetSpec::name()`**, whichever form arrived. A client that asked for
 a character wants to know it got *that* one, not which form it travelled in.
 
+## `DMN-21`: a session asks for physics alignment and reads its figures
+
+`SessionOptions::align: Option<AlignRequest>` asks for physics alignment on a simulator
+(`AlignSimulator::Kinematic` or `Rapier`); `SessionInfo::align: Option<AlignSimulator>` reports
+what the session aligns on; `Event::Assist { session, assist: TrackAssist }` on
+`StreamKind::Assist` carries one track's per-frame figures — the residual wrench as fractions of
+body weight, root and joint error, contacts, and the restart and divergence flags. The daemon
+half is `mocap-daemon`'s SPEC, *Asking for alignment*.
+
+### Version impact: minor, with a capability for the stream
+
+Both fields are additive, `#[serde(default)]`, and **not written when `None`**, so a client that
+does not use them sends exactly the bytes it sent before
+(`an_alignment_request_is_ignorable_by_a_peer_that_does_not_know_it` compares them). An older
+daemon skips the request and creates the session unaligned; that is visible rather than silent,
+because its listing has no `align` and decodes as none. The new `StreamKind` variant is not
+ignorable — an older daemon cannot decode a `Subscribe` that names it — so
+`capability::SESSION_ALIGN` = `session_align` gates it, and `capability::ALIGN_RAPIER` =
+`align_rapier` says the daemon can align on the solver at all
+(`the_assist_stream_is_gated_on_its_capability`). One assist is **169 bytes** of CBOR.
+
 ## What still does not happen
 
 Each of these is a type and a test; the work that makes it *do* something is in another crate,
@@ -707,13 +728,12 @@ and for two of them the daemon half has now landed while the client half has not
 - **`CORE-10`/`CORE-13`**: a session can be given a character and its poses are that
   character's (`DMN-12`), and as of `CORE-13` an **imported** character too: the 55-bone
   Mixamo-renamed hierarchy `mocap bake --target` bakes is handed to a session inline and driven,
-  over a real socket, with its own 55 joints read back from `DescribeRig` (`DMN-19`). What has
-  still never happened is a client sending one: the armature on the wire is assembled by a test
-  from `mocap-io`'s importer, and **no DCC has exported a character into a session** — the
-  Blender addon has no armature client half at all (it sends the `CORE-10` diff a proportion fit
-  produces), and no engine or DCC has consumed the result either way. The addon's capability
-  mirror does not yet know `session_armature`, which is a filed addon item rather than a
-  protocol gap.
+  over a real socket, with its own 55 joints read back from `DescribeRig` (`DMN-19`). Since
+  `ADD-12` the Blender addon sends the armature it stands on, gated on `session_armature` (the
+  integration plan's `ADD-12` row has its measurements); no engine has consumed the result.
+- **`DMN-21`**: a session can ask for alignment and a client receives the figures, asserted over
+  a real socket by the in-repo Rust client. No DCC client asks: the addon mirrors the names and
+  the stream kind and nothing more.
 
 No camera-staged or reduced output has been looked at by anyone, and no rig-described output has
 been consumed by a client.
@@ -885,10 +905,9 @@ it now, so the distinction has closed rather than been argued away.
 `SessionOptions::target: Option<TargetSpec>` with the imported 55-bone Mixamo hierarchy driven by
 a session over a real socket, its joints read back from `DescribeRig`, and the conformance
 refusal still carrying its report (see "`CORE-13`: a session can be handed a whole armature").
-What is left of its acceptance criterion is a **client** that sends one: the Blender addon has no
-armature half and its capability mirror does not know `session_armature`, which is filed in
-[the addon's spec](../../addons/blender/SPEC.md) — the registry that owes it — exactly as
-`CORE-12`'s client half was filed there as `ADD-2` and has since landed.
+Its client half, the Blender addon sending one, was filed in
+[the addon's spec](../../addons/blender/SPEC.md) as `ADD-12` — exactly as `CORE-12`'s client half
+was filed there as `ADD-2` — and both have since landed.
 
 **This file crossed the SPEC/README boundary four times in two days, and the rule changed rather
 than the name.** `CORE-11` emptied the registry and the spec became a `README.md` the same day;
