@@ -5,7 +5,7 @@ Status: implemented, unvalidated (no dynamics solver) · Owner: freya · Last re
 ## Physical Body
 The Physical Body **is the Canonical Rig** ([mocap-rig](../mocap-rig/SPEC.md)) plus physical properties (mass, inertia, collision shapes, actuators), so its bones and joints map one-to-one onto Canonical Motion and no mapping step sits between the IK-replicated target and the policy. The face is excluded. The rig's system bones are not simulated: `com` is read from the body state, and `root` follows the pelvis ground projection.
 - Articulated tree of rigid links (pelvis root, spine, neck/head, arms, legs, and **five-digit hands**: palm plus three phalanges per finger and thumb; the face is not simulated).
-- Per link: mass, inertia, collision shapes. Derived from body proportions using anthropometric tables (De Leva-style segment ratios) scaled by subject height/mass, so the body can be matched to the performer or character.
+- Per link: mass, inertia, collision shapes. Derived from body proportions using anthropometric tables (De Leva-style segment ratios) scaled by subject height/mass, so the body can be matched to the performer or character. A link may also carry **pads** — contact spheres whose lowest point at rest is a named rig marker (`PHY-11`) — so a contact the retargeter plants on a marker is a point the body can touch the floor with.
 - Per joint: type (spherical/revolute), limits (soft/hard), actuator model: PD controller with target angle output by the policy (default), torque limits, optional damping. Muscle models are out of scope.
 - Described in a data file (TOML/RON), not hardcoded, so alternate bodies can be loaded.
 - Hands (roadmap 0.7): constrained articulated finger chains attached to the wrist; decision on RL vs per-frame optimisation deferred. Face: **kinematic** (decided): blendshape weights from the Perception Stream pass through a smooth, limit-aware solver (temporal filtering, per-shape ranges, mutually exclusive shapes), no rigid-body simulation.
@@ -73,7 +73,9 @@ The residue is not zero and is not pretended to be: the lowest corner of the toe
 plane by 1.3e-5 m on the canonical body and 1.49e-5 m on the retargeter's, which is where eight
 box corners happen to fall against `y = 0` and not a tolerance anyone chose. Ground penetration
 clamps at zero, so a rest pose reads exactly 0 and the clearance is only visible through
-`grounding::ground_offset`.
+`grounding::ground_offset`. Since `PHY-11` the body's lowest point is the heel pad rather than the
+toe box, and it sits 3.2e-7 m *under* the plane — the rig's own heel marker's float error,
+inherited on purpose (below).
 
 What this does **not** fix: D2. A legal in-limit pose still reads 0.134 m of self-penetration
 in the legs, and nothing here is a dynamics result. `PHY-2`, below, settled which half of D2 is
@@ -419,6 +421,91 @@ Decided (was an open question): matching a female performer uses the **male tabl
 height and mass**, at 6.5 mm of centre of mass and 6.5 % of whole-body inertia, and the female
 table ships only if `PHY-4` makes the per-segment error observable.
 
+### A heel where the rig's heel marker is (`PHY-11`, [`DEC-41`](../../docs/adr/dec-41-physics-refines-motion.md))
+
+The first thing a solver found (D13) was a hole in the body, and it was first misread. Dropped in
+its rest pose with no reference, `RapierBackend` toppled backwards onto its pelvis, and the
+finding was filed as "the canonical body cannot stand" with a balance drop proposed as the
+acceptance test for fixing it. [`DEC-41`](../../docs/adr/dec-41-physics-refines-motion.md)
+records why that headline was wrong for this system — the simulation **refines** Canonical Motion
+from the retargeter and is never run without a reference, so standalone balance is a non-goal —
+and what the defect underneath was. The foot box is centred on the ankle-to-toe bone, which tilts
+about 32° nose-down in the rest pose, so its sole is a ramp: front edge on the floor at
+`z = +0.064`, rear edge floating **5.9 cm up** at `z = -0.031`, and nothing under or behind the
+ankle touching. The rig's heel marker is at `y = 0.0000, z = -0.0407` — on the floor, 2.6 cm
+behind the ankle — and the retargeter's foot solver plants heels on exactly that marker
+(`canonical.rs`, `pivots()`), on every rig, because the marker is required. So Canonical Motion
+could say *heel planted* and the Physical Body had no point to do it with: every heel strike was
+pushed to the forefoot, and `foot_skate` and penetration then penalised the body's shape rather
+than the motion. That is what D13 cost, and realising the planted heel is the acceptance.
+
+**The fix is a pad: a contact sphere whose lowest point at rest is a named rig marker.** A
+`[[segment]]` in `data/body.toml` may carry `pads = [{ marker, radius }]`; `body::link_of`
+resolves the marker on the rig at rest, lifts it by the radius along the root's up axis and
+stores the centre in link-local coordinates, so the *position* is the rig's and only the radius
+is this file's (`BODY_SCHEMA` 1 → **2**; `desc_hash` covers the pads, so a checkpoint recorded
+against the heel-less body is refused). `Link::contact_spheres()` is the one expansion every
+consumer now reads — the shape's eight corners or capsule spheres, then the pads — and the
+retargeter's `derived_body` scales pads with the rest of the link. The foot segments each carry one
+heel pad of radius `0.0115 H` (0.020 m at the reference subject). The acceptance is asserted
+three ways: `the_heel_pad_rests_on_the_rigs_heel_marker` (the pad's lowest point *is* the marker,
+to 1e-6 m, behind the ankle and on the floor), `the_rest_pose_is_statically_stable_once_it_has_a_heel`
+(14 contacts and a positive support margin through `KinematicBackend`) and, on the solver,
+`the_solver_resolves_the_planted_heel_as_a_contact` (a load-bearing contact behind each ankle two
+steps into the grounded rest pose).
+
+| Number | Before | After | What measured it |
+| --- | --- | --- | --- |
+| Lowest point of the body at rest | toe-box corner, 1.3e-5 m *above* the plane | **heel pad, 3.2e-7 m *under* it** — the heel marker's own float error, inherited on purpose | `grounding::ground_offset`, `metrics::penetration_depth` |
+| Same, on the retargeter's fixture body | 1.49e-5 m above | **3.8e-7 m under** | `collision::ground_penetration` |
+| Rear edge of the support polygon at rest | `z = +0.031` (forefoot) | **`z = -0.0407`** (the heel) | `metrics::support_polygon_margin` |
+| Support-polygon margin at rest, centre of mass at `z = -0.0072` | **−0.0708 m** (outside) | **+0.0335 m** (inside) | `metrics::support_polygon_margin` |
+| Contacts at rest, `KinematicBackend` | 12 (forefoot corners) | **14** (and the two heels) | `KinematicBackend::contacts` |
+| Solver: contact behind the ankle, grounded rest pose | none; nearest foot contact 78 mm ahead | **one per foot, bearing load** | `rapier::remeasure` |
+| Solver: solved normal forces, 1 s into a grounded rest pose | 716.11 N (0.2 s) | **710.87 N** against a weight of 716.13 N (−0.73 %) | `rapier::remeasure` |
+| `collidable_pairs`, canonical body | 1263 | 1263 | `metrics::collidable_pairs` |
+| Self-penetration at rest over that set | 0 | 0 | `metrics::self_penetration` |
+| In-limit sweep maximum, canonical body | 0.13422 m (`thigh_l x shin_r`) | 0.13422 m, same pair | `metrics::self_penetration` |
+| `PHY-2`'s finger-thin-legs fiction (0.09244 scale) | 8.48 mm, `index_3_r x middle_3_r` | **9.64 mm, `foot_l x foot_r`** — the sweep's ±13.5° of hip adduction swings one heel through the other; the fingers still read 8.48 mm | `metrics::in_limit_sweep` |
+
+**What the heel moved downstream, each re-measured and re-pinned.** Three consumers had pinned
+the heel-less body without knowing it:
+
+- **`mocap-retarget` stage 6 accepted nothing.** The relaxation's first candidate on the
+  arms-through-torso fixture pitches the unconstrained feet nose-up, which a toe ahead of the
+  ankle survives (it rises) and a heel behind it does not (it sinks): the candidate read
+  **0.57 mm** of ground penetration against a 0.1 mm tolerance, the accept rule threw it away,
+  and the stage returned with `accepted: 0`. Pinning the root never held the feet. Stage 6 now
+  holds every contact sphere that is on the floor on entry as a **strict** task through the
+  relaxation (`cleanup::push_ground_hold_tasks`) — strict, because at weight 1 the hold moved the
+  candidate from 0.57 mm to 0.50 mm and changed nothing. The fixture now accepts **13 passes**
+  and comes out **1.71e-4 m** on the floor (was exactly 0 with 16 passes, on a body with no heel
+  to sink); the 48 legal poses still read 1.17e-7 m. The hold also moves what the relaxation does
+  to a leg: an overlap between the legs is relieved at the knee with the foot where it was, not by
+  sliding the foot, so the foreign round trip with the relaxation on reads **0.058 rad on a shin**
+  where it read 0.034 rad on a thigh — still under the proportioned clone's 0.065 rad, which is
+  the claim that test makes.
+- **`mocap-rl`'s `sit`** measured its foot clearance on the box's forefoot corner, 0.0388 m up;
+  the foot link's lowest point is now its heel, **0.0061 m** clear at `MIN_SIT_FLEXION`. The
+  contact set is unchanged: pelvis and shins planted, feet clear.
+- **Rapier's limits test regressed, and the cause was the solver's, not the heel's.** With a heel
+  to land on, the dropped body falls forward and its weight passes through a toe link, and the
+  toe's twist came out **0.024 rad past its box** (0.0126 rad by the rig's cone-plus-twist
+  predicate, against `PHY-4`'s 1e-2). Rapier's joint limits are already rigid (softness 1e6 Hz);
+  what did not converge was the single projected-Gauss-Seidel pass per solver iteration on a link
+  with a 1e-4 armature carrying 73 kg. `RapierConfig::internal_pgs_iterations` is **4** now, and
+  the excess is exactly 0 over the 600-step fall at no measured cost (the table is on the field).
+  Drop-settle moved with the heel too — the body lands heels-and-forefoot and settles **2.121 mm**
+  into the contact softness where it read 0.767 mm — still inside the 5 mm; the repeat-run
+  divergence is **6.905e-4 rad** before and after, which is one ulp of `Quat::angle_to` in f32,
+  and the energy drift with gravity off is 0.38 %.
+
+**What this does not do.** It does not make the body balance, and nothing asks it to: dropped
+from rest with rest targets and no reference it now falls *forward* onto its chest instead of
+backwards onto its pelvis, and that is not a scenario this system runs
+([`DEC-41`](../../docs/adr/dec-41-physics-refines-motion.md)). The acceptance was never a stand;
+it was a heel the reference can plant and the body can put down.
+
 ## Simulation backends
 All simulation sits behind a `PhysicsBackend` trait: `reset`, `step(actions) → state`, `set_state`, `contacts`, batched where supported. The trait is object safe, so a backend can be chosen at run time.
 
@@ -427,26 +514,28 @@ All simulation sits behind a `PhysicsBackend` trait: `reset`, `step(actions) →
 **The default is `Unreachable`**, with `UNDECLARED_FALL_REACHABILITY` as the reason, and that is the whole point of putting the declaration here. `Reachable` would turn a backend's silence into a fall rate of zero — the structural zero `RL-8` exists to remove — while an undeclared backend now reports the *absence* of a number until somebody answers for it; a backend that can fall says so in one line. `a_backend_that_declares_nothing_says_a_fall_is_unreachable` asserts the default on a backend that implements nothing else, and `mocap-rl`'s `a_backend_that_declares_nothing_about_falls_is_evaluated_and_reports_no_rate` asserts that such a backend runs through the whole evaluation harness and comes out `NotMeasurable`. The declaration used to be a **local** `FallCapable` trait in `mocap-rl` with one implementation, so a backend written elsewhere could reach a consumer that had never been told whether falls happen in it; that trait is deleted, not kept in parallel, and `FallReachability` and `KINEMATIC_CANNOT_FALL` are this crate's. What is left of the pair is the answer only `PHY-4` can give: `Reachable`.
 1. **Rapier backend (landed, behind the `rapier` feature)**: reduced-coordinate multibody, CPU, deterministic to a stated tolerance. The reference implementation, and the first backend here that answers `FallReachability::Reachable` (`PHY-9`, below). `RapierBackend` in `src/rapier.rs` implements all eight trait methods; the feature stays **non-default**, so nothing in CI's default run depends on it and `mocap-physics` is still dependency-free by default. [`DEC-23`](../../docs/adr/dec-23-dependency-policy.md) unblocked it by finding that the "no-new-dependencies rule" it was held up by had been written down nowhere; the earlier claim that `rapier3d` was *unreachable* was false and is withdrawn — `cargo add --dry-run` resolves `rapier3d v0.36.1`, and only crates.io's *web* API 403s an unknown user agent while `index.crates.io` answers.
     **Multibody was used; the impulse-joint fallback was not taken**, and the reason it was held in reserve turned out not to hold — Rapier's motor support on multibody joints is not thinner than on impulse joints, because `MultibodyJoint::velocity_constraints` builds motor constraints from `motor_axes` through the same `unit_joint_motor_constraint`. So the backend has the articulated-body inertia `KinematicBackend` lacks.
-    What its tests establish, under `#[cfg(feature = "rapier")]` — 7 tests, taking the crate from 97 to **104** with the feature on: settled lowest point within **0.767 mm** of `KinematicBackend`'s against the 5 mm allowed; kinetic energy drifting under **1 %** over 240 steps with gravity, joint damping and actuation off; the rig's own `hard` predicate never violated; repeat runs agreeing to **0.0 m** in the root translation — bit-identical — and **6.905e-4 rad** in every joint rotation over 240 steps, against asserted tolerances of 1e-6 and 1e-3; a state written in coming back out with its velocities; and a misshaped action batch refused.
+    What its tests establish, under `#[cfg(feature = "rapier")]` — 7 tests, and with the 3 below that re-measure the metrics the crate goes from 101 to **111** with the feature on: settled lowest point within **2.121 mm** of `KinematicBackend`'s against the 5 mm allowed (0.767 mm before `PHY-11`'s heel; the body now lands heels-and-forefoot and settles that far into the contact softness); kinetic energy drifting under **1 %** over 240 steps with gravity, joint damping and actuation off; the rig's own `hard` predicate never violated; repeat runs agreeing to **0.0 m** in the root translation — bit-identical — and **6.905e-4 rad** in every joint rotation over 240 steps, against asserted tolerances of 1e-6 and 1e-3; a state written in coming back out with its velocities; and a misshaped action batch refused.
     **The relaxed determinism was necessary, not merely permissive.** [`DEC-24`](../../docs/adr/dec-24-rapier-backend.md) relaxed bit-identity to permit Rapier's `parallel` feature — but `parallel` is *not* enabled and repeats diverge anyway, because floating-point reduction order in the island solver is enough on its own. At bit-identity this backend could not have met the criterion at any feature set. `KinematicBackend` keeps the stricter guarantee, and the asymmetry is forced rather than chosen.
     **Three model choices were needed that the decision did not anticipate**, each argued from a measurement rather than picked: **armature** of 1e-4 kg m² per joint degree of freedom, because this body's principal moments span a factor of **1.3 million** — a distal phalanx's 4.058e-8 against a thigh's 5.194e-2 — and f32 cannot invert an augmented mass matrix with that spread; without it the drop test reached a root height of **2.03e16 m within 25 steps**, in free fall, with no contact involved. At that value the armature dominates the distal links, so **finger dynamics here are the armature's rather than the phalanx's**, which is consistent with [`DEC-38`](../../docs/adr/dec-38-hand-control.md) giving the policy no control of them. **Joint motors in place of torques this crate applies**, because `pd_torque`'s law applied as a torque integrates its damping explicitly and needs `kd·dt/I < 2`, which for a phalanx is about **21** — Rapier solves a motor's spring-damper implicitly and is stable at any gain, so the motors are driven from the same per-group `kp`/`kd`/`torque_limit`. And **self-contacts disabled**, which follows from [`DEC-2`](../../docs/adr/dec-02-self-penetration-gate.md) rather than being new: `RIG-8` measured 63 of 1326 link pairs overlapping in the rest pose, resolving them threw the body 10 m upward on the first frames, and `self_penetration` compares poses rather than constraining them — `KinematicBackend` has no self-collision either, so the oracle agrees.
-    **The metrics have been re-measured against it, and the body does not stand.** Most published
+    **The metrics have been re-measured against it, and the first thing the solver found was D13.** Most published
 figures are functions of `(Body, BodyState)` — penetration depth, self-penetration, limit excess,
-the support-polygon margin — so a solver cannot move them except by moving the state, and on the
-settled poses both backends read 0 m of self-penetration over the collidable set and **0 rad of
-limit excess**, which is the only evidence so far that Rapier's per-axis box did not let the solver
-leave the rig's cone. The trajectory claims are another matter. Dropped 0.3 m in the rest pose with
-rest targets and given 6 s, `KinematicBackend` settles on its feet and toes with the root at
-0.8957 m, zero tilt, zero skate and zero drift; `RapierBackend` **topples backwards onto its
-pelvis** — root at 0.1124 m, tilt 1.4587 rad, `fallen` true, 0.767 mm of penetration, 8.159 mm of
-foot skate and 7.064 mm of root drift over the following second. Filed as **D13**: the rest pose is
-statically unstable, with the centre of mass 70.8 mm behind the rear edge of a support polygon that
-begins 78 mm forward of the ankle, because the foot box tilts about 32° nose-down and there is no
-heel on the ground. The left column's zeros were never physics — they are **D9**, the stand-in
-being unable to sink, tilt, skate or fall. One figure does come out right and is worth keeping:
-the solved normal forces sum to **716.11 N against a weight of 716.13 N**, which on a backend that
-solves for them is an independent check rather than, as in `KinematicBackend`, a division of the
-weight among its contacts.
+the support-polygon margin — so a solver cannot move them except by moving the state, and
+`the_pose_space_metrics_do_not_depend_on_the_backend` pins it: one state written into both
+backends reads the same through each. The trajectory claims are the backend's own. Dropped in the
+rest pose with rest targets, `KinematicBackend` settled on its feet with zero tilt, skate and
+drift and `RapierBackend` toppled backwards onto its pelvis — the left column's zeros were never
+physics but **D9**, the stand-in being unable to sink, tilt, skate or fall. The toppling was first
+read as "the body cannot stand", with a balance drop proposed as the acceptance test for the fix;
+[`DEC-41`](../../docs/adr/dec-41-physics-refines-motion.md) records why that was wrong — the
+simulation refines a reference and is never run without one — and the defect underneath: a
+support polygon beginning 78 mm forward of the ankle with the centre of mass 70.8 mm behind its
+rear edge, because the foot box tilts 32° nose-down and **nothing touched the ground where the
+rig's heel marker is**. That is `PHY-11`, above. Two figures are kept as evidence about the
+solver: the solved normal forces sum to **710.87 N against a weight of 716.13 N** one second into
+a grounded rest pose, which on a backend that solves for them is an independent check rather
+than, as in `KinematicBackend`, a division of the weight among its contacts; and the solver
+reports the planted heel as a load-bearing contact behind each ankle, which is the acceptance
+`PHY-11` asked for.
 
     **The joint mapping remains the deepest approximation, and it is spot-checked rather than bounded.** The rig's `hard` limits are a cone-plus-twist projection in quaternion space ([`DEC-4`](../../docs/adr/dec-04-limits-projection.md)) while Rapier offers per-axis ranges, which is a box and a *superset* of the cone: the solver may therefore permit a pose the cone forbids. The limits test shows this does not happen on a drop-and-settle trajectory where the motors hold the pose near rest; it does not show that it cannot happen under an adversarial action sequence, which is exactly what a trained policy would supply. **State is written by rebuilding the world**, not by posing the bodies: a multibody's pose is its generalized coordinates and `MultibodyLink::local_to_world` is private, so `reset` and `set_state` rebuild 53 bodies, their colliders and 52 joints. Exact, paid only at episode boundaries, and the first thing to optimise if RL reset rates make it matter.
 2. **Kinematic backend (landed, CI)**: no dependencies, deterministic, the backend CI and the metrics tests run against, the oracle the Rapier backend is to be validated against, and the one backend that declares a fall **unreachable** in it (`PHY-9`, above). Ballistic root under gravity, a first-order PD law on the joints (the saturated actuator torque read as a commanded angular velocity against its own damping, so a joint relaxes onto its target with time constant `kd / kp`), hard-limit clamping, and inelastic ground contact by lifting the body out of the plane, by exactly `grounding::ground_offset_world` when that offset is a lift. It has **no articulated-body inertia and no constraint solver**: joints do not react on their parents, limb mass does not move the root, contact forces are not solved (the reported force is each contact's share of the body weight) and nothing is conserved. It is a behavioural stand-in, not physics, and no claim about dynamics may rest on it. What its tests do establish: free fall follows ½gt² to 1e-3 over 1 s at dt = 1/240, a settled body neither penetrates by more than 1 mm nor drifts by more than 1 mm over 2 s and settles on its feet or toes rather than on a hip — **which is now known to be an artefact**: the same drop under `RapierBackend` topples backwards onto the pelvis, because the rest pose's centre of mass is 70.8 mm outside its support polygon (**D13**). The test is still true of this backend; it is just not a fact about the body, a target equal to the current rotation moves no joint at all, two runs are bit-identical, and stepping never injects energy with gravity and damping off.

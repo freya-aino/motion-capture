@@ -194,7 +194,7 @@ impl KinematicBackend {
         let contacts = &mut self.contacts[env];
         contacts.clear();
         for (link, l) in self.body.links.iter().enumerate() {
-            for (c, r) in l.shape.contact_spheres(l.com_local) {
+            for (c, r) in l.contact_spheres() {
                 let p = self.scratch.point(l.joint, c);
                 let depth = cfg.ground_y + r - p[1];
                 if depth > -1e-3 {

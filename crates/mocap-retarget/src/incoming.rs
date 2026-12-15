@@ -676,9 +676,15 @@ mod tests {
         let (worst_root, worst_angle, name, relaxed) = round_trip(4);
         assert!(relaxed > 0, "the fixture must give it something to relieve");
         assert!(worst_root < 1e-3, "pelvis came back {worst_root} m off");
-        // Measured: 0.034 rad on a thigh, where the clone reads 0.065 rad. The relaxation
-        // costs this round trip almost nothing, because stage 3's own loss already dominates.
-        assert!(worst_angle < 0.04, "{name} came back {worst_angle} rad off");
+        // Measured: 0.058 rad on a shin, where the clone reads 0.065 rad. It read 0.034 rad on
+        // a thigh before `PHY-11`: stage 6 now holds the planted feet strictly through the
+        // relaxation (`cleanup::push_ground_hold_tasks`), so an overlap between the legs is
+        // relieved at the knee with the foot where it was rather than by sliding the foot, and
+        // the shin pays for it. Still under the clone, which is the claim.
+        assert!(
+            worst_angle < 0.065,
+            "{name} came back {worst_angle} rad off"
+        );
     }
 
     /// Confidence and channels on the way in: a bone the foreign rig does not carry is marked

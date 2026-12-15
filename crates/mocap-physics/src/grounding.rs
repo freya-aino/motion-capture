@@ -27,7 +27,7 @@ use mocap_rig::kinematics::{WorldPose, fk};
 pub fn lowest_point(body: &Body, w: &WorldPose) -> f32 {
     let mut lowest = f32::INFINITY;
     for l in &body.links {
-        for (c, r) in l.shape.contact_spheres(l.com_local) {
+        for (c, r) in l.contact_spheres() {
             lowest = lowest.min(w.point(l.joint, c)[1] - r);
         }
     }
@@ -159,7 +159,7 @@ mod tests {
         let w = fk(&body.rig, &pose);
         let mut lowest = (f32::INFINITY, "");
         for l in &body.links {
-            for (c, r) in l.shape.contact_spheres(l.com_local) {
+            for (c, r) in l.contact_spheres() {
                 let y = w.point(l.joint, c)[1] - r;
                 if y < lowest.0 {
                     lowest = (y, &body.rig.joints[l.joint].name);

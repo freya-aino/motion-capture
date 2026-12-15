@@ -1929,8 +1929,9 @@ mod tests {
     /// sit a flight phase.
     ///
     /// Measured at [`MIN_SIT_FLEXION`]: the pelvis and both shins within the millimetre
-    /// [`PLANTED_TOLERANCE`] allows — the shins by 0.039 mm — the heels **0.0388 m** clear of
-    /// the floor and the toe boxes 0.1429 m, the root **0.8278 m** below where it stands — 6.26 times
+    /// [`PLANTED_TOLERANCE`] allows — the shins by 0.039 mm — the heels **0.0061 m** clear of
+    /// the floor (`PHY-11`'s heel pad; the box's forefoot corner read 0.0388 m before the foot
+    /// had a heel) and the toe boxes 0.1429 m, the root **0.8278 m** below where it stands — 6.26 times
     /// [`MAX_CROUCH_DROP`], which is why a sit is not a deeper crouch — and the hip clamp
     /// moving the pose by exactly 0 rad.
     #[test]
@@ -1974,8 +1975,10 @@ mod tests {
                 .position(|l| l.joint == body.rig.idx(name))
                 .expect("a link")
         };
+        // Since `PHY-11` the foot link's lowest point is its heel pad, so this is the heel's
+        // own clearance; 0.0388 m was the box's forefoot corner, with no heel to measure.
         let heel = clearance(&body, &state, link("foot_l"));
-        assert!((heel - 0.0388).abs() < 5e-4, "the heel is {heel} m clear");
+        assert!((heel - 0.0061).abs() < 5e-4, "the heel is {heel} m clear");
         let toe = clearance(&body, &state, link("toe_l"));
         assert!((toe - 0.1429).abs() < 5e-4, "the toe box is {toe} m clear");
         let shin = clearance(&body, &state, link("shin_l"));

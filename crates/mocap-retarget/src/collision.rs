@@ -133,6 +133,11 @@ pub fn derived_body(rig: &Rig, joint_of: impl Fn(usize) -> Option<usize>) -> Bod
             com_local: scale(l.com_local, r),
             inertia: l.inertia.map(|i| i * r.powi(5)),
             shape: scaled_shape(l.shape, r),
+            pads: l
+                .pads
+                .iter()
+                .map(|(c, pr)| (scale(*c, r), pr * r))
+                .collect(),
             bones: l.bones.iter().filter_map(|b| joint_of(*b)).collect(),
         });
     }
@@ -182,9 +187,9 @@ fn scaled_shape(s: Shape, r: f32) -> Shape {
 fn deepest(body: &Body, w: &WorldPose, a: usize, b: usize) -> Option<Overlap> {
     let (la, lb) = (&body.links[a], &body.links[b]);
     let mut worst: Option<Overlap> = None;
-    for (ca, ra) in la.shape.contact_spheres(la.com_local) {
+    for (ca, ra) in la.contact_spheres() {
         let pa = w.point(la.joint, ca);
-        for (cb, rb) in lb.shape.contact_spheres(lb.com_local) {
+        for (cb, rb) in lb.contact_spheres() {
             let pb = w.point(lb.joint, cb);
             let d = distance(pa, pb);
             let depth = ra + rb - d;
@@ -439,11 +444,19 @@ mod tests {
         let rig = Rig::canonical();
         let body = source_body(&rig);
         let pose = rest_pose(&rig);
-        assert_eq!(ground_penetration(&body, &pose, 0.0), 0.0);
+        // Since `PHY-11` the lowest point is the heel pad, resting on the rig's heel marker --
+        // which Rigify places 0.33 µm under the plane; scaled onto this body, 0.38 µm. So the
+        // figure is no longer exactly 0 but the marker's own float error, and grounding would
+        // *lift* by it rather than drop by the toe box's 1.49e-5 m.
+        let depth = ground_penetration(&body, &pose, 0.0);
+        assert!(
+            depth > 0.0 && depth < 1e-6,
+            "the heel's sub-micron dip, got {depth}"
+        );
         let offset = mocap_physics::grounding::ground_offset(&body, &pose, 0.0);
         assert!(
-            offset < 0.0 && offset > -1e-4,
-            "the note says -1.49e-5 m, got {offset}"
+            (offset - depth).abs() < 1e-9,
+            "the note says +3.8e-7 m, got {offset}"
         );
     }
 

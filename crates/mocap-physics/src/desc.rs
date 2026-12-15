@@ -33,6 +33,20 @@ pub struct SegmentDesc {
     /// as a fraction of bone length.
     pub gyration: [f32; 3],
     pub shape: ShapeDesc,
+    /// Contact pads: extra contact spheres on this link, each placed so that its lowest point at
+    /// rest is a named rig marker. The position is therefore the rig's; only the radius is this
+    /// description's. Empty for every segment but the feet, which carry a heel (`PHY-11`).
+    #[serde(default)]
+    pub pads: Vec<PadDesc>,
+}
+
+/// A contact sphere whose lowest point at rest is a rig marker.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct PadDesc {
+    /// Name of the rig marker the pad rests on. It must sit on one of the segment's bones.
+    pub marker: String,
+    /// Radius as a fraction of subject height.
+    pub radius: f32,
 }
 
 /// Collision shape in subject-relative units.
@@ -213,6 +227,11 @@ impl BodyDesc {
                     h.f32(radius);
                 }
             }
+            for pad in &s.pads {
+                h.str("pad");
+                h.str(&pad.marker);
+                h.f32(pad.radius);
+            }
         }
         for a in &self.actuators {
             h.str(&format!("{:?}", a.group));
@@ -308,7 +327,7 @@ mod tests {
 
     #[test]
     fn a_duplicated_bone_is_rejected() {
-        let src = "schema = 1\n\
+        let src = "schema = 2\n\
              [[segment]]\nbones = [\"pelvis\"]\ngroup = \"torso\"\nmass_fraction = 0.5\n\
              com_ratio = 0.5\ngyration = [0.3, 0.3, 0.3]\nshape = { kind = \"sphere\", radius = 0.1 }\n\
              [[segment]]\nbones = [\"pelvis\"]\ngroup = \"torso\"\nmass_fraction = 0.5\n\
@@ -322,7 +341,7 @@ mod tests {
 
     #[test]
     fn a_segment_without_an_actuator_is_rejected() {
-        let src = "schema = 1\n\
+        let src = "schema = 2\n\
              [[segment]]\nbones = [\"pelvis\"]\ngroup = \"torso\"\nmass_fraction = 1.0\n\
              com_ratio = 0.5\ngyration = [0.3, 0.3, 0.3]\nshape = { kind = \"sphere\", radius = 0.1 }\n";
         assert!(matches!(
@@ -352,5 +371,47 @@ mod tests {
         let mut other = d.clone();
         other.segments[0].mass_fraction += 1e-4;
         assert_ne!(d.hash_with(&s), other.hash_with(&s));
+    }
+
+    /// `PHY-11`: the shipped feet carry one heel pad each and nothing else carries any, and a
+    /// pad is part of what a checkpoint records -- the hash moves with its marker and its radius,
+    /// so a policy trained on the heel-less body (schema 1) is refused rather than loaded onto
+    /// a body with different contacts.
+    #[test]
+    fn the_heel_pads_parse_and_are_hashed() {
+        let d = BodyDesc::canonical();
+        let s = Subject::default();
+        let padded: Vec<(&str, &str, f32)> = d
+            .segments
+            .iter()
+            .flat_map(|seg| {
+                seg.pads
+                    .iter()
+                    .map(move |p| (seg.bones[0].as_str(), p.marker.as_str(), p.radius))
+            })
+            .collect();
+        assert_eq!(
+            padded,
+            [("foot_l", "heel_l", 0.0115), ("foot_r", "heel_r", 0.0115)]
+        );
+        let mut no_heel = d.clone();
+        no_heel.segments.iter_mut().for_each(|seg| seg.pads.clear());
+        assert_ne!(d.hash_with(&s), no_heel.hash_with(&s));
+        let mut fatter = d.clone();
+        let foot = fatter
+            .segments
+            .iter_mut()
+            .find(|seg| !seg.pads.is_empty())
+            .unwrap();
+        foot.pads[0].radius += 1e-3;
+        assert_ne!(d.hash_with(&s), fatter.hash_with(&s));
+        let mut elsewhere = d.clone();
+        let foot = elsewhere
+            .segments
+            .iter_mut()
+            .find(|seg| !seg.pads.is_empty())
+            .unwrap();
+        foot.pads[0].marker = "heel_r".into();
+        assert_ne!(d.hash_with(&s), elsewhere.hash_with(&s));
     }
 }

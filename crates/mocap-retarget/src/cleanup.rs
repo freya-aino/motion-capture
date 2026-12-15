@@ -18,11 +18,13 @@
 //! - **On the ground, that comes out absolute.** Handed a legal, grounded pose on a
 //!   conformant target, the stage returns one standing on the floor to within a millimetre -
 //!   measured **1.17346644e-7 m** over 48 such poses on four conformant fixtures and
-//!   **exactly 0** on the arms-through-torso fixture with 16 relaxation passes accepted
+//!   **1.71e-4 m** on the arms-through-torso fixture with 13 relaxation passes accepted (exactly
+//!   0 with 16 before `PHY-11`, when the foot had no heel to sink; [`push_ground_hold_tasks`])
 //!   (`RET-2`;
 //!   `stage_six_holds_a_grounded_conformant_target_within_a_millimetre_of_the_floor`). It is a
 //!   *conformance* assertion and not a runtime one, because of the two properties above: the
-//!   stage is a no-op on clean input and it pins the root, so it has no means to lift a pose
+//!   stage is a no-op on clean input, it pins the root and it holds what arrived planted
+//!   ([`push_ground_hold_tasks`], `PHY-11`), so it has no means to lift a pose
 //!   that arrives sunk and no licence to try. Such a pose gets the non-increasing rule and the
 //!   report's `ground_before`/`ground_after` instead of a panic - sunk by the 0.053 m the body
 //!   stood inside the floor before `PHY-1`, it comes back at 0.053000093 m
@@ -59,6 +61,40 @@ use mocap_rig::solver::{Point, Prior, SolveOptions, SolveReport, Task, WholeBody
 
 /// Weight of a separation task in the penetration relaxation.
 const SEPARATION_WEIGHT: f32 = 1.0;
+
+/// Tasks holding every contact sphere that is on the floor in `w` at its current position.
+///
+/// `PHY-11` gave the foot a heel, and the first thing it found was this stage: relieving the
+/// arms-through-torso fixture pitched the unconstrained feet nose-up, which a toe ahead of the
+/// ankle survives (it rises) and a heel behind it does not (it sinks). The first candidate then
+/// read 0.57 mm of ground penetration against a 0.1 mm tolerance, and the stage accepted
+/// nothing. Pinning the root (`root_prior_weight`) never held the feet; this does, by the
+/// workspace's own definition of what is planted -- every contact sphere within
+/// [`collision::TOLERANCE`] of the floor on entry -- and only inside the relaxation, so clean
+/// input is still returned bit-identical.
+///
+/// Strict, like the contacts stage 6 already preserves: a planted point is a constraint on the
+/// solve, not a weighted wish traded against the separation tasks -- at weight 1 the hold moved
+/// that first candidate from 0.57 mm of sinking to 0.50 mm and changed nothing. Strict, it
+/// takes the arms-through-torso fixture from 0 passes accepted to 13 and 0.17 mm on the floor,
+/// and it moves what the relaxation does to a leg: an overlap between the legs is now relieved
+/// at the knee and hip with the feet where they were, not by sliding a foot, which is what
+/// `incoming`'s foreign round trip measures (0.058 rad on a shin, from 0.034 on a thigh).
+fn push_ground_hold_tasks(
+    body: &Body,
+    w: &mocap_rig::kinematics::WorldPose,
+    ground_y: f32,
+    tasks: &mut Vec<Task>,
+) {
+    for l in &body.links {
+        for (c, r) in l.contact_spheres() {
+            let p = w.point(l.joint, c);
+            if p[1] - r <= ground_y + collision::TOLERANCE {
+                tasks.push(Task::contact(l.joint, Point::Local(c), p));
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CleanupOptions {
@@ -207,6 +243,10 @@ pub fn cleanup(
 
     let mut over: Vec<Overlap> = Vec::new();
     let mut tasks: Vec<Task> = Vec::with_capacity(16);
+    // What the pose had planted on entry stays planted through every pass: measured once, from
+    // the pose as handed over, so the hold does not drift with the passes.
+    let mut ground_hold: Vec<Task> = Vec::new();
+    push_ground_hold_tasks(body, &w, opts.ground_y, &mut ground_hold);
     let floor = budget.max(0.0) + collision::TOLERANCE;
     for _ in 0..opts.passes {
         if report.self_after <= floor {
@@ -220,6 +260,7 @@ pub fn cleanup(
             break;
         }
         tasks.clear();
+        tasks.extend(ground_hold.iter().cloned());
         effectors::push_contact_tasks(
             canonical,
             target,

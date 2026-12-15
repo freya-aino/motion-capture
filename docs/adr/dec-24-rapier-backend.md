@@ -106,7 +106,8 @@ than a detail, and each documented where it is made:
    self-collision either, so the oracle and the backend agree.
 
 **Criterion 1, measured**: settled lowest point −0.767 mm against `KinematicBackend`'s −0.0000 mm,
-a gap of **0.767 mm** against the 5 mm allowed.
+a gap of **0.767 mm** against the 5 mm allowed (2.121 mm since `PHY-11` gave the foot a heel to land
+on; still inside the 5 mm).
 
 ## Consequences
 

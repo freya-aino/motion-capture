@@ -76,8 +76,22 @@ pub struct Link {
     /// Inertia about `com_local`, in the bone frame, as `[ixx, iyy, izz, ixy, ixz, iyz]`.
     pub inertia: [f32; 6],
     pub shape: Shape,
+    /// Contact pads `(centre in the bone frame, radius)`: extra contact spheres beside the shape,
+    /// each resting on a rig marker at rest (`PHY-11`). The feet carry a heel; nothing else has any.
+    pub pads: Vec<(Vec3, f32)>,
     /// Every rig joint welded into this link, `joint` first. The others have no freedom.
     pub bones: Vec<usize>,
+}
+
+impl Link {
+    /// Every sphere `(centre in the bone frame, radius)` that stands in for this link in contact
+    /// queries: the shape's own (`Shape::contact_spheres`) and then the pads. This is the one
+    /// place a link's contact set is assembled, and every measure in the workspace reads it.
+    pub fn contact_spheres(&self) -> Vec<(Vec3, f32)> {
+        let mut v = self.shape.contact_spheres(self.com_local);
+        v.extend(self.pads.iter().copied());
+        v
+    }
 }
 
 /// Mass, centre of mass and inertia of the whole body in a given pose.
@@ -279,7 +293,7 @@ impl Body {
     pub fn contact_spheres(&self, w: &WorldPose) -> Vec<(usize, Vec3, f32)> {
         let mut v = Vec::new();
         for (i, l) in self.links.iter().enumerate() {
-            for (c, r) in l.shape.contact_spheres(l.com_local) {
+            for (c, r) in l.contact_spheres() {
                 v.push((i, w.point(l.joint, c), r));
             }
         }
@@ -338,11 +352,34 @@ fn link_of(
         },
     };
 
+    // Pads rest on rig markers. A marker's `local` is in its own bone's frame; it is brought into
+    // the link's frame the same way the bones' centres of mass were, and the sphere's centre is
+    // then lifted by its radius along world-up (as seen from the link's rest frame) so that its
+    // lowest point at rest is the marker exactly. The rig decides where the heel is; this file
+    // decides only how thick the pad is.
+    let up_local = root_frame.rotation.rotate([0.0, 1.0, 0.0]);
+    let mut pads = Vec::with_capacity(seg.pads.len());
+    for pad in &seg.pads {
+        let m = rig
+            .marker(&pad.marker)
+            .ok_or("a pad names a marker the rig does not have")?;
+        if !bones.contains(&m.joint) {
+            return Err("a pad names a marker that is not on one of the segment's bones");
+        }
+        if !(pad.radius.is_finite() && pad.radius > 0.0) {
+            return Err("a pad's radius must be finite and positive");
+        }
+        let r = pad.radius * height_m;
+        let at = (root_frame * rig.rest_world(m.joint)).apply(m.local);
+        pads.push((add(at, scale(up_local, r)), r));
+    }
+
     Ok(Link {
         joint: root,
         mass,
         com_local: com,
         inertia,
+        pads,
         shape,
         bones: bones.to_vec(),
     })
@@ -593,6 +630,40 @@ mod tests {
         let err = Body::build(&Rig::canonical(), &desc, &Subject::default())
             .expect_err("shin_l is simulated");
         assert!(matches!(err, PhysicsError::UncoveredBone(b) if b == "shin_l"));
+    }
+
+    /// `PHY-11`: a pad is positioned by the rig, so it must name a marker the rig has and one
+    /// that rides on the segment's own bones -- a heel pad on the head would be placed in the
+    /// head link's frame at a point that follows the foot, which is not a contact shape.
+    #[test]
+    fn a_pad_on_an_unknown_or_foreign_marker_is_rejected() {
+        let rig = Rig::canonical();
+        let mut desc = BodyDesc::canonical();
+        let foot = desc
+            .segments
+            .iter_mut()
+            .position(|s| s.bones == ["foot_l"])
+            .expect("the left foot");
+        desc.segments[foot].pads[0].marker = "no_such_marker".into();
+        let err = Body::build(&rig, &desc, &Subject::default()).expect_err("unknown marker");
+        assert!(
+            matches!(&err, PhysicsError::Segment { why, .. } if why.contains("marker the rig does not have")),
+            "{err:?}"
+        );
+        let mut desc = BodyDesc::canonical();
+        desc.segments[foot].pads[0].marker = "heel_r".into();
+        let err = Body::build(&rig, &desc, &Subject::default()).expect_err("foreign marker");
+        assert!(
+            matches!(&err, PhysicsError::Segment { why, .. } if why.contains("not on one of the segment's bones")),
+            "{err:?}"
+        );
+        let mut desc = BodyDesc::canonical();
+        desc.segments[foot].pads[0].radius = 0.0;
+        let err = Body::build(&rig, &desc, &Subject::default()).expect_err("zero radius");
+        assert!(
+            matches!(&err, PhysicsError::Segment { why, .. } if why.contains("radius")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -987,5 +1058,78 @@ mod tests {
             let got = (a.mass - b.mass) / b.mass;
             assert!((got - want).abs() < 5e-4, "{bone}: {got} vs {want}");
         }
+    }
+
+    /// `PHY-11`: a pad rests on the rig's marker. The heel pad's lowest point at rest *is*
+    /// `heel_l`/`heel_r` -- to 1e-8 m, the difference being the lift-by-radius arithmetic in f32
+    /// -- and that marker is where the retargeter's foot solver plants the heel. So a planted heel
+    /// in Canonical Motion is now a point this body can touch the floor with, which is what D13
+    /// restated under [DEC-41](../../../docs/adr/dec-41-physics-refines-motion.md) says was missing.
+    #[test]
+    fn the_heel_pad_rests_on_the_rigs_heel_marker() {
+        let body = Body::canonical();
+        let w = fk(&body.rig, &rest_pose(&body.rig));
+        for side in ["l", "r"] {
+            let foot = body.rig.index(&format!("foot_{side}")).expect("foot");
+            let link = body.link_of_joint(foot).expect("the foot is a link");
+            assert_eq!(link.pads.len(), 1, "one heel per foot");
+            let (centre, r) = link.pads[0];
+            let m = body
+                .rig
+                .markers
+                .iter()
+                .position(|m| m.name == format!("heel_{side}"))
+                .expect("the rig has heel markers");
+            let marker = mocap_rig::kinematics::marker_position(&body.rig, &w, m);
+            let c = w.point(link.joint, centre);
+            let lowest = [c[0], c[1] - r, c[2]];
+            let gap = mocap_core::math::length(sub(lowest, marker));
+            assert!(
+                gap < 1e-6,
+                "heel_{side}: pad bottom {lowest:?} vs marker {marker:?}"
+            );
+            // Behind the ankle and on the floor, which is what a heel is for.
+            assert!(marker[2] < w.heads[foot][2], "the heel is behind the ankle");
+            assert!(
+                marker[1].abs() < 1e-6,
+                "the heel marker is on the floor: y = {}",
+                marker[1]
+            );
+            assert!((r - 0.0115 * 1.741).abs() < 1e-3, "radius {r}");
+        }
+        // And nothing else grew a pad.
+        let padded = body.links.iter().filter(|l| !l.pads.is_empty()).count();
+        assert_eq!(padded, 2);
+    }
+
+    /// `PHY-11`: with a heel, the rest pose is statically stable. Measured through the kinematic
+    /// backend's contact set -- the only thing a backend contributes here is which spheres touch
+    /// -- the support polygon now reaches back to the heels at `z = -0.0407`, and the centre of
+    /// mass at `z = -0.0072` sits **+0.0335 m inside** its rear edge where it sat 0.0708 m outside
+    /// before (D13). 14 contacts rather than 12: the twelve forefoot corners and the two heels.
+    #[test]
+    fn the_rest_pose_is_statically_stable_once_it_has_a_heel() {
+        let body = Body::canonical();
+        let rest = crate::BodyState::rest(&body);
+        let w = rest.world(&body);
+        let com = body.centre_of_mass(&w);
+        let mut k = crate::KinematicBackend::new(body.clone(), 1);
+        crate::PhysicsBackend::reset(&mut k, 0, &rest);
+        crate::PhysicsBackend::step(&mut k, &[crate::Action::rest(&body)], 1.0 / 240.0)
+            .expect("one step");
+        let cs = crate::PhysicsBackend::contacts(&k, 0);
+        assert_eq!(cs.len(), 14, "{cs:?}");
+        let heels = cs
+            .iter()
+            .filter(|c| {
+                body.rig.joints[body.links[c.link].joint]
+                    .name
+                    .starts_with("foot_")
+                    && c.position[2] < -0.03
+            })
+            .count();
+        assert_eq!(heels, 2, "two heel contacts behind the ankles");
+        let margin = crate::metrics::support_polygon_margin(com, cs);
+        assert!((margin - 0.0335).abs() < 5e-4, "support margin {margin} m");
     }
 }

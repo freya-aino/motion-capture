@@ -144,9 +144,9 @@ pub fn self_penetration(body: &Body, state: &BodyState, pairs: &[(usize, usize)]
 fn deepest_overlap(body: &Body, w: &WorldPose, a: usize, b: usize) -> f32 {
     let (la, lb) = (&body.links[a], &body.links[b]);
     let mut worst = 0.0f32;
-    for (ca, ra) in la.shape.contact_spheres(la.com_local) {
+    for (ca, ra) in la.contact_spheres() {
         let pa = w.point(la.joint, ca);
-        for (cb, rb) in lb.shape.contact_spheres(lb.com_local) {
+        for (cb, rb) in lb.contact_spheres() {
             let depth = ra + rb - length(sub(pa, w.point(lb.joint, cb)));
             if depth > SELF_PENETRATION_TOLERANCE {
                 worst = worst.max(depth);
@@ -314,7 +314,7 @@ pub fn ground_contacts(
 ) -> Vec<ContactPoint> {
     let w = state.world(body);
     let l = &body.links[link];
-    let spheres = l.shape.contact_spheres(l.com_local);
+    let spheres = l.contact_spheres();
     let share = force / spheres.len().max(1) as f32;
     spheres
         .into_iter()
@@ -729,9 +729,9 @@ mod tests {
                 let w = state.world(&body);
                 for (a, b) in &pairs {
                     let (la, lb) = (&body.links[*a], &body.links[*b]);
-                    for (ca, _) in la.shape.contact_spheres(la.com_local) {
+                    for (ca, _) in la.contact_spheres() {
                         let pa = w.point(la.joint, ca);
-                        for (cb, _) in lb.shape.contact_spheres(lb.com_local) {
+                        for (cb, _) in lb.contact_spheres() {
                             closest = closest.min(distance(pa, w.point(lb.joint, cb)));
                         }
                     }
@@ -774,8 +774,11 @@ mod tests {
         assert_eq!(pairs.len(), 1270);
         assert_eq!(collidable_pairs(&body).len(), 1263);
         let (worst, deepest_pair) = in_limit_sweep(&thin, &thin.rig, 200, &pairs);
-        assert!((worst - 0.00848).abs() < 1e-5, "{worst} ({deepest_pair})");
-        assert_eq!(deepest_pair, "index_3_r x middle_3_r");
+        // Since `PHY-11` the two heel pads carry it, at 9.64 mm, over the 8.48 mm the finger
+        // phalanges read (and still read): the sweep's ±13.5° of hip adduction swings one heel
+        // through the other. Either way the fiction does not reach 1 mm.
+        assert!((worst - 0.00964).abs() < 1e-5, "{worst} ({deepest_pair})");
+        assert_eq!(deepest_pair, "foot_l x foot_r");
         let thin_legs = leg_pairs(&thin, &pairs);
         assert_eq!(
             thin_legs.len(),
@@ -1192,23 +1195,29 @@ mod tests {
         assert_eq!(penetration_depth(&body, &state, 0.0), 0.0);
     }
 
-    /// Since `PHY-1` the rest pose stands *on* the plane rather than 4.7 cm inside it, so the
-    /// base reads exactly zero and sinking the body 2 cm reads 2 cm less the 13 µm of clearance
-    /// the toe box has — penetration cannot go negative, so that clearance is only visible once
-    /// the body is pushed under.
+    /// Since `PHY-1` the rest pose stands *on* the plane rather than 4.7 cm inside it. Since
+    /// `PHY-11` its lowest point is the **heel pad**, whose lowest point at rest is the rig's heel
+    /// marker by construction -- and Rigify places that marker 0.33 µm *under* `y = 0`, so the
+    /// base reads **3.2e-7 m** rather than the 13 µm of toe-box clearance it read before. That is
+    /// the marker's own floating-point error, inherited on purpose: the pad is where the rig says
+    /// the heel is, not where a round number would put it. Sinking the body 2 cm then reads 2 cm
+    /// plus that hair.
     #[test]
     fn sinking_a_body_into_the_ground_shows_up_as_penetration() {
         let (body, mut state) = standing();
         let base = penetration_depth(&body, &state, 0.0);
-        assert_eq!(base, 0.0);
-        let clearance = -crate::grounding::ground_offset_state(&body, &state, 0.0);
-        assert!(clearance > 0.0 && clearance < 2e-4, "{clearance}");
+        assert!(
+            base > 0.0 && base < 1e-6,
+            "the heel's sub-micron dip: {base}"
+        );
+        let offset = crate::grounding::ground_offset_state(&body, &state, 0.0);
+        assert!(
+            (offset - base).abs() < 1e-9,
+            "offset {offset} is the lift that grounds it"
+        );
         state.root.translation[1] -= 0.02;
         let deeper = penetration_depth(&body, &state, 0.0);
-        assert!(
-            (deeper - (0.02 - clearance)).abs() < 1e-5,
-            "{base} -> {deeper}"
-        );
+        assert!((deeper - (0.02 + base)).abs() < 1e-5, "{base} -> {deeper}");
     }
 
     #[test]

@@ -53,7 +53,7 @@ pub use state::{Action, BodyState, ContactPoint};
 use mocap_rig::Group;
 
 /// Body description schema version this crate reads.
-pub const BODY_SCHEMA: u32 = 1;
+pub const BODY_SCHEMA: u32 = 2;
 
 /// Version of the **action parameterisation**: what a normalised triple means
 /// ([`state::normalise`] / [`state::denormalise`]).

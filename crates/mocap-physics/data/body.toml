@@ -20,7 +20,7 @@
 # the row says so. The rows marked `slender-capsule gyration` have no de Leva radii (clavicle,
 # phalanges, toes) and use those of a uniform capsule of radius 1/4 length instead.
 
-schema = 1
+schema = 2
 
 [[segment]]
 # de Leva lower trunk
@@ -145,19 +145,28 @@ shape = { kind = "capsule", radius_ratio = 0.14 }
 # below the plane the rest pose stands on, 6.2 cm below the rig's own lowest joint, which
 # is D1 (`PHY-1`). They now span the bone (2 * 0.032 H = 0.111 m at the reference subject,
 # against a 0.115 m bone) at a 0.045 m thickness, which puts the lowest corner 0.18 mm
-# above the plane.
+# above the plane. The heel pad below is the body's lowest point since `PHY-11`.
 bones = ["foot_l"]
 group = "foot"
 mass_fraction = 0.0118
 com_ratio = 0.440
 gyration = [0.257, 0.124, 0.245]
 shape = { kind = "box", half = [0.026, 0.032, 0.013] }
+# The heel (`PHY-11`, D13). The box above is centred on the ankle-to-toe bone, so its sole is a
+# 32-degree ramp whose rear edge floats 5.9 cm up: nothing under or behind the ankle touched the
+# ground, and a heel the retargeter had planted could not be realised. A pad is a contact sphere
+# whose lowest point at rest is the named rig marker -- here the rig's own `heel_l`, on the floor
+# 2.6 cm behind the ankle -- so the position is the rig's and only the radius is this file's:
+# 0.0115 H = 0.020 m at the reference subject, between the toe box's 0.015 m and the foot box's
+# 0.023 m half-thickness.
+pads = [{ marker = "heel_l", radius = 0.0115 }]
 
 [[segment]]
 # slender-capsule gyration; taken out of de Leva's foot. The toe bone is horizontal in the
 # rest pose, so only `half[2]` reaches below it; at the shipped 0.014 H the toe box dipped
 # 9.6 mm under the plane, the same defect as the foot's and fixed in the same change. At
-# 0.0085 H its lowest corners sit 0.013 mm above it, which is the body's lowest point.
+# 0.0085 H its lowest corners sit 0.013 mm above it, which was the body's lowest point until
+# `PHY-11`'s heel pad, which rests on the rig's heel marker 0.3 um under the plane.
 bones = ["toe_l"]
 group = "foot"
 mass_fraction = 0.0019
@@ -348,19 +357,28 @@ shape = { kind = "capsule", radius_ratio = 0.14 }
 # below the plane the rest pose stands on, 6.2 cm below the rig's own lowest joint, which
 # is D1 (`PHY-1`). They now span the bone (2 * 0.032 H = 0.111 m at the reference subject,
 # against a 0.115 m bone) at a 0.045 m thickness, which puts the lowest corner 0.18 mm
-# above the plane.
+# above the plane. The heel pad below is the body's lowest point since `PHY-11`.
 bones = ["foot_r"]
 group = "foot"
 mass_fraction = 0.0118
 com_ratio = 0.440
 gyration = [0.257, 0.124, 0.245]
 shape = { kind = "box", half = [0.026, 0.032, 0.013] }
+# The heel (`PHY-11`, D13). The box above is centred on the ankle-to-toe bone, so its sole is a
+# 32-degree ramp whose rear edge floats 5.9 cm up: nothing under or behind the ankle touched the
+# ground, and a heel the retargeter had planted could not be realised. A pad is a contact sphere
+# whose lowest point at rest is the named rig marker -- here the rig's own `heel_r`, on the floor
+# 2.6 cm behind the ankle -- so the position is the rig's and only the radius is this file's:
+# 0.0115 H = 0.020 m at the reference subject, between the toe box's 0.015 m and the foot box's
+# 0.023 m half-thickness.
+pads = [{ marker = "heel_r", radius = 0.0115 }]
 
 [[segment]]
 # slender-capsule gyration; taken out of de Leva's foot. The toe bone is horizontal in the
 # rest pose, so only `half[2]` reaches below it; at the shipped 0.014 H the toe box dipped
 # 9.6 mm under the plane, the same defect as the foot's and fixed in the same change. At
-# 0.0085 H its lowest corners sit 0.013 mm above it, which is the body's lowest point.
+# 0.0085 H its lowest corners sit 0.013 mm above it, which was the body's lowest point until
+# `PHY-11`'s heel pad, which rests on the rig's heel marker 0.3 um under the plane.
 bones = ["toe_r"]
 group = "foot"
 mass_fraction = 0.0019

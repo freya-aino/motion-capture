@@ -34,9 +34,10 @@ counts and blockers are in [status](status.md).
 Two blockers account for nearly every unmet criterion. A third, **no dynamics solver**, was
 cleared by `PHY-4`: the Rapier backend landed behind the non-default `rapier` feature, with
 articulated-body inertia and a constraint solve. The metrics have since been re-measured against
-it, and the first thing a solver found is that **the canonical body does not stand** (D13) — it
-topples backwards onto its pelvis, because the rest pose's centre of mass is 70.8 mm outside its
-support polygon. `PHY-9`'s second half (a policy reporting a `Measured` fall rate from a solver)
+it, and the first thing a solver found was that **the foot had no heel** (D13): no collision shape
+where the rig's heel marker is, so a heel the retargeter had planted could not be realised.
+`PHY-11` fixed it, and [DEC-41](adr/dec-41-physics-refines-motion.md) records what the finding
+was *not* — this simulation refines a reference and never balances from nothing. `PHY-9`'s second half (a policy reporting a `Measured` fall rate from a solver)
 is open. The two that remain are **no datasets** (pending in S3; `mocap-data` has an
 `S3Store` whose transport and request signing are unimplemented seams, `DATA-6`), **no usable GPU** (the Vulkan *loader* is missing — `libvulkan.so.1` absent, and
 `libEGL.so.1` too; the Intel ICD manifests and Mesa libs *are* present, so `NN-2` measured 0
@@ -188,7 +189,7 @@ Rapier-based pipeline working end to end, which it cannot yet be.
 | GPU articulated-body simulator effort | Schedule | Gated after a working pipeline; Rapier remains the reference |
 | Style generalisation and data scarcity | Weak stylisation | Procedural baseline first; keep `s = 0` guarantee |
 | Licences (AGPL snippets, research-only datasets/mocap) | Legal | Audit in M0/M1, record in 09 |
-| **The canonical body does not stand** (D13), and no policy has been trained on the solver (`PHY-9`) | Re-measuring the metrics against `RapierBackend` turned "the body settles on its feet" into a measurement that it topples backwards onto its pelvis: the rest pose's centre of mass is 70.8 mm outside a support polygon that begins 78 mm forward of the ankle. Every balance, falling and contact figure that rested on `KinematicBackend` rested on **D9** | The figures are pinned by `mocap-physics`' `remeasure` tests so the artefact cannot come back; the fix is a decision between the foot shape, the rest stance and a balance controller, and a controller is what `PHY-9`/`RL-11` is for |
+| **No policy has been trained on the solver** (`PHY-9`) | Re-measuring the metrics against `RapierBackend` found D13 — the foot had no heel, fixed by `PHY-11` — and showed that every balance, falling and contact figure that rested on `KinematicBackend` rested on **D9**. Nothing yet shows a refiner holding a reference on the solver | The pose-space and contact figures are pinned by `mocap-physics`' tests so the artefact cannot come back; the first policy trained on the solver is `RL-11`, and [DEC-41](adr/dec-41-physics-refines-motion.md) bounds what it is asked for: tracking a reference, not balancing without one |
 | **No reference machine and no GPU driver** | The 20 % budget cannot be measured, so Live is permanently *undecided* rather than passing | `mocap bench` reports unmeasured figures as unmeasured, and the verdict is *undecided* rather than absent. Confirming a machine is **no longer the mitigation**: [DEC-11](adr/dec-11-reference-machine.md) ruled that none is named, so the risk is accepted and bounded by never quoting a Live figure as a verdict |
 | **Implemented-but-unvalidated code accumulating upstream of real data** | The first real dataset or solver may invalidate assumptions in several crates at once | Keep every spec's claim scoped to what was actually measured; prefer fixtures that record a defect over tests that assume correctness |
 
