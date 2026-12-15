@@ -100,3 +100,4 @@ as a question answered "not yet, and here is what that costs".
 | [`DEC-38`](dec-38-hand-control.md) | Hands are simulated for contact and driven by retargeting | taken | `RIG-6` |
 | [`DEC-39`](dec-39-camera-scope.md) | RGB only, from any source meeting the capture contract | taken | — |
 | [`DEC-40`](dec-40-appearance-embedding.md) | Reuse a pretrained appearance embedding behind the existing seam | taken | — |
+| [`DEC-41`](dec-41-physics-refines-motion.md) | Physics refines Canonical Motion toward believability; standalone balance is a non-goal | taken | `PHY-11` |
