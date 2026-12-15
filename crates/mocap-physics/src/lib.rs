@@ -24,6 +24,7 @@
 //! - [`metrics`]: foot skate, penetration, support-polygon margin, fall detection.
 
 pub mod actuator;
+pub mod align;
 pub mod backend;
 pub mod body;
 pub mod desc;
@@ -35,7 +36,7 @@ pub mod rapier;
 pub mod state;
 
 pub use actuator::pd_torque;
-pub use backend::{FallReachability, PhysicsBackend, UNDECLARED_FALL_REACHABILITY};
+pub use backend::{FallReachability, PhysicsBackend, RootWrench, UNDECLARED_FALL_REACHABILITY};
 pub use body::{ActuatedJoint, Body, Link, MassProperties, Shape};
 pub use desc::{ActuatorDesc, BodyDesc, SegmentDesc, ShapeDesc, Subject};
 pub use grounding::{ground, ground_offset};

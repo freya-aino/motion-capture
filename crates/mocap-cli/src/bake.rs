@@ -40,20 +40,14 @@ use mocap_core::protocol::{
     Command, Event, Reply, SessionOptions, SessionState, SourceSpec, StreamKind, Style,
 };
 use mocap_daemon::DaemonConfig;
-use mocap_physics::{Action, Body, BodyState, KinematicBackend, PhysicsBackend};
+use mocap_physics::KinematicBackend;
 use mocap_retarget::clip::{Clip, Layer, ReduceOptions, reduce};
 use mocap_retarget::{NoResidual, Pipeline, RetargetOut};
 use mocap_rig::Rig;
-use mocap_rl::ActionLayout;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
-
-/// Frame interval the physics alignment falls back to when the Take's own timestamps do not
-/// give one (a single frame, or two frames with the same stamp): the 60 Hz simulation tick of
-/// [docs/modes.md](../../../docs/modes.md).
-const FALLBACK_DT: f32 = 1.0 / 60.0;
 
 /// `mocap bake`: options as parsed from the command line.
 pub struct BakeOptions {
@@ -364,50 +358,31 @@ fn finish(
     })
 }
 
-/// Physics alignment: the solved motion played back on the physical body.
+/// Physics alignment: the solved motion played back on the physical body, through
+/// [`mocap_physics::align::Aligner`] — the same core the daemon's alignment stage runs
+/// (`mocap_daemon::align`), so a bake and a session align alike.
 ///
-/// [`KinematicBackend`] is stepped once per frame under the **oracle** action — the action that
-/// asks every joint to hold the reference frame's own rotation
-/// ([`ActionLayout::encode_target`]) — and the body's resulting state is the aligned pose. The
-/// reference is grounded on the body first, through [`mocap_physics::ground`], which is this
-/// workspace's one definition of grounded (`DEC-1`): without it the body would be charged for
-/// the gap between a clip and the floor.
+/// The body is built at the canonical rig's own height, so the solved poses map onto it one to
+/// one; the body this used to step was `Body::canonical()`, rescaled to the 1.741 m subject, which
+/// put the aligned pelvis 11 cm away from where the 1.963 m rig had it. The joints follow the
+/// oracle action and the root is held on the solve by a residual wrench, so a take whose pelvis
+/// travels now travels: the backend this used to step had a ballistic root and no wrench, and
+/// nothing moved it sideways at all.
 ///
-/// What survives the backend is the rotations and the root: [`BodyState::to_pose`] carries no
-/// face weights and no deformation channels, because neither is simulated. Both are copied
-/// back from the solved frame, so nothing the solve and the style stack produced is lost here.
-///
-/// **This is a stand-in, not dynamics.** The backend has no articulated-body inertia and no
-/// constraint solver, and the action is the oracle rather than a trained policy. The stage
-/// exists so the seam is real and the frame count is honest; no claim about physical
-/// plausibility may rest on it.
+/// **This is still a stand-in.** It runs on [`KinematicBackend`], which cannot fall and has no
+/// articulated-body inertia, and the action is the oracle rather than a trained policy. What it
+/// adds that is real is the ground: a take sunk into the floor comes back on it.
 fn align(frames: &[PoseFrame]) -> Fallible<Vec<PoseFrame>> {
-    let body = Body::canonical();
-    let layout = ActionLayout::canonical(&body);
-    let mut backend = KinematicBackend::new(body.clone(), 1);
-    let mut grounded: Vec<PoseFrame> = frames.to_vec();
-    for f in grounded.iter_mut() {
-        mocap_physics::ground(&body, &mut f.pose, 0.0);
-    }
-    backend.reset(0, &BodyState::from_pose(&body, &grounded[0].pose));
-    let mut action = vec![0.0; layout.len()];
-    let mut decoded = Action::rest(&body);
-    let mut out = Vec::with_capacity(grounded.len());
-    let mut previous = grounded[0].timestamp;
-    for f in &grounded {
-        let dt = (f.timestamp - previous) as f32;
-        previous = f.timestamp;
-        let dt = if dt.is_finite() && dt > 0.0 {
-            dt
-        } else {
-            FALLBACK_DT
-        };
-        layout.encode_target(&body, &f.pose, &mut action);
-        layout.decode(&action, &body, &mut decoded);
-        backend.step(std::slice::from_ref(&decoded), dt)?;
-        let mut pose = backend.state(0).to_pose(&body);
-        pose.face = f.pose.face.clone();
-        pose.channels = f.pose.channels.clone();
+    let body = mocap_physics::align::body_for(&Rig::canonical())?;
+    let mut aligner = mocap_physics::align::Aligner::new(
+        KinematicBackend::new(body, 1),
+        mocap_physics::align::AlignOptions::default(),
+    )?;
+    let mut out = Vec::with_capacity(frames.len());
+    for f in frames {
+        // A frame the body diverged on comes back as the restart on the reference: it is not
+        // lost, and it does not fail the bake.
+        let (pose, _) = aligner.align(&f.pose, f.timestamp);
         out.push(PoseFrame { pose, ..f.clone() });
     }
     Ok(out)
@@ -437,6 +412,40 @@ pub(crate) mod tests {
 
     fn tmp(name: &str) -> PathBuf {
         dir().join(name)
+    }
+
+    /// A take whose pelvis travels still travels after physics alignment. The alignment this
+    /// replaced stepped a ballistic root with nothing to move it sideways, so a pelvis walking
+    /// 1.5 m came back where it started; the shared aligner holds the root on the solve and the
+    /// body follows to within the 4.5 cm a planted body's friction costs it.
+    #[test]
+    fn a_travelling_pelvis_survives_alignment() {
+        let rig = Rig::canonical();
+        let frames: Vec<PoseFrame> = (0..45u64)
+            .map(|i| {
+                let mut pose = mocap_rig::rest_pose(&rig);
+                pose.root_position[2] += i as f32 / FPS as f32;
+                PoseFrame {
+                    track_id: 1,
+                    frame_index: i,
+                    timestamp: i as f64 / FPS,
+                    skeleton_id: "canonical".into(),
+                    face_set: None,
+                    pose,
+                    confidence: vec![],
+                    contacts: vec![],
+                }
+            })
+            .collect();
+        let aligned = align(&frames).expect("aligns");
+        let travelled =
+            aligned.last().unwrap().pose.root_position[2] - aligned[0].pose.root_position[2];
+        let asked = frames.last().unwrap().pose.root_position[2] - frames[0].pose.root_position[2];
+        assert!((asked - 1.4667).abs() < 1e-3, "{asked}");
+        assert!(
+            (travelled - asked).abs() < 0.046,
+            "travelled {travelled} of {asked}"
+        );
     }
 
     /// A deterministic pose sweep, as `session`'s and `bench`'s fixtures write one: the same

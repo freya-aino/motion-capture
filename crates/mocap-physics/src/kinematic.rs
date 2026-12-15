@@ -1,7 +1,7 @@
 //! The dependency-free backend: ballistic root, first-order PD joints, a ground plane.
 
 use crate::actuator::pd_torque;
-use crate::backend::{FallReachability, PhysicsBackend};
+use crate::backend::{FallReachability, PhysicsBackend, RootWrench};
 use crate::state::{Action, BodyState, ContactPoint};
 use crate::{Body, PhysicsError};
 use mocap_core::math::{Quat, Vec3, add, length, scale};
@@ -21,8 +21,15 @@ pub struct KinematicConfig {
     pub joint_damping: f32,
     /// Fraction of the root's linear velocity bled off per second.
     pub linear_damping: f32,
-    /// Fraction of the tangential velocity a contact removes per step: 0 is frictionless, 1
-    /// sticks. Not a friction coefficient.
+    /// Coulomb friction coefficient of the ground: a contact that stops the body's approach
+    /// removes at most `friction` times that normal velocity from its tangential velocity.
+    ///
+    /// It used to be "the fraction of the tangential velocity a contact removes per step", 0.8,
+    /// which at 240 Hz is a contact that never lets go: a body touching the ground could not be
+    /// moved sideways by any force, so the alignment's root wrench (`crate::align`) wound up to
+    /// **24 times the body weight** chasing a reference sliding at 1 m/s and fell 1.74 m behind
+    /// it. Coulomb's law is what `RapierBackend`'s contacts obey, so the two backends now ask
+    /// for the same kind of push to slide a planted body.
     pub friction: f32,
     /// Ceiling on a commanded joint speed, rad/s.
     pub max_joint_speed: f32,
@@ -76,6 +83,12 @@ pub struct KinematicBackend {
     /// Mean moment of inertia of the link each actuated joint drives, kg m^2.
     inertia: Vec<f32>,
     scratch: WorldPose,
+    /// The root wrench each env carries through its next step ([`PhysicsBackend::set_root_wrench`]).
+    wrench: Vec<RootWrench>,
+    /// Mean principal moment of the whole body about its centre of mass at rest, kg m^2: what
+    /// a root torque is divided by. Scalar, because this backend has no inertia tensor anywhere
+    /// else and a root torque here is an approximation of one, not dynamics.
+    body_inertia: f32,
 }
 
 impl KinematicBackend {
@@ -97,7 +110,11 @@ impl KinematicBackend {
             })
             .collect();
         let scratch = WorldPose::new(body.rig.len());
+        let mp = body.mass_properties(&BodyState::rest(&body).world(&body));
+        let body_inertia = ((mp.inertia[0] + mp.inertia[1] + mp.inertia[2]) / 3.0).max(1e-6);
         KinematicBackend {
+            wrench: vec![RootWrench::default(); envs],
+            body_inertia,
             body,
             config,
             states: vec![rest; envs],
@@ -149,16 +166,22 @@ impl KinematicBackend {
             s.rotations[a.joint] = self.body.rig.joints[a.joint].hard.clamp(next);
         }
 
-        // Root: ballistic. The position step is exact for a constant acceleration, so free
-        // fall follows 1/2 g t^2 rather than drifting by 1/2 g dt t.
+        // Root: ballistic, plus the root wrench when one is set. The position step is exact for
+        // a constant acceleration, so free fall follows 1/2 g t^2 rather than drifting by
+        // 1/2 g dt t.
         {
+            let wrench = std::mem::take(&mut self.wrench[env]);
+            let accel = add(cfg.gravity, scale(wrench.force, 1.0 / self.body.total_mass));
             let s = &mut self.states[env];
             let v = s.root_velocity;
             s.root.translation = add(
                 add(s.root.translation, scale(v, dt)),
-                scale(cfg.gravity, 0.5 * dt * dt),
+                scale(accel, 0.5 * dt * dt),
             );
-            s.root_velocity = add(v, scale(cfg.gravity, dt));
+            s.root_velocity = add(v, scale(accel, dt));
+            if wrench.torque != [0.0; 3] {
+                s.root_angular = add(s.root_angular, scale(wrench.torque, dt / self.body_inertia));
+            }
             if cfg.linear_damping > 0.0 {
                 let keep = (1.0 - cfg.linear_damping * dt).clamp(0.0, 1.0);
                 s.root_velocity = scale(s.root_velocity, keep);
@@ -215,12 +238,17 @@ impl KinematicBackend {
         let s = &mut self.states[env];
         if deepest > 0.0 {
             s.root.translation[1] += deepest;
+            let approach = (-s.root_velocity[1]).max(0.0);
             if s.root_velocity[1] < 0.0 {
                 s.root_velocity[1] = 0.0;
             }
-            let keep = (1.0 - cfg.friction).clamp(0.0, 1.0);
-            s.root_velocity[0] *= keep;
-            s.root_velocity[2] *= keep;
+            // Coulomb: the tangential impulse is bounded by `friction` times the normal one.
+            let speed = length([s.root_velocity[0], 0.0, s.root_velocity[2]]);
+            if speed > 0.0 {
+                let keep = (speed - cfg.friction.max(0.0) * approach).max(0.0) / speed;
+                s.root_velocity[0] *= keep;
+                s.root_velocity[2] *= keep;
+            }
         }
 
         // The lift was a pure translation, so every contact moves with it. Drop the points the
@@ -310,6 +338,16 @@ impl PhysicsBackend for KinematicBackend {
             self.step_env(env, action, dt)?;
         }
         Ok(())
+    }
+
+    /// Yes, as a stand-in like everything else here: the force accelerates the root by `F / M`
+    /// and the torque spins it by `τ / I` with `I` one scalar for the whole body.
+    fn supports_root_wrench(&self) -> bool {
+        true
+    }
+
+    fn set_root_wrench(&mut self, env: usize, wrench: RootWrench) {
+        self.wrench[env] = wrench;
     }
 
     fn contacts(&self, env: usize) -> &[ContactPoint] {

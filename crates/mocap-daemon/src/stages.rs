@@ -241,13 +241,12 @@ impl<M: Mapper> Mapper for StyledMapper<M> {
 ///
 /// # What is missing underneath
 ///
-/// The pass runs on the **canonical solve's output, not on a physically aligned pose**. `post`
-/// is specified to follow physics alignment
+/// By default the pass runs on the **canonical solve's output, not on a physically aligned
+/// pose**. `post` is specified to follow physics alignment
 /// ([mocap-retarget](../../mocap-retarget/SPEC.md), *Animation post-processing*; docs/modes.md
-/// puts post-processing between alignment and export in both modes), and the daemon's pipeline
-/// has no alignment stage at all — no trained policy, no dynamics solver. So the cleanup and
-/// the channels are applied to the solve, and the "after physics alignment" half of the spec's
-/// ordering remains unbuilt.
+/// puts post-processing between alignment and export in both modes). The alignment stage exists
+/// ([`crate::align::AlignedMapper`], `DMN-20`) but is opt-in per daemon, so only a daemon
+/// configured with [`crate::align::stages_aligning`] puts this pass after it.
 pub struct PostMapper<M: Mapper = StyledMapper> {
     inner: M,
     rig: Rig,

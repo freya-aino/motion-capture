@@ -498,3 +498,75 @@ fn the_ik_re_apply_at_thirty_hertz_is_causal() {
     }
     assert_eq!(configurations, 2 * 2, "the whole matrix must have run");
 }
+
+/// Physics alignment is causal: a frame's result reads that frame and the one before it, so a
+/// perturbation never moves an earlier output, including through the body's simulated state.
+/// The clip floats the pelvis 0.2 m and drifts it, so the root wrench and the ground contact both
+/// do work on every frame, and alignment is asserted to change the poses first, so the gate is
+/// not run over a stage that does nothing.
+#[test]
+fn physics_alignment_is_causal() {
+    use mocap_daemon::align::{AlignBackend, stages_aligning};
+    use mocap_physics::align::AlignOptions;
+    let rig = Rig::canonical();
+    let rest = mocap_rig::kinematics::rest_pose(&rig);
+    let frames: Vec<Frame> = (0..12u64)
+        .map(|i| {
+            let mut p = rest.clone();
+            p.root_position[0] += 0.01 * i as f32;
+            if i % 4 >= 2 {
+                p.root_position[1] += 0.2;
+            }
+            let mut f = Frame::new("aligned", i, i as f64 / 30.0);
+            let mut s = Subject::new(1);
+            s.body = Some(mocap_rig::canonical::observe(&rig, &p, true));
+            f.subjects.push(s);
+            f
+        })
+        .collect();
+    let factory = stages_aligning(&rig, AlignBackend::Kinematic, AlignOptions::default())
+        .expect("the canonical rig has a body");
+    let opts = options(None);
+
+    let mut on = factory(&opts, &rig);
+    let mut off = default_stages(&opts, &rig);
+    let mut differed = false;
+    for f in &frames {
+        differed |= on.mapper.map(f, &Style::default()) != off.mapper.map(f, &Style::default());
+    }
+    assert!(
+        differed,
+        "alignment never changed a pose, so the gate would be inert"
+    );
+
+    let mut configurations = 0;
+    for style in [
+        Style::default(),
+        Style {
+            s: 1.0,
+            squash_stretch: true,
+            ..Style::default()
+        },
+    ] {
+        for lookahead in [0, LiveBudget::default().max_lookahead_frames] {
+            let report = check(
+                &|| factory(&opts, &rig),
+                &frames,
+                &style,
+                &nudge_body(0.05),
+                &CausalityOptions {
+                    perturb_at: vec![2, 6, 11],
+                    ..CausalityOptions::with_lookahead(lookahead)
+                },
+            );
+            assert!(
+                report.comparisons > 0,
+                "nothing compared at lookahead {lookahead}"
+            );
+            configurations += 1;
+            // Any violation here is a model bug, not a tolerance to relax.
+            report.assert_holds();
+        }
+    }
+    assert_eq!(configurations, 2 * 2, "the whole matrix must have run");
+}

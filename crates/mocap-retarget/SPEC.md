@@ -125,10 +125,10 @@ what the daemon does.
 
 **Who runs it, and on what.** `mocap-cli`'s bake runs it through `Pipeline`, after an alignment
 pass of its own (`mocap-physics`' grounding and `KinematicBackend` replay — which is where that
-bake's "physics alignment" step is, and is kinematic rather than a dynamics solve). The daemon runs it in every session's mapper
-(`mocap-daemon`'s `DMN-11`, `stages::PostMapper`) **without** any physics alignment in front of
-it, because that pipeline has none — no trained policy, no dynamics solver — so there the pass is
-applied to the canonical solve's output and the ordering above is only half built. The daemon switches both `checks` and `reapply_ik` off — for cost,
+bake's "physics alignment" step is, `mocap_physics::align` on the kinematic stand-in). The daemon runs it in every session's mapper
+(`mocap-daemon`'s `DMN-11`, `stages::PostMapper`), and by default **without** physics alignment in
+front of it: the alignment stage exists (`DMN-20`) but is opt-in per daemon, so a default
+session applies the pass to the canonical solve's output. The daemon switches both `checks` and `reapply_ik` off — for cost,
 with the figures above, and the second of those means **the daemon's sessions do not de-skate**:
 they keep the temporal cleanup and the channels only. Nothing is excluded there for causality,
 since every step reads only its own past.

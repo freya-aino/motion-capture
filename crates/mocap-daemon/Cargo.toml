@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 mocap-core.workspace = true
 mocap-io.workspace = true
+mocap-physics.workspace = true
 mocap-rig.workspace = true
 mocap-retarget.workspace = true
 mocap-style.workspace = true
@@ -16,3 +17,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 mocap-rig = { workspace = true, features = ["testutil"] }
+
+[features]
+# The physics alignment stage on a real solver (`stages::AlignBackend::Rapier`). Off by default,
+# like `mocap-physics`' own `rapier` feature: the default build aligns on `KinematicBackend`.
+rapier = ["mocap-physics/rapier"]

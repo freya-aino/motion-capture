@@ -29,6 +29,9 @@ tracing-subscriber.workspace = true
 default = ["flex"]
 flex = ["mocap-burn/flex"]
 wgpu = ["mocap-burn/wgpu"]
+# `mocap serve --align rapier`: physics alignment on the Rapier solver. Off by default, like the
+# `rapier` features it forwards to.
+rapier = ["mocap-physics/rapier", "mocap-daemon/rapier"]
 
 [[bin]]
 name = "mocap"

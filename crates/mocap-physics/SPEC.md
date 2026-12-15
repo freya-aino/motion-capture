@@ -506,6 +506,79 @@ backwards onto its pelvis, and that is not a scenario this system runs
 ([`DEC-41`](../../docs/adr/dec-41-physics-refines-motion.md)). The acceptance was never a stand;
 it was a heel the reference can plant and the body can put down.
 
+### Physics alignment, the refinement layer (`PHY-12`, [`DEC-41`](../../docs/adr/dec-41-physics-refines-motion.md))
+
+`align::Aligner` plays a reference — the styled canonical solve — on the Physical Body under any
+backend and returns what the body did. It is the one implementation of the stage
+[modes](../../docs/modes.md) puts between style and post-processing: the daemon's
+`AlignedMapper` (`DMN-20`) and `mocap bake` both run it.
+
+- **The joints get the oracle action**: every PD target is the reference's own local rotation
+  (`Action::from_pose`). A trained policy replaces it there and nowhere else (`RL-11`).
+- **The root gets a residual wrench**, `RootWrench`, a critically damped PD pull of the pelvis
+  toward the reference's position and orientation at `root_hz` (2 Hz), with the reference's own
+  velocity fed forward. It is a new, declared seam on `PhysicsBackend`: `supports_root_wrench`
+  defaults to `false`, `set_root_wrench` applies to the next step only, and `Aligner::new`
+  **refuses a backend that has not declared it**, because one that silently ignored the wrench
+  would let the body fall while the report said it was held. Both backends declare it.
+- **The wrench is reported, every frame, as a fraction of body weight** (`AlignReport`). That
+  number is the point of the design: it is how far the reference is from something the body
+  could do unaided, measured rather than asserted.
+- **A body that diverges restarts on the reference.** One that ends any substep more than
+  `max_root_error` (0.5 m) from the reference, or that the backend refuses to step, stops
+  stepping, restarts on the reference, and its report sets `diverged`. `Aligner::align` cannot
+  fail as a result: a frame it cannot refine comes back as the reference, rather than costing a
+  session the frame or `mocap bake` the take.
+
+| Reference, 30 Hz | `KinematicBackend` | `RapierBackend` |
+| --- | --- | --- |
+| Standing, grounded | assist **0**, root error 0 | assist **0.034 W**, root error 2.1 mm, joints within 0.088 rad (PD sag) |
+| Pelvis floating 0.3 m up | assist **1.000 W**, body hangs 6.2 cm under it (`g / ω²`) | assist **1.000 W** |
+| Pelvis sunk 5 cm into the floor | aligned penetration **0**; assist 0.80 W pressing toward it | aligned penetration under **2.7 mm** |
+| Pelvis sliding 1 m/s over planted feet | assist **0.800 W** (μ), followed within 4.5 cm | assist 0.65 W, followed within 3.8 cm |
+| The oracle alone, no wrench | — | **falls**, at step 638 of 800 |
+| A tracker pop: every joint random for one frame in twenty, pelvis swaying 0.3 m | no divergence, root error under 7 cm | no divergence, root error under 5 cm |
+
+**What the build found.**
+
+- **`Body::canonical()` is not the reference's size.** It rescales the 1.963 m Rigify meta-rig
+  to the 1.741 m de Leva subject, so a canonical pose fed to it puts the pelvis 11 cm out of
+  place — which `mocap bake`'s alignment had done since `CLI-3`. `align::body_for(rig)` builds
+  the body at the rig's own height (mass stays 73 kg), and both consumers use it.
+- **`KinematicBackend`'s friction never let go.** It removed 80 % of the root's horizontal
+  velocity on every step that touched the ground, which at 240 Hz is a contact no force can
+  slide: the wrench wound up to **24 W** chasing a sliding reference and fell 1.74 m behind.
+  It is Coulomb friction now, `μ = 0.8`, the law Rapier's contacts obey, so both backends ask
+  the same push to drag a planted body. No other test in the workspace moved. And `mocap bake`'s
+  old alignment had no wrench at all on a ballistic root, so **a take whose pelvis travelled
+  came back where it started**; `bake`'s `a_travelling_pelvis_survives_alignment` pins the fix.
+- **Rapier costs 17 ms a step on this body, in a release build**, all of it inside Rapier's own
+  `PhysicsWorld::step` — read-back is 9 µs, and the four internal PGS passes `PHY-11` added cost
+  nothing measurable. At 240 Hz that is about **four times slower than real time**: fine for
+  Transfer, not for Live. The likely cause is the multibody's size, 159 degrees of freedom of
+  which 90 are finger phalanges ([`DEC-38`](../../docs/adr/dec-38-hand-control.md) keeps them
+  simulated). Filed as `PHY-13`.
+- **A thrashing reference blew a Rapier body up, and the solver then panicked.** A stress run
+  with every joint jumping up to 0.8 rad on every frame took the pelvis from 63 to 287 rad/s in
+  two substeps: the torque's damping is sized for the whole body's 10.7 kg m², and with the limbs
+  thrashing the pelvis turns against little more than its own 0.065. The body ended 2.7 m from
+  its reference and stayed there. Two fixes were tried and measured worse: capping the damping
+  at the pelvis's own inertia made it stable but underdamped, so a standing take needed **2.8 W**
+  instead of 0.034 W, and damping the body's angular momentum about its centre of mass went
+  non-finite on the floating take. The damping stands, and the divergence guard above is the
+  fix: over 240 thrashing frames the body diverges once and restarts, and a tracker pop never
+  diverges it. Once a body had blown up, the next step went non-finite **inside**
+  `PhysicsWorld::step`, where Rapier's joint-motor solver asserts on the NaN (`f32::clamp`, in
+  release builds too) before `RapierBackend`'s own finiteness check could run. In the daemon
+  that panic would have ended the session's processing thread. The backend now turns the panic
+  into the `NotFinite` error the check names, and refuses the env until `reset` or
+  `set_state` rebuilds it. `a_step_that_goes_non_finite_is_an_error_and_not_a_panic` drives it
+  with a NaN wrench, and panics at the same assertion without the fix.
+
+The reference is grounded once, on its first frame, and that offset is kept, so a jump stays a
+jump. A frame reads itself and the one before it, so alignment is causal; `mocap-daemon`'s
+`physics_alignment_is_causal` holds it to the same gate as the other stages.
+
 ## Simulation backends
 All simulation sits behind a `PhysicsBackend` trait: `reset`, `step(actions) → state`, `set_state`, `contacts`, batched where supported. The trait is object safe, so a backend can be chosen at run time.
 
@@ -514,7 +587,7 @@ All simulation sits behind a `PhysicsBackend` trait: `reset`, `step(actions) →
 **The default is `Unreachable`**, with `UNDECLARED_FALL_REACHABILITY` as the reason, and that is the whole point of putting the declaration here. `Reachable` would turn a backend's silence into a fall rate of zero — the structural zero `RL-8` exists to remove — while an undeclared backend now reports the *absence* of a number until somebody answers for it; a backend that can fall says so in one line. `a_backend_that_declares_nothing_says_a_fall_is_unreachable` asserts the default on a backend that implements nothing else, and `mocap-rl`'s `a_backend_that_declares_nothing_about_falls_is_evaluated_and_reports_no_rate` asserts that such a backend runs through the whole evaluation harness and comes out `NotMeasurable`. The declaration used to be a **local** `FallCapable` trait in `mocap-rl` with one implementation, so a backend written elsewhere could reach a consumer that had never been told whether falls happen in it; that trait is deleted, not kept in parallel, and `FallReachability` and `KINEMATIC_CANNOT_FALL` are this crate's. What is left of the pair is the answer only `PHY-4` can give: `Reachable`.
 1. **Rapier backend (landed, behind the `rapier` feature)**: reduced-coordinate multibody, CPU, deterministic to a stated tolerance. The reference implementation, and the first backend here that answers `FallReachability::Reachable` (`PHY-9`, below). `RapierBackend` in `src/rapier.rs` implements all eight trait methods; the feature stays **non-default**, so nothing in CI's default run depends on it and `mocap-physics` is still dependency-free by default. [`DEC-23`](../../docs/adr/dec-23-dependency-policy.md) unblocked it by finding that the "no-new-dependencies rule" it was held up by had been written down nowhere; the earlier claim that `rapier3d` was *unreachable* was false and is withdrawn — `cargo add --dry-run` resolves `rapier3d v0.36.1`, and only crates.io's *web* API 403s an unknown user agent while `index.crates.io` answers.
     **Multibody was used; the impulse-joint fallback was not taken**, and the reason it was held in reserve turned out not to hold — Rapier's motor support on multibody joints is not thinner than on impulse joints, because `MultibodyJoint::velocity_constraints` builds motor constraints from `motor_axes` through the same `unit_joint_motor_constraint`. So the backend has the articulated-body inertia `KinematicBackend` lacks.
-    What its tests establish, under `#[cfg(feature = "rapier")]` — 7 tests, and with the 3 below that re-measure the metrics the crate goes from 101 to **111** with the feature on: settled lowest point within **2.121 mm** of `KinematicBackend`'s against the 5 mm allowed (0.767 mm before `PHY-11`'s heel; the body now lands heels-and-forefoot and settles that far into the contact softness); kinetic energy drifting under **1 %** over 240 steps with gravity, joint damping and actuation off; the rig's own `hard` predicate never violated; repeat runs agreeing to **0.0 m** in the root translation — bit-identical — and **6.905e-4 rad** in every joint rotation over 240 steps, against asserted tolerances of 1e-6 and 1e-3; a state written in coming back out with its velocities; and a misshaped action batch refused.
+    What its tests establish, under `#[cfg(feature = "rapier")]` — 7 tests, and with the 3 below that re-measure the metrics the crate went from 101 to **111** with the feature on (**126** since `PHY-12`'s aligner tests): settled lowest point within **2.121 mm** of `KinematicBackend`'s against the 5 mm allowed (0.767 mm before `PHY-11`'s heel; the body now lands heels-and-forefoot and settles that far into the contact softness); kinetic energy drifting under **1 %** over 240 steps with gravity, joint damping and actuation off; the rig's own `hard` predicate never violated; repeat runs agreeing to **0.0 m** in the root translation — bit-identical — and **6.905e-4 rad** in every joint rotation over 240 steps, against asserted tolerances of 1e-6 and 1e-3; a state written in coming back out with its velocities; and a misshaped action batch refused.
     **The relaxed determinism was necessary, not merely permissive.** [`DEC-24`](../../docs/adr/dec-24-rapier-backend.md) relaxed bit-identity to permit Rapier's `parallel` feature — but `parallel` is *not* enabled and repeats diverge anyway, because floating-point reduction order in the island solver is enough on its own. At bit-identity this backend could not have met the criterion at any feature set. `KinematicBackend` keeps the stricter guarantee, and the asymmetry is forced rather than chosen.
     **Three model choices were needed that the decision did not anticipate**, each argued from a measurement rather than picked: **armature** of 1e-4 kg m² per joint degree of freedom, because this body's principal moments span a factor of **1.3 million** — a distal phalanx's 4.058e-8 against a thigh's 5.194e-2 — and f32 cannot invert an augmented mass matrix with that spread; without it the drop test reached a root height of **2.03e16 m within 25 steps**, in free fall, with no contact involved. At that value the armature dominates the distal links, so **finger dynamics here are the armature's rather than the phalanx's**, which is consistent with [`DEC-38`](../../docs/adr/dec-38-hand-control.md) giving the policy no control of them. **Joint motors in place of torques this crate applies**, because `pd_torque`'s law applied as a torque integrates its damping explicitly and needs `kd·dt/I < 2`, which for a phalanx is about **21** — Rapier solves a motor's spring-damper implicitly and is stable at any gain, so the motors are driven from the same per-group `kp`/`kd`/`torque_limit`. And **self-contacts disabled**, which follows from [`DEC-2`](../../docs/adr/dec-02-self-penetration-gate.md) rather than being new: `RIG-8` measured 63 of 1326 link pairs overlapping in the rest pose, resolving them threw the body 10 m upward on the first frames, and `self_penetration` compares poses rather than constraining them — `KinematicBackend` has no self-collision either, so the oracle agrees.
     **The metrics have been re-measured against it, and the first thing the solver found was D13.** Most published
@@ -554,9 +627,10 @@ criterion is asserted by a test, not when the code exists.
 | --- | --- | --- | --- | --- |
 | `PHY-10` | **The de Leva female column `PHY-5` measured against has not been checked against the paper.** Every figure in *Scaling the male table is the answer* is correct arithmetic over a table quoted from recollection, not from de Leva (1996) Table 4. Three in-repo checks stand in for the paper — the male column of the same source reproduces `data/body.toml` exactly (~40 figures), `Subject::default` is that table's male sample mean, and the female fractions sum to 1 within 9e-5 — which support the layout and column order, not the values. The trunk rows are the least certain and they carry the largest per-segment figures (pelvis +71.8 %, spine +41.7 %). | The female rows in `body`'s `de_leva_female` fixture are checked against the paper, and `PHY-5`'s recorded figures either reproduce or are corrected in place. The decision itself is unlikely to move: the whole-body figures are insensitive to the uncertain rows, so this verifies a cost, not an answer. | the paper | P4 |
 | `PHY-9` | **A backend now answers that a fall is reachable, and no policy has yet been trained on it.** The first half of this item landed with `PHY-4`: `RapierBackend` answers `FallReachability::Reachable`, asserted by `this_backend_declares_that_a_fall_is_reachable_in_it`, so `a_backend_that_cannot_fall_reports_no_fall_rate_rather_than_a_zero` is already a statement about `KinematicBackend` alone rather than about this workspace. What is missing is the other half: `Evaluation::fall_rate` has still never come back `Measured` from a solver, because no policy has been run on this backend — the `Reachable` arm is exercised only by `mocap-rl`'s kinematic replay, where the state *is* the clip. Recorded in `mocap-rl` as `RL-11`. | A saturated policy on `RapierBackend` reports a `Measured` fall rate. | a trained policy (`RL-11`) | P4 |
+| `PHY-13` | **Rapier is four times slower than real time on the canonical body**, so physics alignment on a solver is a Transfer tool and not a Live one. Measured in a release build: **17 ms** per 240 Hz step, all of it inside `PhysicsWorld::step` (read-back 9 µs; `PHY-11`'s PGS passes cost nothing measurable). The multibody has 159 degrees of freedom and 90 of them are finger phalanges. | One second of motion aligned on `RapierBackend` in under one second on the reference CPU, measured in release, with the hand question settled either by merging phalanges for alignment or by recording why the cost is accepted. | — | P3 |
 | `PHY-6` | **Collision shapes fitted to the character mesh** rather than to bone length, which bears directly on D2 and would supersede the foot and toe extents `PHY-1` fitted by hand. | Deferred until the retargeter has meshes to fit against; the bone-length derivation stays the default and its error against a fitted shape is measured once there is one. | corpus / meshes | P4 |
 
 ## Open questions
-- Can Rapier's multibody solver run fast and stable enough for useful RL at CPU scale, or should the GPU sim start earlier? **Half answered.** *Stable*: yes, but only with the three model choices `PHY-4` had to make — armature, motors instead of applied torques, and self-contacts off — and without any of them it is not stable at all. *Fast*: unmeasured. No throughput figure exists, `parallel` is not enabled, and `set_state`/`reset` rebuild the world rather than writing a pose, which is exact but is the obvious cost if reset rates are high. [`DEC-24`](../../docs/adr/dec-24-rapier-backend.md)'s relaxation of bit-identity is what would let `parallel` be measured; it has not been.
+- Can Rapier's multibody solver run fast and stable enough for useful RL at CPU scale, or should the GPU sim start earlier? **Half answered.** *Stable*: yes, but only with the three model choices `PHY-4` had to make — armature, motors instead of applied torques, and self-contacts off — and without any of them it is not stable at all. *Fast*: **measured for alignment, and not fast** — 17 ms per 240 Hz step on the canonical body in a release build, about four times slower than real time, all of it inside `PhysicsWorld::step` (`PHY-12`, `PHY-13`). For RL that is roughly 60 environment-steps a second per core, which is the number the GPU-sim question should be weighed against. `parallel` is not enabled, and `set_state`/`reset` rebuild the world rather than writing a pose, which is exact but is the obvious cost if reset rates are high. [`DEC-24`](../../docs/adr/dec-24-rapier-backend.md)'s relaxation of bit-identity is what would let `parallel` be measured; it has not been.
 - ~~How are the hands simulated: RL, optimisation per frame, or kinematic with limits?~~ — **decided**: [`DEC-38`](../../docs/adr/dec-38-hand-control.md) keeps the phalanx links simulated so hands collide and bear load, and drives their targets from the retargeted pose rather than from the policy. The premise this row rested on was right and is what narrowed it: every phalanx already has its own link and actuator, so the links were never in question, only what commands them. `middle_3_l/r` are contact slots ([`DEC-12`](../../docs/adr/dec-12-contact-slots.md)) because a crawl rests on the knuckles, so making the hands kinematic outright would have moved `OBS_SCHEMA` again. Residual: a weight-bearing joint driven kinematically can fight the solver, and nothing reconciles the retargeted target with the contact force.
 - Should the collision shapes be fitted to the character mesh rather than to bone length, once the retargeter exists?

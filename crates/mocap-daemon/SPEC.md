@@ -191,7 +191,8 @@ open questions.
 ## What a session's stages are
 `DaemonConfig::stages` defaults to `pipeline::default_stages`, and that factory builds the
 **styled, post-processed** mapper: `stages::PostMapper` over `stages::StyledMapper` over
-`CanonicalMapper`. So a client that sets `s > 0`
+`CanonicalMapper`. A daemon configured with `align::stages_aligning` puts `align::AlignedMapper`
+between the last two (`DMN-20`, *Physics alignment*). So a client that sets `s > 0`
 over the protocol gets the procedural operators, and a client that names a resolvable camera gets
 `STY-1`'s staging, without supplying a stage factory — which it has no way to supply, the factory
 being an in-process Rust hook and not part of the protocol.
@@ -514,12 +515,11 @@ pose rather than anything from the future. One function —
 cannot drift from `default_stages` in anything but that step.
 
 ### What this does not establish
-**There is no physics alignment for this pass to follow.** `post` is specified to run on a
-physically aligned pose ([mocap-retarget](../mocap-retarget/SPEC.md), *Animation
-post-processing*), and the daemon's pipeline has no alignment stage at all — no trained policy, no
-dynamics solver, nothing between the canonical solve and this pass. So what runs here is
-post-processing on the **solve's** output, and the "after physics alignment" half of the ordering
-is unbuilt in both this crate and the product.
+**By default there is no physics alignment for this pass to follow.** `post` is specified to
+run on a physically aligned pose ([mocap-retarget](../mocap-retarget/SPEC.md), *Animation
+post-processing*). An alignment stage exists since `DMN-20` (*Physics alignment*, below) but is
+opt-in per daemon, so a default session post-processes the **solve's** output, and an aligned
+session post-processes a pose aligned under the oracle action rather than a trained policy.
 
 **The residual it removes is small, and measured.** On a twitching clip the worst joint step
 between consecutive frames falls from **0.09476 rad to 0.08296 rad**, which is the shipped
@@ -536,6 +536,44 @@ working — and the cost it rests on is now a release figure, not the debug one.
 **No engine has consumed any of it**, no real device has been probed, and the Live verdict stays
 *undecided* — the pass adds per-frame CPU work to a budget that still has no device figure to
 measure against.
+
+## Physics alignment (`DMN-20`)
+
+**A session can be aligned.** `align::AlignedMapper` runs `mocap_physics::align::Aligner`
+(`PHY-12`) between the style stack and post-processing — where [modes](../../docs/modes.md) puts
+it — one body per track, and `align::stages_aligning(rig, backend, options)` is the factory: it is
+`pipeline::stages_with` with alignment switched on, so it differs from `default_stages` in the
+alignment and nothing else, and a backend or options the aligner refuses fail the daemon's
+configuration rather than a session. `mocap serve --align kinematic` installs it, and `--align
+rapier` with the `rapier` build feature. A body that diverges restarts on the reference inside
+the aligner (`PHY-12`), so no frame is lost to it; the mapper logs a warning naming the track
+and frame. A track unseen for longer than the frame gap (0.25 s) is dropped. Before that, every
+track id the session had ever seen kept a simulated body until the session ended, and a live
+tracker can mint a new id each time a performer re-enters the frame. Its body would have
+restarted on the next frame anyway, so dropping it loses only its grounding offset: a performer
+who returns is grounded again.
+
+**Off by default, for two measured reasons.** On `RapierBackend` it is not real time — 17 ms a
+step at 240 Hz, about four seconds per second of motion (`PHY-13`) — and on `KinematicBackend`
+it is a stand-in whose body cannot fall and whose assist figure is not a measurement (D9). So
+`default_stages` is unchanged and every existing test of the shipped path still drives it.
+
+**What is asserted.** A floating take reports the whole body weight in assist, per track; two
+performers in one frame are aligned on two bodies and read their own figures; a mapper that
+sees a new performer id every second holds at most two bodies; the factory
+matches `default_stages` frame for frame in count, track, index and timestamp and differs in the
+poses, in both modes; and the stage is causal — `physics_alignment_is_causal` runs the causality
+gate over a clip whose pelvis floats and drifts, at two styles and two lookaheads, after first
+asserting alignment changes the poses so the gate is not inert. On the solver, a standing take
+needs under 5 % of the body weight.
+
+### What this does not establish
+
+- **No client can ask for it.** It is per daemon: there is no `SessionOptions` field, and the
+  per-frame `AlignReport` stays inside the mapper — no event carries it to a client. Both are
+  `DMN-21`.
+- **No policy.** The joints follow the oracle action. Alignment is the seam a trained policy
+  plugs into (`RL-11`); until then the body's own balance is the wrench's.
 
 ## Driving an output character
 `stages::stages_retargeting_onto(target)` is a `StageFactory`: `default_stages` with
@@ -881,7 +919,8 @@ them:
   deformation channels; it does **not** have the IK re-application or the contact locking, which
   are off by default — available per session since `DMN-15` for a source at or below 30 Hz, and
   off pending `DEC-11` rather than for the 415 ms debug figure that originally excluded them —
-  and there is no physics alignment for any of it to follow — *The post-processing pass* above.
+  and by default there is no physics alignment for any of it to follow — `DMN-20` made one
+  available per daemon, off by default (*Physics alignment*).
 - **No client's UI follows the rig it has read.** The reading itself landed (`ADD-8`, `ADD-9`,
   above), session-named included; what is left is that the addon's Character setup still matches
   bones against the canonical name list, which is honest while nothing is connected and stale
@@ -1160,6 +1199,7 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
 | `DMN-15` | **Whether Live takes the IK re-apply *by default*, which is a claim about a machine — and [DEC-11](../../docs/adr/dec-11-reference-machine.md) has now answered it as far as it can be answered.** The step itself has landed as an option — `session_post_options_with` carries it at or below `MAX_REAPPLY_IK_SOURCE_HZ` (30 Hz), a faster source is refused by name, the bitwise and causality assertions hold on the step-on path too, and the 60 Hz **18.0 ms p95** against a 16.667 ms budget is recorded as the stated limit (*The IK re-apply is available per session* above). What is **not** decided is the default, and it cannot be decided here: every figure holding it off — 4.52 ms p50, 35.7 mm → 4.0 mm of skate, back-pressure unchanged at 30 Hz — was measured in release on this development box, and the GPU side of the same budget is still *unmeasured*. **Settled as far as this workspace can settle it**: DEC-11 ruled that no reference machine is confirmed and that a Live verdict stays *undecided*, so the step stays an **option, off by default**, and that is now a consequence of a taken decision rather than a pending question. This row reopens only if DEC-11 is **superseded** by a record naming a machine, at which point every figure here is re-measured there and `session_post_options` either turns the step on by default for a 30 Hz source or records that machine's own reason not to. | [DEC-11](../../docs/adr/dec-11-reference-machine.md), superseded | P4 |
+| `DMN-21` | **A client cannot ask for physics alignment, and never sees what it measured.** `DMN-20` made alignment a per-daemon option; there is no `SessionOptions` field to request it per session and no event that carries the per-frame `AlignReport` (the residual wrench as a fraction of body weight) to a client. | A session requests alignment over the protocol behind a capability, as `CORE-13` did for the inline armature, and a client receives each track's assist figure; an older daemon refuses or ignores the field visibly. | `DMN-20` | P3 |
 | — | **Remote daemon support** and its security implications. | Out of scope; non-loopback addresses stay refused, and [`DEC-36`](../../docs/adr/dec-36-remote-daemon.md) records it as a decision rather than a deferral — following [vision](../../docs/vision.md)'s non-goal, "Cloud service or multi-user product; this is a local, personal toolchain". The protocol staying unauthenticated is sound **because of** that ruling; any future remote support is a security design task first. | [`DEC-36`](../../docs/adr/dec-36-remote-daemon.md) | P4 |
 
 ## Open questions

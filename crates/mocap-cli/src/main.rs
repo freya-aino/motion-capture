@@ -41,6 +41,28 @@ struct Cli {
     command: Command,
 }
 
+/// The simulator `mocap serve --align` runs physics alignment on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum AlignArg {
+    /// `KinematicBackend`: dependency-free and real time, and a stand-in (no falls, no
+    /// articulated reaction), so its assist figures are not measurements.
+    Kinematic,
+    /// `RapierBackend`: a multibody solver, about four times slower than real time on the
+    /// canonical body. Needs the `rapier` build feature.
+    #[cfg(feature = "rapier")]
+    Rapier,
+}
+
+impl AlignArg {
+    fn backend(self) -> mocap_daemon::align::AlignBackend {
+        match self {
+            AlignArg::Kinematic => mocap_daemon::align::AlignBackend::Kinematic,
+            #[cfg(feature = "rapier")]
+            AlignArg::Rapier => mocap_daemon::align::AlignBackend::Rapier,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Which {
     Best,
@@ -166,6 +188,10 @@ enum Command {
         /// Loopback TCP address to listen on. Remote addresses are refused.
         #[arg(long)]
         tcp: Option<SocketAddr>,
+        /// Run physics alignment between the style stack and post-processing in every session
+        /// (`DEC-41`'s refinement layer), on this simulator. Off by default.
+        #[arg(long, value_enum)]
+        align: Option<AlignArg>,
     },
     /// Stop a running daemon by sending the protocol's `Shutdown`.
     ///
@@ -359,7 +385,11 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             precision.precision(),
             &out,
         )?),
-        Command::Serve { socket, tcp } => Ok(serve::serve(&serve::ServeOptions { socket, tcp })?),
+        Command::Serve { socket, tcp, align } => Ok(serve::serve(&serve::ServeOptions {
+            socket,
+            tcp,
+            align: align.map(AlignArg::backend),
+        })?),
         Command::Shutdown { socket } => Ok(serve::shutdown(socket.as_deref())?),
         Command::Record {
             out,
@@ -1064,7 +1094,9 @@ mod tests {
     fn serve_defaults_to_the_per_user_socket_and_no_tcp_listener() {
         let cli = Cli::try_parse_from(["mocap", "serve"]).unwrap();
         match cli.command {
-            Command::Serve { socket, tcp } => assert_eq!((socket, tcp), (None, None)),
+            Command::Serve { socket, tcp, align } => {
+                assert_eq!((socket, tcp, align), (None, None, None));
+            }
             _ => panic!("expected serve"),
         }
     }
@@ -1089,6 +1121,17 @@ mod tests {
         }
     }
 
+    /// Physics alignment is opt-in per daemon, by name of the simulator.
+    #[test]
+    fn serve_takes_an_alignment_backend() {
+        let cli = Cli::try_parse_from(["mocap", "serve", "--align", "kinematic"]).unwrap();
+        match cli.command {
+            Command::Serve { align, .. } => assert_eq!(align, Some(AlignArg::Kinematic)),
+            _ => panic!("expected serve"),
+        }
+        assert!(Cli::try_parse_from(["mocap", "serve", "--align", "teleport"]).is_err());
+    }
+
     #[test]
     fn serve_accepts_a_socket_and_a_loopback_address() {
         let cli = Cli::try_parse_from([
@@ -1101,7 +1144,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Serve { socket, tcp } => {
+            Command::Serve { socket, tcp, .. } => {
                 assert_eq!(socket, Some(PathBuf::from("/run/mocap.sock")));
                 assert_eq!(tcp, Some("127.0.0.1:9510".parse().unwrap()));
             }

@@ -7,6 +7,23 @@
 //! degenerates to.
 
 use crate::{Action, Body, BodyState, ContactPoint};
+use mocap_core::math::Vec3;
+
+/// An external wrench on the free root link, in world axes (`DEC-41`'s refinement layer).
+///
+/// This is **residual force control**: the help a refiner gives the body so it can follow a
+/// reference it could not follow under its own joint actuators alone — most plainly, a
+/// reference that balances without a trained balance policy, or one that floats. It is not
+/// hidden: whoever applies it can report it, and how much of it a reference needs is the
+/// measure of how far that reference is from something the body could do unaided
+/// ([`crate::align`]). The force acts at the root link's centre of mass; the torque is about it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RootWrench {
+    /// Newtons, world axes.
+    pub force: Vec3,
+    /// Newton metres, world axes.
+    pub torque: Vec3,
+}
 
 /// Whether a fall is reachable in a backend at all, and why not when it is not (`PHY-9`).
 ///
@@ -88,6 +105,61 @@ pub trait PhysicsBackend {
 
     /// Contacts of `env` as of the last [`PhysicsBackend::step`].
     fn contacts(&self, env: usize) -> &[ContactPoint];
+
+    /// Whether this backend honours [`PhysicsBackend::set_root_wrench`].
+    ///
+    /// A declaration, like [`PhysicsBackend::fall_reachability`], and for the same reason
+    /// **the default is the answer that cannot be mistaken for help given**: `false`. A backend
+    /// that silently ignored the wrench would leave a refiner believing the body was being held
+    /// on the reference while it fell, so a consumer that needs it refuses a backend that has
+    /// not declared it ([`crate::align::Aligner::new`]).
+    fn supports_root_wrench(&self) -> bool {
+        false
+    }
+
+    /// Apply `wrench` to the root of `env` throughout the **next** [`PhysicsBackend::step`]
+    /// only; it is cleared after that step, so a stale wrench is never carried forward.
+    ///
+    /// The default ignores it, and [`PhysicsBackend::supports_root_wrench`] says so.
+    fn set_root_wrench(&mut self, _env: usize, _wrench: RootWrench) {}
+}
+
+/// A boxed backend is a backend, so a consumer can choose one at run time — the daemon picks
+/// `KinematicBackend` or `RapierBackend` per configuration — and still hand it to code generic
+/// over the trait ([`crate::align::Aligner`]). Every method forwards; nothing is defaulted, so
+/// a box never answers differently from what it holds.
+impl<B: PhysicsBackend + ?Sized> PhysicsBackend for Box<B> {
+    type Error = B::Error;
+    fn fall_reachability(&self) -> FallReachability {
+        (**self).fall_reachability()
+    }
+    fn body(&self) -> &Body {
+        (**self).body()
+    }
+    fn envs(&self) -> usize {
+        (**self).envs()
+    }
+    fn reset(&mut self, env: usize, state: &BodyState) {
+        (**self).reset(env, state)
+    }
+    fn set_state(&mut self, env: usize, state: &BodyState) {
+        (**self).set_state(env, state)
+    }
+    fn state(&self, env: usize) -> &BodyState {
+        (**self).state(env)
+    }
+    fn step(&mut self, actions: &[Action], dt: f32) -> Result<(), Self::Error> {
+        (**self).step(actions, dt)
+    }
+    fn contacts(&self, env: usize) -> &[ContactPoint] {
+        (**self).contacts(env)
+    }
+    fn supports_root_wrench(&self) -> bool {
+        (**self).supports_root_wrench()
+    }
+    fn set_root_wrench(&mut self, env: usize, wrench: RootWrench) {
+        (**self).set_root_wrench(env, wrench)
+    }
 }
 
 #[cfg(test)]

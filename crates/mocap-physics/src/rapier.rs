@@ -66,7 +66,7 @@
 //! them has to know which it is holding.
 
 use crate::PhysicsError;
-use crate::backend::{FallReachability, PhysicsBackend};
+use crate::backend::{FallReachability, PhysicsBackend, RootWrench};
 use crate::body::{Body, principal_moments};
 use crate::state::{Action, BodyState, ContactPoint};
 use mocap_core::math::Vec3;
@@ -193,6 +193,11 @@ pub struct RapierBackend {
     /// For each actuated joint, the link it drives -- cached because `step` needs it for every
     /// joint of every env, and the obvious lookup is a scan over all 52 links.
     actuator_link: Vec<Option<usize>>,
+    /// The root wrench each env carries through its next step.
+    wrench: Vec<RootWrench>,
+    /// Envs whose world panicked mid-step and may be left inconsistent: refused until `reset`
+    /// or `set_state` rebuilds them (see `step`).
+    poisoned: Vec<bool>,
 }
 
 fn v(p: Vec3) -> Vector {
@@ -247,6 +252,8 @@ impl RapierBackend {
             contacts: vec![Vec::new(); envs],
             parent_link,
             actuator_link,
+            wrench: vec![RootWrench::default(); envs],
+            poisoned: vec![false; envs],
             config,
             body,
         };
@@ -581,11 +588,13 @@ impl PhysicsBackend for RapierBackend {
         self.states[env] = state.clone();
         self.write_state(env, state);
         self.contacts[env].clear();
+        self.poisoned[env] = false;
     }
 
     fn set_state(&mut self, env: usize, state: &BodyState) {
         self.states[env] = state.clone();
         self.write_state(env, state);
+        self.poisoned[env] = false;
     }
 
     fn state(&self, env: usize) -> &BodyState {
@@ -653,8 +662,41 @@ impl PhysicsBackend for RapierBackend {
                         }
                     }
                 }
+                // The root wrench, for this step only. Rapier keeps a body's user force until it
+                // is reset, so it is reset first whatever is applied: a wrench never outlives
+                // the step it was set for. The free base is the one link without a parent.
+                let wrench = std::mem::take(&mut self.wrench[env]);
+                if let Some(root) = self.parent_link.iter().position(Option::is_none)
+                    && let Some(rb) = e.world.bodies.get_mut(e.links[root])
+                {
+                    rb.reset_forces(false);
+                    rb.add_force(v(wrench.force), true);
+                    rb.add_torque(v(wrench.torque), true);
+                }
                 e.world.integration_parameters.dt = dt;
-                e.world.step();
+                if self.poisoned[env] {
+                    return Err(PhysicsError::NotFinite {
+                        env,
+                        time: self.states[env].time,
+                    });
+                }
+                // A body that blows up goes non-finite *inside* Rapier's step, and Rapier's
+                // joint-motor solver then asserts on it (`f32::clamp` with a NaN bound, which
+                // panics in release builds too) before the finiteness check below can say so.
+                // Found by `align`'s stress run; in the daemon that panic would end the session's
+                // processing thread. So the panic becomes the error the check would have
+                // returned, and the env is refused until it is rebuilt, because a world that
+                // panicked mid-step is not known to be consistent. Rapier's panic message still
+                // reaches stderr through the panic hook.
+                let world = &mut e.world;
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| world.step())).is_err()
+                {
+                    self.poisoned[env] = true;
+                    return Err(PhysicsError::NotFinite {
+                        env,
+                        time: self.states[env].time + f64::from(dt),
+                    });
+                }
             }
             self.read_state(env);
             self.read_contacts(env);
@@ -665,6 +707,16 @@ impl PhysicsBackend for RapierBackend {
             }
         }
         Ok(())
+    }
+
+    /// Yes: the force and torque are a user force on the root link's rigid body, which the
+    /// multibody's dynamics read with gravity (`Multibody::update_dynamics`).
+    fn supports_root_wrench(&self) -> bool {
+        true
+    }
+
+    fn set_root_wrench(&mut self, env: usize, wrench: RootWrench) {
+        self.wrench[env] = wrench;
     }
 
     fn contacts(&self, env: usize) -> &[ContactPoint] {
@@ -906,6 +958,41 @@ mod tests {
                 got: 1
             }
         ));
+    }
+
+    /// `align`'s stress run found it: a body that blows up goes non-finite inside Rapier's
+    /// step, and Rapier's joint-motor solver asserts on the NaN (in release builds too), so the
+    /// finiteness check after the step never ran and the caller got a panic. A non-finite wrench
+    /// does the same deterministically. It is now the error the check names, and the env is
+    /// refused until it is rebuilt, because a world that panicked is not known to be consistent.
+    #[test]
+    fn a_step_that_goes_non_finite_is_an_error_and_not_a_panic() {
+        let body = Body::canonical();
+        let mut b = RapierBackend::new(body.clone(), 1);
+        let action = Action::rest(&body);
+        b.set_root_wrench(
+            0,
+            RootWrench {
+                force: [f32::NAN; 3],
+                torque: [f32::NAN; 3],
+            },
+        );
+        let first = b.step(std::slice::from_ref(&action), 1.0 / 240.0);
+        assert!(
+            matches!(first, Err(PhysicsError::NotFinite { env: 0, .. })),
+            "{first:?}"
+        );
+        // Refused until rebuilt, even with a finite wrench...
+        let again = b.step(std::slice::from_ref(&action), 1.0 / 240.0);
+        assert!(
+            matches!(again, Err(PhysicsError::NotFinite { .. })),
+            "{again:?}"
+        );
+        // ...and stepping normally once it is.
+        b.reset(0, &BodyState::rest(&body));
+        b.step(std::slice::from_ref(&action), 1.0 / 240.0)
+            .expect("a rebuilt env steps");
+        assert!(b.state(0).is_finite());
     }
 }
 

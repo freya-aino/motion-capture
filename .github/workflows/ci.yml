@@ -24,3 +24,8 @@ jobs:
       # figure in docs/status.md against what it just measured. This replaces a bare
       # `cargo test --workspace`: it runs the same tests and then checks the claims about them.
       - run: python3 tools/check_test_counts.py --python-log addon.log
+      # The Rapier solver is a non-default feature, so neither step above builds it: without
+      # this, `RapierBackend` and physics alignment on a solver were tested only by hand.
+      # `mocap-physics`' and `mocap-daemon`'s solver tests, and clippy over the same build.
+      - run: cargo clippy --workspace --all-targets --features mocap-cli/rapier -- -D warnings
+      - run: cargo test -p mocap-physics -p mocap-daemon --features mocap-physics/rapier,mocap-daemon/rapier

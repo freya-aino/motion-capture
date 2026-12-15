@@ -34,6 +34,8 @@ pub struct ServeOptions {
     pub socket: Option<PathBuf>,
     /// Loopback TCP address to listen on. Remote addresses are refused.
     pub tcp: Option<SocketAddr>,
+    /// Physics alignment for every session, on this simulator; `None` runs without it.
+    pub align: Option<mocap_daemon::align::AlignBackend>,
 }
 
 impl ServeOptions {
@@ -93,6 +95,13 @@ pub fn start(opts: &ServeOptions) -> Fallible<Daemon> {
     let mut config = DaemonConfig::new(Rig::canonical());
     config.socket = socket;
     config.tcp = tcp;
+    if let Some(backend) = opts.align {
+        config.stages = mocap_daemon::align::stages_aligning(
+            &config.rig,
+            backend,
+            mocap_physics::align::AlignOptions::default(),
+        )?;
+    }
     Ok(Daemon::start(config)?)
 }
 
@@ -105,10 +114,18 @@ pub fn serve(opts: &ServeOptions) -> Fallible<()> {
     if let Some(a) = daemon.tcp_addr {
         println!("listening on tcp {a}");
     }
-    println!(
-        "stages  the daemon's shipped factory: pass-through extraction, the canonical solve \
-         behind the procedural style stack, an identity retarget, the engine resampler"
-    );
+    match opts.align {
+        None => println!(
+            "stages  the daemon's shipped factory: pass-through extraction, the canonical solve \
+             behind the procedural style stack, post-processing, an identity retarget, the \
+             engine resampler"
+        ),
+        Some(backend) => println!(
+            "stages  the shipped factory with physics alignment on {backend:?} between the style \
+             stack and post-processing. The joints follow the solve under the oracle action, \
+             not a trained policy, and the root is held on it by a residual wrench"
+        ),
+    }
     // Said on every run, because a daemon that is listening is not a motion capture system:
     // nothing here pushes frames, and nothing here extracts anything from a camera.
     println!(
@@ -174,6 +191,7 @@ mod tests {
         let (socket, tcp) = ServeOptions {
             socket: None,
             tcp: None,
+            align: None,
         }
         .listeners();
         assert_eq!(tcp, None);
@@ -190,6 +208,7 @@ mod tests {
         let opts = ServeOptions {
             socket: None,
             tcp: Some(addr),
+            align: None,
         };
         opts.check().expect("loopback is allowed");
         let (socket, tcp) = opts.listeners();
@@ -202,6 +221,7 @@ mod tests {
         let opts = ServeOptions {
             socket: Some(tmp("never-created.sock")),
             tcp: Some("10.0.0.1:9510".parse().expect("address")),
+            align: None,
         };
         let e = opts.check().expect_err("remote daemons are out of scope");
         assert!(e.contains("--tcp"), "{e}");
@@ -238,6 +258,7 @@ mod tests {
         let daemon = start(&ServeOptions {
             socket: Some(socket.clone()),
             tcp: None,
+            align: None,
         })
         .expect("serve");
         assert_eq!(daemon.socket.as_deref(), Some(socket.as_path()));
@@ -265,6 +286,7 @@ mod tests {
         let daemon = start(&ServeOptions {
             socket: Some(socket.clone()),
             tcp: None,
+            align: None,
         })
         .expect("serve");
         assert!(socket.exists(), "the socket is bound before any client");

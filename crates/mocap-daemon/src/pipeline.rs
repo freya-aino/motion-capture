@@ -139,8 +139,9 @@ pub type StageFactory = dyn Fn(&SessionOptions, &Rig) -> Stages + Send + Sync;
 /// export in both modes, and the Live path had none of it — no contact locking, no residual
 /// skate removal, no jitter or pop limiting, no limit clamp, no deformation channels. It now has
 /// the cleanup and the channels; the IK re-apply and the contact locks stay out, for a measured
-/// cost, and there is still **no physics alignment** in this pipeline for any of it to follow, so
-/// it runs on the canonical solve's output. `PostMapper` has both arguments and the figures.
+/// cost, and by default there is **no physics alignment** in front of it — the stage exists
+/// ([`crate::align`], `DMN-20`) and is opt-in per daemon — so it runs on the canonical solve's
+/// output. `PostMapper` has both arguments and the figures.
 ///
 /// `s = 0` is unaffected, bitwise: the style stack is identity at `s = 0` operator by operator
 /// and the stage adds no bypass, and the post pass's deformation step is exactly off at `s = 0`
@@ -164,17 +165,50 @@ pub fn stages_with_post_options(
     rig: &Rig,
     post: mocap_retarget::post::PostOptions,
 ) -> Stages {
-    Stages {
-        extraction: Box::new(PassThrough),
-        mapper: Box::new(crate::stages::PostMapper::with_options(
-            crate::stages::StyledMapper::new(
-                CanonicalMapper::new(rig.clone()),
-                rig.clone(),
-                crate::stages::DEFAULT_STYLE_RATE_HZ,
-            ),
+    stages_with(opts, rig, post, None)
+}
+
+/// The one builder of the shipped mapper: [`stages_with_post_options`] with, optionally, physics
+/// alignment between the style stack and post-processing ([`crate::align::stages_aligning`]).
+///
+/// With `align` at `None` this is exactly `default_stages`' mapper, so the aligning factory
+/// differs from it in the alignment and nothing else. A rig the aligner refuses — which
+/// [`crate::align::stages_aligning`] has already checked for the daemon's own — is logged and
+/// gets the unaligned mapper rather than no session.
+pub fn stages_with(
+    opts: &SessionOptions,
+    rig: &Rig,
+    post: mocap_retarget::post::PostOptions,
+    align: Option<(
+        crate::align::AlignBackend,
+        mocap_physics::align::AlignOptions,
+    )>,
+) -> Stages {
+    let styled = || {
+        crate::stages::StyledMapper::new(
+            CanonicalMapper::new(rig.clone()),
+            rig.clone(),
+            crate::stages::DEFAULT_STYLE_RATE_HZ,
+        )
+    };
+    let post_over = |m| crate::stages::PostMapper::with_options(m, rig.clone(), post.clone());
+    let mapper: Box<dyn Mapper> = match align
+        .map(|(backend, o)| crate::align::AlignedMapper::new(styled(), rig, backend, o))
+    {
+        Some(Ok(aligned)) => Box::new(crate::stages::PostMapper::with_options(
+            aligned,
             rig.clone(),
             post,
         )),
+        Some(Err(e)) => {
+            tracing::error!("physics alignment refused for this rig, running without it: {e}");
+            Box::new(post_over(styled()))
+        }
+        None => Box::new(post_over(styled())),
+    };
+    Stages {
+        extraction: Box::new(PassThrough),
+        mapper,
         retarget: Box::new(Identity),
         engine: Box::new(EngineResampler::new(
             opts.engine_rate_hz.unwrap_or(DEFAULT_ENGINE_RATE_HZ),
