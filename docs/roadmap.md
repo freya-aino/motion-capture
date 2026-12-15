@@ -33,10 +33,11 @@ counts and blockers are in [status](status.md).
 
 Two blockers account for nearly every unmet criterion. A third, **no dynamics solver**, was
 cleared by `PHY-4`: the Rapier backend landed behind the non-default `rapier` feature, with
-articulated-body inertia and a constraint solve. It is kept in view because of what it did *not*
-clear — nothing has been re-measured against it, so every physics figure in this document set is
-still `KinematicBackend`'s, and `PHY-9`'s second half (a policy reporting a `Measured` fall rate
-from a solver) is open. The two that remain are **no datasets** (pending in S3; `mocap-data` has an
+articulated-body inertia and a constraint solve. The metrics have since been re-measured against
+it, and the first thing a solver found is that **the canonical body does not stand** (D13) — it
+topples backwards onto its pelvis, because the rest pose's centre of mass is 70.8 mm outside its
+support polygon. `PHY-9`'s second half (a policy reporting a `Measured` fall rate from a solver)
+is open. The two that remain are **no datasets** (pending in S3; `mocap-data` has an
 `S3Store` whose transport and request signing are unimplemented seams, `DATA-6`), **no usable GPU** (the Vulkan *loader* is missing — `libvulkan.so.1` absent, and
 `libEGL.so.1` too; the Intel ICD manifests and Mesa libs *are* present, so `NN-2` measured 0
 adapters and `wgpu` cannot be instantiated at all).
@@ -187,7 +188,7 @@ Rapier-based pipeline working end to end, which it cannot yet be.
 | GPU articulated-body simulator effort | Schedule | Gated after a working pipeline; Rapier remains the reference |
 | Style generalisation and data scarcity | Weak stylisation | Procedural baseline first; keep `s = 0` guarantee |
 | Licences (AGPL snippets, research-only datasets/mocap) | Legal | Audit in M0/M1, record in 09 |
-| **No physics figure has been measured on a solver**: the Rapier backend landed (`PHY-4`) but nothing has been re-measured against it, and no policy has been trained on it (`PHY-9`) | Every physics, balance, falling and contact-force figure in this document set is still `KinematicBackend`'s — a behavioural stand-in with no articulated-body inertia and no constraint solver — so M4's exit criteria stay unreachable even though the solver now exists | The backend is validated against `KinematicBackend` as the oracle and its seven tests name their figures ([mocap-physics](../crates/mocap-physics/SPEC.md)); re-measuring the metrics against it is the next step on track SOLVER, and `KinematicBackend`'s own claims stay scoped to what it is |
+| **The canonical body does not stand** (D13), and no policy has been trained on the solver (`PHY-9`) | Re-measuring the metrics against `RapierBackend` turned "the body settles on its feet" into a measurement that it topples backwards onto its pelvis: the rest pose's centre of mass is 70.8 mm outside a support polygon that begins 78 mm forward of the ankle. Every balance, falling and contact figure that rested on `KinematicBackend` rested on **D9** | The figures are pinned by `mocap-physics`' `remeasure` tests so the artefact cannot come back; the fix is a decision between the foot shape, the rest stance and a balance controller, and a controller is what `PHY-9`/`RL-11` is for |
 | **No reference machine and no GPU driver** | The 20 % budget cannot be measured, so Live is permanently *undecided* rather than passing | `mocap bench` reports unmeasured figures as unmeasured, and the verdict is *undecided* rather than absent. Confirming a machine is **no longer the mitigation**: [DEC-11](adr/dec-11-reference-machine.md) ruled that none is named, so the risk is accepted and bounded by never quoting a Live figure as a verdict |
 | **Implemented-but-unvalidated code accumulating upstream of real data** | The first real dataset or solver may invalidate assumptions in several crates at once | Keep every spec's claim scoped to what was actually measured; prefer fixtures that record a defect over tests that assume correctness |
 

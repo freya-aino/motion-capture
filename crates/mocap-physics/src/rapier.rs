@@ -643,16 +643,16 @@ mod tests {
     use super::*;
     use crate::KinematicBackend;
 
-    const DT: f32 = 1.0 / 240.0;
+    pub(super) const DT: f32 = 1.0 / 240.0;
 
-    fn dropped(body: &Body, height: f32) -> BodyState {
+    pub(super) fn dropped(body: &Body, height: f32) -> BodyState {
         let mut s = BodyState::rest(body);
         s.root.translation[1] += height;
         s.sync_root(body);
         s
     }
 
-    fn still(body: &Body) -> Action {
+    pub(super) fn still(body: &Body) -> Action {
         Action::rest(body)
     }
 
@@ -872,5 +872,224 @@ mod tests {
                 got: 1
             }
         ));
+    }
+}
+
+/// Re-measuring the physics metrics against a solver, which is what `PHY-4` was for.
+///
+/// Most published figures are functions of `(Body, BodyState)` -- penetration depth,
+/// self-penetration, limit excess, the support-polygon margin -- so they read the same whatever
+/// stepped the state, and re-running them changes nothing. The claims that *are* a backend's are
+/// the trajectory ones, and those are what these tests re-measure.
+///
+/// **The headline: the canonical body does not stand.** `KinematicBackend` said it settles on its
+/// feet; under a solver it topples backwards onto its pelvis. Filed as **D13**.
+#[cfg(test)]
+mod remeasure {
+    use super::tests::{DT, dropped, still};
+    use super::*;
+    use crate::metrics::*;
+    use crate::{KinematicBackend, grounding};
+
+    /// The rest pose is statically unstable, and the metrics already said so.
+    ///
+    /// This is pose-space: no backend is involved in the verdict, only in supplying the contact
+    /// set. The canonical body's centre of mass at rest is at **z = -0.0072 m**, while every
+    /// ground contact lies at **z in [+0.0637, +0.1475]** -- so the centre of mass is **70.8 mm
+    /// behind the rear edge of the support polygon** and the body must topple backwards.
+    ///
+    /// The cause is the foot geometry `PHY-1` measured: the foot box tilts about 32 degrees
+    /// nose-down, so the contact patch begins 78 mm *forward of the ankle* (ankle head at
+    /// z = -0.0144, toe head at z = +0.0828) and **nothing under or behind the ankle touches the
+    /// ground at all**. The body stands on its forefoot.
+    ///
+    /// Nothing caught this because `support_polygon_margin` was never cross-checked against
+    /// `fallen`, which asks a different question -- root height and tilt -- and answers `false`
+    /// for a pose that cannot be held. Both are correct about what they measure.
+    #[test]
+    fn the_rest_pose_is_not_balanced_and_the_margin_already_said_so() {
+        let body = Body::canonical();
+        let rest = BodyState::rest(&body);
+        let w = rest.world(&body);
+        let com = body.centre_of_mass(&w);
+
+        let mut k = KinematicBackend::new(body.clone(), 1);
+        k.reset(0, &rest);
+        k.step(&[Action::rest(&body)], DT).expect("one step");
+        let cs = k.contacts(0);
+        assert!(!cs.is_empty(), "the rest pose should touch the ground");
+
+        let rear = cs
+            .iter()
+            .map(|c| c.position[2])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            com[2] < rear,
+            "centre of mass z {:.6} should sit behind the contact patch's rear edge {rear:.6}",
+            com[2]
+        );
+        let margin = support_polygon_margin(com, cs);
+        assert!(
+            margin < -0.05,
+            "the support margin should be deeply negative, read {margin:.6} m"
+        );
+        // And the ankle is behind the whole patch, which is why there is no heel to stand on.
+        let ankle = body
+            .rig
+            .joints
+            .iter()
+            .position(|j| j.name == "foot_l")
+            .expect("foot_l");
+        assert!(
+            w.heads[ankle][2] < rear,
+            "ankle z {:.6} should be behind the contact patch {rear:.6}",
+            w.heads[ankle][2]
+        );
+    }
+
+    /// Under a solver the body falls over, and `KinematicBackend` disagrees.
+    ///
+    /// Dropped 0.3 m in the rest pose with rest targets, then given 6 s to settle:
+    ///
+    /// | | `KinematicBackend` | `RapierBackend` |
+    /// | --- | --- | --- |
+    /// | contacts | 12, all `foot_*`/`toe_*` | 8, on `pelvis`, `upper_chest`, `upper_arm_l`, `shin_*`, `pinky_2_*` |
+    /// | root height | 0.8957 m (rest 0.8809) | **0.1124 m** |
+    /// | root tilt | 0.0000 rad | **1.4587 rad** (83.6 degrees) |
+    /// | `fallen` | `false` | **`true`** |
+    /// | penetration | 0.000000 m | 0.000707 m |
+    /// | foot skate over 1 s | 0.000000 m | 0.008159 m |
+    /// | root drift over 1 s | 0.000000 m | 0.007064 m |
+    ///
+    /// The zeros in the left column are not physics. `KinematicBackend` resolves contact by
+    /// lifting the whole body out of the ground plane and never rotates the free base, which is
+    /// defect **D9** -- so it cannot sink, cannot tilt, cannot skate and cannot fall, and reported
+    /// a balanced stand for a pose whose centre of mass is 70.8 mm outside its support.
+    #[test]
+    fn under_a_solver_the_body_topples_backwards_onto_its_pelvis() {
+        let body = Body::canonical();
+        let start = dropped(&body, 0.3);
+        let acts = vec![still(&body)];
+
+        let mut r = RapierBackend::new(body.clone(), 1);
+        r.reset(0, &start);
+        for _ in 0..1440 {
+            r.step(&acts, DT).expect("settle");
+        }
+        let s = r.state(0);
+        assert!(
+            fallen(&body, s, &FallOptions::default()),
+            "the body should have fallen: root height {:.4} m, tilt {:.4} rad",
+            s.root.translation[1],
+            root_tilt(&body, s)
+        );
+        assert!(
+            root_tilt(&body, s) > 1.0,
+            "tilt {:.4} rad",
+            root_tilt(&body, s)
+        );
+        // Backwards, onto the pelvis -- the direction the support margin predicts.
+        let touching: Vec<&str> = r
+            .contacts(0)
+            .iter()
+            .map(|c| body.rig.joints[body.links[c.link].joint].name.as_str())
+            .collect();
+        assert!(
+            touching.contains(&"pelvis"),
+            "expected the pelvis on the ground, got {touching:?}"
+        );
+
+        // The stand-in, on the same drop, reports a clean stand on the feet.
+        let mut k = KinematicBackend::new(body.clone(), 1);
+        k.reset(0, &start);
+        for _ in 0..1440 {
+            k.step(&acts, DT).expect("settle");
+        }
+        assert!(
+            !fallen(&body, k.state(0), &FallOptions::default()),
+            "the kinematic backend is expected to disagree; if it no longer does, D9 moved"
+        );
+        assert!(
+            k.contacts(0).iter().all(|c| {
+                let n = &body.rig.joints[body.links[c.link].joint].name;
+                n.starts_with("foot_") || n.starts_with("toe_")
+            }),
+            "the kinematic backend is expected to settle on the feet"
+        );
+    }
+
+    /// The solved normal forces sum to the body's weight.
+    ///
+    /// Measured: **716.11 N of 716.13 N**, within 0.1 %. `KinematicBackend` reports the same
+    /// ratio by *construction* -- it divides the weight among its contacts -- so the number is
+    /// only evidence on a backend that solves for it. Here it comes out of the constraint solve,
+    /// as `point.data.impulse / dt`, and agreeing with the weight is an independent check that
+    /// the solve is right.
+    #[test]
+    fn solved_contact_forces_sum_to_the_body_weight() {
+        let body = Body::canonical();
+        let mut r = RapierBackend::new(body.clone(), 1);
+        r.reset(0, &dropped(&body, 0.3));
+        let acts = vec![still(&body)];
+        for _ in 0..1440 {
+            r.step(&acts, DT).expect("settle");
+        }
+        let weight: f32 = body.links.iter().map(|l| l.mass).sum::<f32>() * 9.81;
+        let solved: f32 = r.contacts(0).iter().map(|c| c.force).sum();
+        assert!(
+            (solved - weight).abs() / weight < 1e-2,
+            "solved normal force {solved:.2} N against a weight of {weight:.2} N"
+        );
+    }
+
+    /// The pose-space metrics read the same whichever backend produced the state.
+    ///
+    /// This is the half of "re-measure the metrics" that comes back unchanged, and it is worth
+    /// pinning: `penetration_depth`, `self_penetration` and `limit_excess` are functions of
+    /// `(Body, BodyState)`, so a solver cannot move them except by moving the state. On the
+    /// settled poses both backends read **0 m** of self-penetration over the collidable set and
+    /// **0 rad** of limit excess -- the latter being the only evidence that Rapier's per-axis box,
+    /// a superset of the rig's cone, did not let the solver leave the rig's legal set.
+    #[test]
+    fn the_pose_space_metrics_do_not_depend_on_the_backend() {
+        let body = Body::canonical();
+        let pairs = collidable_pairs(&body);
+        let acts = vec![still(&body)];
+        let start = dropped(&body, 0.3);
+
+        let mut r = RapierBackend::new(body.clone(), 1);
+        r.reset(0, &start);
+        for _ in 0..1440 {
+            r.step(&acts, DT).expect("settle");
+        }
+        let mut k = KinematicBackend::new(body.clone(), 1);
+        k.reset(0, &start);
+        for _ in 0..1440 {
+            k.step(&acts, DT).expect("settle");
+        }
+
+        for (name, s) in [("rapier", r.state(0)), ("kinematic", k.state(0))] {
+            assert_eq!(
+                self_penetration(&body, s, &pairs),
+                0.0,
+                "{name} should read no self-penetration over the collidable set"
+            );
+            assert_eq!(
+                limit_excess(&body, s),
+                0.0,
+                "{name} should leave every joint inside the rig's own limits"
+            );
+        }
+        // The solver does sink into the plane, by a hair, where the stand-in cannot.
+        let w = r.state(0).world(&body);
+        assert!(
+            grounding::lowest_point(&body, &w) < 0.0,
+            "a solved contact is expected to rest with a little penetration"
+        );
+        assert!(
+            penetration_depth(&body, r.state(0), 0.0) < 1e-3,
+            "but under a millimetre: {}",
+            penetration_depth(&body, r.state(0), 0.0)
+        );
     }
 }

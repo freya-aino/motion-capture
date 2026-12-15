@@ -23,7 +23,7 @@ crate, summed over a crate's test binaries, CPU only, default features).
 | --- | --- | --- | --- |
 | `mocap-core` | 240 | Implemented; **documented as [README](../crates/mocap-core/README.md)**, which it now stays whatever is filed against it — the SPEC→README transform was made one-way after this file crossed the boundary four times in two days. `CORE-1`…`CORE-13` all landed. Perception Stream types, math, topologies, wire framing, protocol. | All of this crate's founding questions are now decided and tested: CBOR (`CORE-2`), `RefusalKind` (`CORE-1`), the contact band (`CORE-3`), flip maps (`CORE-9`), latents inline under a budget (`CORE-4`) and calibration by reference (`CORE-5`). What remains are three additions consumers asked for: `CORE-6`, `CORE-7`, `CORE-8`. |
 | `mocap-rig` | 126 | Implemented. 55 deform + 27 system bones, FK, limits, analytic and whole-body IK, canonical solve. | Three defects in [open-questions](open-questions.md): the foot-lock release gate, `limits::compose`/`decompose` outside the π-ball, and the Transfer/Live contact-threshold disagreement. No real motion has been solved through it. |
-| `mocap-physics` | 97 | Implemented. Body description as data, `PhysicsBackend` trait, kinematic backend, metrics, and — behind the non-default `rapier` feature — the **Rapier backend**. The 97 is the default feature set; with `rapier` on it is **104**, the 7 extra being that backend's acceptance tests. | `PHY-4` landed, so there is a dynamics solver: `RapierBackend` gives articulated-body inertia, a constraint solve and solved contact forces over a reduced-coordinate multibody. **Nothing has been re-measured against it** — every figure in this crate's spec is still `KinematicBackend`'s — and `PHY-9`'s second half is open, since no policy has been trained on it. `PHY-1` fixed the grounding (the foot and toe **boxes** — not a capsule radius, as D1 said) and `PHY-3` added the self-penetration metric; `PHY-2` then measured D2 to be a **rig-limits** question (hip adduction is a free-leg range), carried by `RIG-8`. |
+| `mocap-physics` | 97 | Implemented. Body description as data, `PhysicsBackend` trait, kinematic backend, metrics, and — behind the non-default `rapier` feature — the **Rapier backend**. The 97 is the default feature set; with `rapier` on it is **108** — 7 acceptance tests and 4 that re-measure the metrics against a solver. | `PHY-4` landed, so there is a dynamics solver: `RapierBackend` gives articulated-body inertia, a constraint solve and solved contact forces over a reduced-coordinate multibody. Re-measuring the metrics against it found **D13**: the canonical body's rest pose is statically unstable, so under a solver it topples backwards onto its pelvis instead of standing. `PHY-9`'s second half is open, since no policy has been trained on it. `PHY-1` fixed the grounding (the foot and toe **boxes** — not a capsule radius, as D1 said) and `PHY-3` added the self-penetration metric; `PHY-2` then measured D2 to be a **rig-limits** question (hip adduction is a free-leg range), carried by `RIG-8`. |
 | `mocap-rl` | 157 | Implemented, unvalidated. Observation/action layouts, reward, episodes, `TrackingEnv`, PPO, checkpoints, evaluation harness. | No mocap corpus and no GPU, so no trained policy. No dynamics backend, so `fall_rate` is structurally unreachable and no number here is a dynamics result. The noise-profile units are no longer a defect: `VIS-3` declares `kind` and `units`, `RL-1` refuses a position profile by name, and the radian is pinned by arithmetic rather than by the field name ([DEC-6](adr/dec-06-noise-profile-units.md)) — what the profiles still lack is measured numbers (`VIS-6`, corpus-gated). |
 | `mocap-style` | 64 | Implemented (procedural layer in full), unvalidated. Nine operators, `s = 0` identity asserted bitwise over every subset of the stack. <!-- pinned-by: every_subset_of_the_stack_is_bitwise_identity_at_zero_temperature --> | The learned style module needs stylised clips; the text encoder is undecided; camera-referenced staging needs a silhouette metric; plausibility-vs-`s` needs a trained policy. |
 | `mocap-retarget` | 155 | Implemented (deterministic path in full), unvalidated. Conformance, auto-mapping, stages 1–6, post-processing, keyframe reduction, layer separation. | Retarget-**in** landed (`RET-1`, `incoming.rs`) <!-- pinned-by: a_foreign_rig_maps_in_to_the_canonical_rig -->, but **no real foreign skeleton has been through it** — every source in its tests is `fixture::foreign` or another clone of `Rig::canonical()`. The learned residual needs licences, paired data and meshes. Stage 6 can only assert penetration is non-increasing, because a legal canonical pose is not penetration-free. |
@@ -154,11 +154,18 @@ that every physics figure in this document depends on.
    [DEC-23](adr/dec-23-dependency-policy.md) found and [DEC-24](adr/dec-24-rapier-backend.md)
    settled.
 
-   **What it does not clear, which is most of what it was blocking.** The feature is off by
-   default and *nothing has been re-measured against it*: every physics figure in this document is
-   still `KinematicBackend`'s, and that backend remains a behavioural stand-in with no
-   articulated-body inertia and no constraint solver. `PHY-9`'s second half is open — no policy has
-   been trained on the new backend, so `Evaluation::fall_rate` has still never returned `Measured`
-   from a solver rather than from a replay where the state *is* the clip. So no claim about
-   physics, balance, falling or contact force rests on anything yet; what changed is that the thing
-   those claims will rest on now exists.
+   **The metrics have since been re-measured against it, and the first thing a solver found was
+   that the canonical body does not stand.** Dropped in its rest pose it topples backwards onto its
+   pelvis, because the centre of mass sits 70.8 mm behind the rear edge of a support polygon that
+   begins 78 mm forward of the ankle — the foot box tilts about 32° nose-down and no heel reaches
+   the ground. Filed as **D13**. `KinematicBackend` had reported a clean stand on the feet, which
+   is **D9**: it lifts the body out of the plane and never rotates the free base, so it cannot
+   topple. The evidence was already in the metrics — `support_polygon_margin` has always read
+   −0.0708 m here — and nothing cross-checked it against `fallen`, which asks about root height and
+   tilt instead.
+
+   **What is still not cleared.** `PHY-9`'s second half is open: no policy has been trained on the
+   backend, so `Evaluation::fall_rate` has never returned `Measured` from a solver rather than from
+   a replay where the state *is* the clip. And D13 is unfixed, so no claim that this body stands
+   or balances rests on anything — what changed is that the claim is now measured false rather than
+   unexamined.
