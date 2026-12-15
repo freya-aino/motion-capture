@@ -42,11 +42,19 @@ freedom with no data behind it and no way to score it is not worth an action.
 - Hand pose quality is now bounded by extraction and retargeting, not by the policy. Hands will be
   as good as the keypoints are, which for monocular input is the weakest part of the signal.
 - The actuators on the finger groups still run; they track the retargeted target rather than a
-  policy action. The PD gains for those groups therefore matter and are untuned.
+  policy action. The PD gains for those groups therefore matter and are untuned. *Revised
+  2026-12-15 by `PHY-13`:* on `RapierBackend` the fingers are now **posed** by default — each
+  phalanx on a fixed joint set to the retargeted target every step, keeping its link and
+  collider — which takes a step from 17.06 ms to 3.27 ms (159 degrees of freedom to 69). The
+  finger PD gains are therefore unused there; `KinematicBackend` still applies them.
 
 ## Residual
 
 A hand that bears weight but is driven kinematically can fight the solver: the retargeted target
 and the contact force are not reconciled by anything. Whether that shows up as jitter or as
 penetration at the knuckles is unmeasured, and it is exactly the kind of thing
-[DEC-24](dec-24-rapier-backend.md)'s backend will surface first.
+[DEC-24](dec-24-rapier-backend.md)'s backend will surface first. *Revised 2026-12-15:* posed
+fingers remove it on `RapierBackend`, because a fixed joint is solved exactly and a phalanx can
+no longer be pulled two ways; what a weight-bearing posed hand gives up is the finger's own
+compliance. `RapierConfig::posed_fingers: false` keeps the articulated hand, where the fight is
+still unmeasured.

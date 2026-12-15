@@ -553,9 +553,12 @@ tracker can mint a new id each time a performer re-enters the frame. Its body wo
 restarted on the next frame anyway, so dropping it loses only its grounding offset: a performer
 who returns is grounded again.
 
-**Off by default, for two measured reasons.** On `RapierBackend` it is not real time — 17 ms a
-step at 240 Hz, about four seconds per second of motion (`PHY-13`) — and on `KinematicBackend`
-it is a stand-in whose body cannot fall and whose assist figure is not a measurement (D9). So
+**Off by default, for two reasons.** On `RapierBackend` a second of motion aligns in 0.79 s of
+one core since `PHY-13` posed the fingers (4.08 s before): real time on the machine it was
+measured on, per performer, but whether that fits Live's 20 % CPU budget is undecided, because
+[`DEC-11`](../../docs/adr/dec-11-reference-machine.md) names no reference machine. On
+`KinematicBackend` it is a stand-in whose body cannot fall and whose assist figure is not a
+measurement (D9). So
 `default_stages` is unchanged and every existing test of the shipped path still drives it.
 
 **What is asserted.** A floating take reports the whole body weight in assist, per track; two

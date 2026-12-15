@@ -125,10 +125,9 @@ pub struct RapierConfig {
     ///
     /// Armature is not a fudge: a real actuator has rotor inertia, and this is where it goes. It
     /// is a *model* choice all the same, and the default dominates the distal links (1e-4 against
-    /// a moment of 4e-8) while barely touching the thighs. Finger dynamics under this backend are
-    /// therefore the armature's rather than the phalanx's, which is consistent with
-    /// [DEC-38](../../../docs/adr/dec-38-hand-control.md) -- the policy does not drive them and
-    /// they are simulated so hands collide and bear load.
+    /// a moment of 4e-8) while barely touching the thighs. With articulated fingers their
+    /// dynamics are therefore the armature's rather than the phalanx's; by default they are
+    /// posed ([`RapierConfig::posed_fingers`]) and have no dynamics of their own at all.
     pub armature: f32,
     /// Per-degree-of-freedom joint damping, N m s / rad.
     pub joint_damping: f32,
@@ -157,6 +156,28 @@ pub struct RapierConfig {
     /// The internal passes are nearly free because the expensive part of a multibody step is
     /// assembling the articulated-body inertia, not iterating the constraints over it.
     pub internal_pgs_iterations: usize,
+    /// Finger joints are **posed**, not articulated (`PHY-13`): each phalanx hangs from its
+    /// parent on a fixed joint whose frame is set, every step, to the action's target for it.
+    ///
+    /// On, because the fingers were most of the cost and none of the dynamics anyone uses. Of
+    /// the multibody's 159 degrees of freedom 90 are phalanges, and assembling the articulated
+    /// inertia grows much faster than linearly in them: a step took **17.06 ms** articulated and
+    /// **3.27 ms** posed (69 degrees of freedom), release, one core of a Ryzen 7 7700X, and one
+    /// second of alignment went from 4.08 s to **0.79 s**. Every alignment figure in the crate's
+    /// SPEC came out identical to four digits, and drop-settle moved from 2.13 mm to 2.28 mm.
+    ///
+    /// It is also what [DEC-38](../../../docs/adr/dec-38-hand-control.md) decided the fingers
+    /// are: driven by the retargeted pose, not by a policy, and simulated so the hands collide
+    /// and bear load. A posed phalanx keeps its link and its collider, so a knuckle still rests
+    /// on the floor ([DEC-12](../../../docs/adr/dec-12-contact-slots.md)) and its load goes into
+    /// the hand. What it gives up is the finger's own compliance under that load, which was the
+    /// armature's anyway (see [`RapierConfig::armature`]), and it removes the fight `DEC-38`'s
+    /// residual worried about: a fixed joint is solved exactly in reduced coordinates, so a
+    /// retargeted target and a contact cannot pull a phalanx two ways.
+    ///
+    /// Only an actuated body poses its fingers; with `actuated` off they are fixed at the pose
+    /// the env was built from, so the passive chain stays passive.
+    pub posed_fingers: bool,
 }
 
 impl Default for RapierConfig {
@@ -169,6 +190,7 @@ impl Default for RapierConfig {
             joint_damping: 1e-3,
             actuated: true,
             internal_pgs_iterations: 4,
+            posed_fingers: true,
         }
     }
 }
@@ -352,6 +374,19 @@ impl RapierBackend {
                 continue;
             };
             let j = &self.body.rig.joints[link.joint];
+            if self.config.posed_fingers && j.group == mocap_rig::rig::Group::Finger {
+                let joint = FixedJointBuilder::new()
+                    .local_frame1(Pose::from_parts(
+                        v(j.rest_offset),
+                        q(j.rest_local * state.rotations[link.joint]),
+                    ))
+                    .local_frame2(Pose::IDENTITY)
+                    .build();
+                world
+                    .multibody_joints
+                    .insert(links[p], links[l], joint, true);
+                continue;
+            }
             let limits = j.hard;
             let mut builder = SphericalJointBuilder::new()
                 .local_frame1(Pose::from_parts(v(j.rest_offset), q(j.rest_local)))
@@ -618,21 +653,21 @@ impl PhysicsBackend for RapierBackend {
             // Motor targets, in the joint's own frame: the rig's swing/twist decomposition is
             // exactly Rapier's three angular axes, which is why the joint frames were built to
             // make the relative rotation `rotations[i]`.
-            let targets: Vec<(usize, [f32; 3])> = self
+            let targets: Vec<(usize, mocap_core::math::Quat)> = self
                 .actuator_link
                 .iter()
                 .enumerate()
                 .filter_map(|(k, l)| Some(((*l)?, k)))
-                .map(|(l, k)| {
-                    (
-                        l,
-                        mocap_rig::limits::decompose(action.target(&self.body, k)),
-                    )
-                })
+                .map(|(l, k)| (l, action.target(&self.body, k)))
                 .collect();
             {
                 let e = &mut self.envs[env];
-                for (l, swing_twist) in targets {
+                for (l, target) in targets {
+                    let swing_twist = mocap_rig::limits::decompose(target);
+                    let rig_joint = &self.body.rig.joints[self.body.links[l].joint];
+                    let posed = self.config.posed_fingers
+                        && self.config.actuated
+                        && rig_joint.group == mocap_rig::rig::Group::Finger;
                     let Some(id) = e
                         .world
                         .multibody_joints
@@ -647,6 +682,13 @@ impl PhysicsBackend for RapierBackend {
                     let Some(mb_link) = mb.link_mut(id.id) else {
                         continue;
                     };
+                    if posed {
+                        mb_link.joint.data.set_local_frame1(Pose::from_parts(
+                            v(rig_joint.rest_offset),
+                            q(rig_joint.rest_local * target),
+                        ));
+                        continue;
+                    }
                     // `decompose` returns [swing x, swing z, twist]; twist is about Y.
                     for (axis, target) in [
                         (JointAxis::AngX, swing_twist[0]),
@@ -993,6 +1035,84 @@ mod tests {
         b.step(std::slice::from_ref(&action), 1.0 / 240.0)
             .expect("a rebuilt env steps");
         assert!(b.state(0).is_finite());
+    }
+
+    fn multibody_dofs(b: &RapierBackend) -> usize {
+        let e = &b.envs[0];
+        let id = e
+            .world
+            .multibody_joints
+            .rigid_body_link(e.links[0])
+            .copied();
+        let id = id.expect("the root is a multibody link");
+        e.world
+            .multibody_joints
+            .get_multibody(id.multibody)
+            .expect("built")
+            .ndofs()
+    }
+
+    /// `PHY-13`: posed fingers leave the multibody's degrees of freedom — 90 of its 159 — and
+    /// keep every link and collider, so a hand still collides and bears load (`DEC-38`,
+    /// `DEC-12`). The speed this buys is measured, in release, by `align`'s
+    /// `one_second_of_alignment_takes_under_a_second_on_a_solver`.
+    #[test]
+    fn posed_fingers_leave_the_multibody_and_keep_their_colliders() {
+        let body = Body::canonical();
+        let posed = RapierBackend::new(body.clone(), 1);
+        let articulated = RapierBackend::with_config(
+            body.clone(),
+            1,
+            RapierConfig {
+                posed_fingers: false,
+                ..RapierConfig::default()
+            },
+        );
+        assert_eq!(multibody_dofs(&articulated), 159);
+        assert_eq!(multibody_dofs(&posed), 69);
+        let e = &posed.envs[0];
+        let fingers = body
+            .links
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| body.rig.joints[l.joint].group == mocap_rig::rig::Group::Finger);
+        let mut n = 0;
+        for (l, link) in fingers {
+            let rb = &e.world.bodies[e.links[l]];
+            assert!(
+                !rb.colliders().is_empty(),
+                "{} lost its collider",
+                body.rig.joints[link.joint].name
+            );
+            n += 1;
+        }
+        assert_eq!(n, 30, "fifteen phalanges a hand");
+    }
+
+    /// A posed finger takes the action's target on the step it is given, where a motor would
+    /// still be on its way: the retargeted pose is what drives the fingers (`DEC-38`).
+    #[test]
+    fn a_posed_finger_takes_its_target_on_the_step() {
+        let body = Body::canonical();
+        let mut b = RapierBackend::new(body.clone(), 1);
+        let mut pose = mocap_rig::kinematics::rest_pose(&body.rig);
+        let curl = mocap_core::math::Quat::from_rotation_vector([0.6, 0.0, 0.0]);
+        let fingers: Vec<usize> = (0..body.rig.len())
+            .filter(|&j| body.rig.joints[j].group == mocap_rig::rig::Group::Finger)
+            .collect();
+        for &j in &fingers {
+            pose.rotations[j] = body.rig.joints[j].hard.clamp(curl);
+        }
+        let action = Action::from_pose(&body, &pose);
+        b.step(std::slice::from_ref(&action), DT).expect("step");
+        for &j in &fingers {
+            let off = b.state(0).rotations[j].angle_to(pose.rotations[j]);
+            assert!(
+                off < 1e-3,
+                "{}: {off} rad from its target",
+                body.rig.joints[j].name
+            );
+        }
     }
 }
 

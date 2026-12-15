@@ -47,8 +47,8 @@ enum AlignArg {
     /// `KinematicBackend`: dependency-free and real time, and a stand-in (no falls, no
     /// articulated reaction), so its assist figures are not measurements.
     Kinematic,
-    /// `RapierBackend`: a multibody solver, about four times slower than real time on the
-    /// canonical body. Needs the `rapier` build feature.
+    /// `RapierBackend`: a multibody solver, a second of motion in about 0.8 s of one core
+    /// (measured on a Ryzen 7 7700X). Needs the `rapier` build feature.
     #[cfg(feature = "rapier")]
     Rapier,
 }

@@ -764,4 +764,34 @@ mod tests {
             assert!(r.root_error < 0.05, "frame {i}: {r:?}");
         }
     }
+
+    /// `PHY-13`'s criterion: one second of motion aligned on the solver in under a second. A
+    /// wall-clock assertion, so it is ignored by default and means something only in a release
+    /// build; run it with
+    /// `cargo test --release -p mocap-physics --features rapier -- --ignored one_second`.
+    /// Measured on one core of a Ryzen 7 7700X: **0.79 s** (4.08 s with articulated fingers).
+    /// That is a measurement on this machine and not a Live verdict, which
+    /// [DEC-11](../../../docs/adr/dec-11-reference-machine.md) keeps undecided.
+    #[cfg(feature = "rapier")]
+    #[test]
+    #[ignore]
+    fn one_second_of_alignment_takes_under_a_second_on_a_solver() {
+        if cfg!(debug_assertions) {
+            panic!("a timing criterion: run it with --release");
+        }
+        let rig = Rig::canonical();
+        let body = body_for(&rig).unwrap();
+        let mut a =
+            Aligner::new(crate::RapierBackend::new(body, 1), AlignOptions::default()).unwrap();
+        let forearm = rig.index("forearm_l").expect("a canonical bone");
+        let start = std::time::Instant::now();
+        // One second at 30 Hz: the first frame starts the body, the next 30 step it.
+        let out = run(&mut a, 31, |i, p| {
+            p.root_position[2] += i as f32 / FPS as f32;
+            p.rotations[forearm] = Quat::from_rotation_vector([0.0, 0.0, 0.05 * i as f32]);
+        });
+        let took = start.elapsed().as_secs_f64();
+        assert!(out.iter().all(|(_, r)| !r.diverged));
+        assert!(took < 1.0, "one second of motion took {took:.3} s to align");
+    }
 }

@@ -11,14 +11,14 @@
 //!
 //! [`crate::pipeline::default_stages`] does not align. A daemon opts in with
 //! [`stages_aligning`], as it opts into the IK re-apply with
-//! [`crate::stages::stages_reapplying_ik`] (`DMN-15`), and for two measured reasons rather than
-//! out of caution:
+//! [`crate::stages::stages_reapplying_ik`] (`DMN-15`), and for two reasons rather than out of
+//! caution:
 //!
-//! - **On a solver it is not real time.** `RapierBackend` costs **17 ms a step** on the
-//!   canonical body in a release build — all of it inside Rapier's own world step, on a
-//!   159-degree-of-freedom multibody of which 90 are finger phalanges — and the aligner steps at
-//!   240 Hz, so a second of motion takes about four. That is acceptable for Transfer and not
-//!   for Live's budget.
+//! - **On a solver, Live is undecided rather than shown to fit.** `RapierBackend` aligns a
+//!   second of motion in **0.79 s** of one core of a Ryzen 7 7700X since `PHY-13` posed the
+//!   fingers (4.08 s before). That is real time on this machine, per performer, but
+//!   [DEC-11](../../../docs/adr/dec-11-reference-machine.md) names no reference machine, so
+//!   whether it fits Live's 20 % CPU budget is not a verdict anything may claim.
 //! - **On `KinematicBackend` it is a stand-in.** The body cannot fall, its joints do not react
 //!   on the root, and the assist figure it reports is the stand-in's (D9), not a measurement of
 //!   the reference.
