@@ -265,8 +265,8 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `IO-3` | **An FBX writer.** Named as *later* throughout; no engine importer has been tested at all. | Gated on which engine is supported first: the delivery path (streamed feed, glTF clips, FBX) follows from that answer rather than preceding it. | decision | P4 |
-| `IO-4` | **A tested engine importer.** The Blender test is a real consumer; no engine is. | One engine imports an exported clip and reconstructs the skeleton and animation to a stated tolerance. | decision, engine | P4 |
+| `IO-3` | **An FBX writer.** Named as *later* throughout; no engine importer has been tested at all. | Gated on which engine is supported first: the delivery path (streamed feed, glTF clips, FBX) follows from that answer rather than preceding it. [`DEC-30`](../../docs/adr/dec-30-target-engine.md) names no engine, so this stays blocked — and deliberately: an FBX writer is only needed if the engine eventually chosen needs FBX. | [`DEC-30`](../../docs/adr/dec-30-target-engine.md) | P4 |
+| `IO-4` | **A tested engine importer.** The Blender test is a real consumer; no engine is. | One engine imports an exported clip and reconstructs the skeleton and animation to a stated tolerance. [`DEC-30`](../../docs/adr/dec-30-target-engine.md) defers which engine; the `.glb` writer is the half that already exists. | [`DEC-30`](../../docs/adr/dec-30-target-engine.md) | P4 |
 
 ## Open questions
 - Which engine is supported first, and does that engine want glTF, FBX or a streamed feed? It is

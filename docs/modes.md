@@ -1,6 +1,6 @@
 # Operating Modes: Transfer and Live
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: draft · Owner: freya · Last revised: 2026-12-15
 
 The system has two first-class modes. They share contracts (the Perception Stream, the Physical Body, the Retarget Rig, the daemon protocol) and differ in model variants, temporal context and resource policy. Mode is a session setting, not a build flag: both ship in the same binary.
 
@@ -13,7 +13,7 @@ The system has two first-class modes. They share contracts (the Perception Strea
 | Resource budget | Uses what is available | Hard cap: see below |
 | Back-pressure | Block (never drop frames) | Drop oldest, degrade quality tier |
 | Determinism | Fully reproducible, `s = 0` exact | Best effort (timing-dependent); `s = 0` reproducible given the same frame schedule |
-| **Target** | **Blender**, as animation priors | **Game engine**, engine-ready export |
+| **Target** | **Blender**, as animation priors | **Game engine** (intended; see below) |
 | Typical use | Base animation that animators refine in Blender | Real-time performance driving a game character; recorded engine clips |
 
 ## Transfer mode
@@ -29,6 +29,14 @@ Used when output must follow the performer as it happens. Hard design goal: **do
 
 ### Resource budget (requirement)
 On the reference machine, a Live session MUST stay within:
+
+> **There is no reference machine, and that is a ruling rather than an omission**
+> ([DEC-11](adr/dec-11-reference-machine.md)). None is confirmed, so a Live verdict is
+> *undecided* — not a pass and not a failure — and nothing may quote a Live figure as a verdict
+> until a machine exists to be a verdict about. Defining the budget in absolute terms instead was
+> measured and rejected: it would decouple the verdict from hardware, but it changes what Live
+> *means* here from "leaves the machine usable" to "hits a number".
+
 - **≤ 20 % GPU utilisation**,
 - **≤ 20 % of GPU memory (VRAM)**,
 - **≤ 20 % CPU utilisation** (total across cores).
@@ -37,7 +45,7 @@ On the reference machine, a Live session MUST stay within:
 
 ### Latency (requirement)
 - Per-frame deadline at the camera rate (30–60 Hz); the simulation ticks at 60 Hz on timestamps.
-- End-to-end camera → armature latency target: **≤ ~100 ms** (proposal; measured in M2 and M6). Lookahead is limited to a few frames and counts against this.
+- End-to-end camera → armature latency: **no figure**. [DEC-34](adr/dec-34-latency-target.md) withdrew the earlier target, because it named a measurement nothing can perform — there is no reference machine ([DEC-11](adr/dec-11-reference-machine.md)), no GPU and no camera. What survives is causality, which is a property of the design rather than of a machine: the per-frame deadline above, and a lookahead declared at **one intent frame** and asserted tight. This leaves the mode bounded in lookahead and **unbounded in end-to-end latency**, which is a real gap in this specification.
 
 ### Design rules
 1. **Distilled students**: Live models are small student networks (backbone chosen by the robustness bake-off, see the [vision survey](research/vision-survey.md)) distilled or fine-tuned from the Transfer models (same heads, same outputs, same topologies), so the Perception Stream contract is identical. Quantised (f16, int8 where accurate enough).
@@ -53,7 +61,7 @@ On the reference machine, a Live session MUST stay within:
 Both modes go through the Canonical Rig and the same retargeting engine; Live uses precomputed mapping and causal analytic IK, Transfer uses whole-clip IK and global foot-lock planning. **Scope correction**: `DMN-8` made a session able to carry the retarget stage, but the character is configured **per daemon** (`DaemonConfig::retarget_onto`), not named by the session — so one daemon drives one character. `CORE-10` and `DMN-12` have since landed, so a session **does** name its own character (resolved session → daemon → identity, with a refusal carrying the conformance report). Two further gaps: no imported character has ever been driven **by a session** — `IO-6` has landed, so `mocap bake --target` drives a BVH armature, but `SessionOptions::target` carries a diff and nothing puts an armature on the socket — and the Live path has **no post-processing pass at all** (`DMN-11`), so contact locking, jitter and pop limiting, the limit clamp and the physical channels are absent from a Live session however it is configured ([mocap-rig](../crates/mocap-rig/SPEC.md), [mocap-retarget](../crates/mocap-retarget/SPEC.md)).
 
 ### Engine-ready output
-- **Skeleton**: no twist or helper bones (engines do not accept them); a fixed humanoid skeleton with five-digit hands, mappable to engine humanoid rigs (Unity Humanoid / Unreal mannequin-style retargeting), root motion included.
+- **Skeleton**: no twist or helper bones (engines do not accept them); a fixed humanoid skeleton with five-digit hands, mappable to engine humanoid rigs (Unity Humanoid / Unreal mannequin-style retargeting), root motion included. **Untested**: no engine has imported anything from this workspace, and [DEC-30](adr/dec-30-target-engine.md) names none — so "engine-ready" and "mappable" state an intention the design is shaped around, not a result. Blender is the only consumer anything has been proven against.
 - **Face**: ARKit-52 blendshape weights (the Faceit baseline), plus head pose and gaze; engines consume these as morph target weights.
 - **Deformation layer** channels (squash/stretch, limb stretch, spine curve) as bone scale and/or morph-target weights, ignored by characters without support. Only the deform skeleton plus `root` is exported; system bones (IK effectors, centre of mass) never leave the daemon. This was **violated in practice** until `DMN-4`: `PoseFrame::contacts[].effector` names `ik_foot_l`, and the engine feed copied contacts into every sample. Contacts are now stripped from the feed and the invariant is pinned by a test that first checks the poses stream *does* carry effector names, so the assertion cannot go vacuous. Whether engines accept bone scale is an open question; morph targets are the safe subset.
 - **Delivery**: (a) a streamed pose/weights feed over the daemon protocol or a standard live-link style endpoint, with an engine-side plugin; (b) recorded clips exported as glTF animation (FBX later). Engine(s) to support first: open question.
@@ -77,7 +85,6 @@ Live sessions can record a Take (stream plus source video). That Take can be re-
 
 ## Open questions
 - Which game engine first (Unity, Unreal, Godot) and which delivery path (live-link style plugin vs glTF/FBX clips vs both)?
-- Confirm the reference machine and whether "20 % usage" applies to GPU and CPU both, or to GPU only.
-- Is ~100 ms end-to-end the right latency target, and how much lookahead is acceptable?
+- Whether "20 % usage" applies to GPU and CPU both, or to GPU only. (The reference machine itself is no longer an open question: [DEC-11](adr/dec-11-reference-machine.md) ruled that none is confirmed and the verdict stays *undecided*.)
 - Is 20 % of VRAM achievable with two or three cameras and a policy on a shared device, or does it force one camera?
 - Where does the motion prior sit in Live mode (a causal variant, or dropped)?

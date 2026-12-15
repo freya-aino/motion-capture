@@ -1,6 +1,6 @@
 # 02 Interchange Format: the Perception Stream
 
-Status: implemented · Owner: freya · Last revised: 2026-12-08
+Status: implemented · Owner: freya · Last revised: 2026-12-15
 
 ## Purpose
 The only contract between extraction and the mapper. It MUST be sufficient for the mapper to work without ever seeing an image, and MUST be producible by non-camera sources (recorded mocap files, other trackers, synthetic generators used to train the policy).
@@ -733,7 +733,7 @@ When a foot is planted is **one hysteresis band, owned here**, not a threshold p
 band — 4 cm, say — the previous state is returned unchanged from either direction. The helper is
 the height term only; a caller that also gates on speed applies that term itself.
 
-This is the resolution of D5 (DEC-5): Transfer entered contact at 6 cm while the Live detector
+This is the resolution of D5 ([DEC-5](../../docs/adr/dec-05-contact-hysteresis-band.md)): Transfer entered contact at 6 cm while the Live detector
 used 3 cm, so the same clip was planted for different intervals in the two modes and the Live-gap
 metric carried a term that had nothing to do with the model tier. Two thresholds were never two
 policies; they were the two edges of one band read as if they were independent.

@@ -298,7 +298,7 @@ criterion is asserted by a test, not when the code exists.
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
 | `STY-2` | **The learned style module** (option 2). | Needs stylised clips, and where they come from is still open. Deferred; the procedural stack stays the baseline and the `s = 0` identity is the contract either way. | corpus | P4 |
-| `STY-3` | **The text encoder.** `StyleParams::latent` and `LATENT_DIMS` are the seam; nothing fills them. | Licence and size decided, then an encoder behind the existing seam without a layout change. | decision | P4 |
+| `STY-3` | **The text encoder.** `StyleParams::latent` and `LATENT_DIMS` are the seam; nothing fills them. | **Not "does it help"** — nothing can measure that until `STY-2` has stylised clips. [`DEC-33`](../../docs/adr/dec-33-text-encoder.md) chose a small Apache-2.0 sentence embedding projected to `LATENT_DIMS`, so the criterion is: the seam is filled, the projection produces exactly `LATENT_DIMS` values, the model loads as safetensors ([`DEC-29`](../../docs/adr/dec-29-weight-format.md)), and the licence is recorded. | [`DEC-33`](../../docs/adr/dec-33-text-encoder.md), then `STY-2`'s corpus | P4 |
 | — | **Plausibility against `s`.** | The harness is `mocap-rl`'s and exists; the curves need a trained policy. | corpus, GPU, solver | P4 |
 
 ## Open questions

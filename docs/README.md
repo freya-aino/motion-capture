@@ -6,7 +6,8 @@ A great deal of this workspace is implemented, tested and **not validated agains
 
 ## Conventions
 - Every spec (docs, and a crate's `SPEC.md` or `README.md`) starts with a header block: `Status` (draft / agreed / implemented), `Owner`, `Last revised`.
-- Every spec ends with an **Open questions** section. Resolved questions move into the body; unresolved ones are mirrored in [open-questions.md](open-questions.md).
+- Every spec ends with an **Open questions** section. Resolved questions move into the body; unresolved ones are mirrored in [open-questions.md](open-questions.md), which holds only what nobody has yet framed as a decision.
+- A question that has been **framed as a decision** leaves that file and becomes a record in [adr/](adr/README.md), keeping the `DEC` id it is cited by. A record's `Gates:` field names the work it blocks, and `tools/check_docs.py` refuses a landed item that depends on a decision still marked `proposed` — four decisions had gone stale in exactly that direction before the check existed ([DEC-15](adr/dec-15-decision-records.md)).
 - Keywords MUST / SHOULD / MAY are used loosely, MUST marks things other specs depend on.
 - A claim about the code can be **tagged so it cannot go stale quietly**, and
   `tools/check_docs.py` checks the tag against the source:
@@ -43,6 +44,7 @@ was fixed, and every crossing renames a file every other document links to.
 | [status](status.md) | Per-component implementation status, test counts and blockers |
 | [retracted](retracted.md) | Wording this workspace measured and withdrew, as patterns `check_docs.py` enforces |
 | [integration plan](integration-plan.md) | What is missing, in what order: phases, gates, the vertical slice and the blocker-gated tracks |
+| [decision records](adr/README.md) | Every decision, one file each: status, date, the options measured, the consequences — and the check that keeps a landed item from depending on an untaken one |
 
 | Component spec | Topic |
 | --- | --- |
@@ -65,12 +67,22 @@ was fixed, and every crossing renames a file every other document links to.
 | [Blender addon](../addons/blender/SPEC.md) | Blender integration via the daemon |
 
 ## Decisions taken so far
-- ML stack: **Burn** with wgpu/CubeCL backends (vendor-agnostic).
-- Physics: **Rapier first**, custom GPU-parallel simulator later, behind one trait.
-- Blender: pure-Python addon talking to a **standalone Rust daemon** (no PyO3).
-- Retargeting: one **Canonical Rig** (hub and spoke) with an IK setup; motion is IK-replicated on it before physics, post-processed after, then retargeted out to any conforming skeleton.
-- Modes: **Transfer** (offline, bidirectional, quality) and **Live** (causal, real time, ≤ 20 % GPU/CPU/VRAM) are both first-class; see [modes](modes.md).
-- Repo: Cargo workspace in this repo; current Python code moves to `legacy/` at milestone M0.
+Every decision is a record under **[docs/adr/](adr/README.md)**: one file, with a status, a date,
+the alternatives that were actually measured and the consequences of the ruling.
+
+The six commitments this section used to list as prose bullets — the tensor framework, the physics
+backend, the addon's process boundary, the Canonical Rig, the two modes and the workspace layout —
+had the largest blast radius in the project and the thinnest record: a sentence each, with no id
+another document could cite. They are now
+[`DEC-16`](adr/dec-16-tensor-framework.md), [`DEC-17`](adr/dec-17-physics-backend.md),
+[`DEC-18`](adr/dec-18-addon-process-boundary.md), [`DEC-19`](adr/dec-19-canonical-rig.md),
+[`DEC-20`](adr/dec-20-two-modes.md) and [`DEC-21`](adr/dec-21-workspace-layout.md), with
+[`DEC-22`](adr/dec-22-extraction-mapper-separation.md) for the extraction/mapper separation
+[vision](vision.md) calls the project's primary design asset and which had no record at all.
+
+Where a rejected alternative could not be sourced from this repository it is marked **pending** in
+the record rather than reconstructed: a plausible rationale nobody actually held is worse than an
+admitted gap, which is what [retracted](retracted.md) exists to clean up after.
 
 ## Traceability (brief → spec)
 | Requirement | Where |

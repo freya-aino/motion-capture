@@ -1,6 +1,6 @@
 # mocap-rig
 
-Status: implemented, unvalidated · Owner: freya · Last revised: 2026-12-07
+Status: implemented, unvalidated · Owner: freya · Last revised: 2026-12-15
 
 The **Canonical Rig**: one reference humanoid skeleton, with its IK setup, that is both the **target** for all incoming motion data and the **origin** for retargeting onto any skeleton that meets the same specification. Shared, neutral crate (depends on `mocap-core` only), so extraction and mapper can both use it without breaking the separation rule.
 
@@ -367,7 +367,7 @@ so the one that can drift — `canonical_rig.toml`'s `[baseline] blender`.
    across the bump and `[baseline] blender` may move to the new version. **A diff**: the baseline
    changed, and every joint limit, rest offset and clavicle mapping defined against it has to be
    re-checked before anything moves.
-3. The addon's `blender_version_min` is a separate decision (DEC-10) and stays at the
+3. The addon's `blender_version_min` is a separate decision ([DEC-10](../../docs/adr/dec-10-minimum-blender-version.md)) and stays at the
    *extraction* version, so a user on the Blender that produced the baseline is not told to
    upgrade.
 
@@ -583,7 +583,7 @@ D5's two numbers are right — `plan_contacts` did enter contact at 6 cm and the
   the fields would not have changed a single interval: the defect is that `plan_contacts` applied
   the band **statelessly**, so its enter and release edges were both `release_height`, while the
   Live detector kept per-pivot state. The fix is a state machine run forward over the clip, and
-  the band is one decision (DEC-5) rather than one threshold.
+  the band is one decision ([DEC-5](../../docs/adr/dec-05-contact-hysteresis-band.md)) rather than one threshold.
 - **It is not only the height, and the speed half is five times larger.** `plan_contacts` tested
   `speed < contact_speed` on both edges while Live released at `release_speed`, so the speed terms
   disagreed *in the opposite direction* — Transfer stricter, not looser. Measured on the 0.450 m/s

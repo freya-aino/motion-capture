@@ -1,6 +1,6 @@
 # mocap-nn
 
-Status: implemented (CPU only) · Owner: freya · Last revised: 2026-12-07
+Status: implemented (CPU only) · Owner: freya · Last revised: 2026-12-15
 
 The tensor-framework seam. Burn is reachable only through this crate, so that the extraction
 models ([mocap-burn](../mocap-burn/SPEC.md)) and the mapper's policy networks
@@ -192,7 +192,7 @@ sitting at the near-zero output a fresh actor head emits — 600 steps take the 
 3.01e-4**, and the student's deterministic action closes on the teacher's from **0.4672 to 0.0136
 per component on average and from 1.1519 to 0.0612 at worst** on the ±1 box. That residual is the
 figure to quote: it is a *fitting* residual, not a capacity one. For scale, `mocap-rl`'s
-trained-alongside Live gap is 0.1839 mean and 0.8776 worst, so a same-architecture fit lands an
+trained-alongside Live gap is 0.2110 mean and 1.0123 worst, so a same-architecture fit lands an
 order of magnitude inside it — but the two are not the same measurement, because that gap is
 across an observation projection and a lookahead difference and this is not.
 

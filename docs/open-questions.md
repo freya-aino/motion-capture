@@ -1,32 +1,24 @@
 # 09 Open Questions
 
-Status: draft · Owner: freya · Last revised: 2026-12-08
+Status: draft · Owner: freya · Last revised: 2026-12-15
 
-Consolidated list; each item links to the spec that owns it. Move answers into the owning spec and delete from here.
+Consolidated list of questions **nobody has framed as a decision yet**; each item links to the
+spec that owns it. Move answers into the owning spec and delete from here — this file is a queue,
+and deleting from it is how it stays one.
 
-**Most of what follows is a decision, not a bug.** The [integration plan](integration-plan.md)
-phase P0 turns the defects and the blocking questions below into eleven numbered decisions
-(`DEC-1`…`DEC-11`), each with a recommendation and the consequence of taking it; `DEC-12`…`DEC-14`
-were added later, by work that ran into them, and every
-component's SPEC now carries a **Missing work** table whose items cite them. Nothing in phase P1
-can start until these are settled, because P1 re-measures against them.
+**Decisions are not here.** They are records under [docs/adr/](adr/README.md), one file each,
+carrying a status, a date, the alternatives that were measured and the consequences of the
+ruling. This file used to hold them as a table, and [DEC-15](adr/dec-15-decision-records.md) is
+the decision to stop: a queue whose discipline is *delete when answered*, and a ledger whose ids
+must persist for as long as any spec cites them, cannot be the same table. Four rows had gone
+stale in the direction that matters — `DEC-1`, `DEC-6`, `DEC-7` and `DEC-8` showed no sign of
+having been taken while `PHY-1`, `VIS-3`, `CORE-2` and `CORE-1` had landed against them — and
+three more (`DEC-12`…`DEC-14`) existed in that table and nowhere else, uncited by the components
+they blocked. `tools/check_docs.py` now refuses a landed item that depends on an untaken
+decision, which is that failure, checked.
 
-| Decision | Settles | Owning spec |
-| --- | --- | --- |
-| `DEC-1` | D1, the body standing inside the floor | [mocap-physics](../crates/mocap-physics/SPEC.md) (`PHY-1`) |
-| `DEC-2` | D2 — **taken and closed**: neither shapes nor limits can fix it. `PHY-2` measured the recommendation unreachable; `RIG-8` then measured that the legs were never the worst case and that no absolute gate is meaningful at any bound. | [mocap-physics](../crates/mocap-physics/SPEC.md), [mocap-rig](../crates/mocap-rig/SPEC.md) — both landed |
-| `DEC-3` | D3 — **taken, and it needed a third option**: the measured pivots do not exist in Live, so "measured else solved" would have pinned Live to the fallback. An *anchored* tier sits between them. | [mocap-rig](../crates/mocap-rig/SPEC.md) (`RIG-1`, landed) |
-| `DEC-4` | D4 — **taken and complete**: the projection landed (`RIG-2`) and the parameterisation followed (`PHY-8`). The premise was wrong — `clamp` was already a projection — and the real fix exposed a checkpoint hash that did not cover the mapping. | [mocap-rig](../crates/mocap-rig/SPEC.md), [mocap-physics](../crates/mocap-physics/SPEC.md) — both landed |
-| `DEC-5` | D5 — **taken**: one hysteresis band, and `RIG-3` found the real defect was a stateless Transfer pass plus a speed term D5 never mentioned | [mocap-core](../crates/mocap-core/README.md) (`CORE-3`), [mocap-rig](../crates/mocap-rig/SPEC.md) (`RIG-3`) — both landed |
-| `DEC-6` | D8, noise-profile units | [mocap-vision](../crates/mocap-vision/SPEC.md) (`VIS-3`) |
-| `DEC-7` | the wire encoding | [mocap-core](../crates/mocap-core/README.md) (`CORE-2`) |
-| `DEC-8` | refusals carrying free text only | [mocap-core](../crates/mocap-core/README.md) (`CORE-1`) |
-| `DEC-9` | the process model and the async-runtime choice | [architecture](architecture.md), [mocap-daemon](../crates/mocap-daemon/SPEC.md) (`DMN-3`) |
-| `DEC-10` | the minimum supported Blender version — **taken**: 5.2.2, the version the baseline was measured on | [blender addon](../addons/blender/SPEC.md) (`ADD-1`, landed) |
-| `DEC-11` | the reference machine for a Live verdict | [modes](modes.md), [mocap-cli](../crates/mocap-cli/SPEC.md) (`CLI-2`) |
-| `DEC-12` | **the two misplaced contact slots** — `RL-12` measured that a capsule's contact spheres sit at its bone's head *and tail*, so a kneeling leg rests on the **thigh's** distal sphere (r = 0.09038955 m) while `shin_l/r` is the only knee slot, 0.03398815 m up; and a hand rests on `middle_3_l`, not the `hand_l` palm, 0.080141 m up. There is **no knee height at which both the slot and the capsule are legal**. Recommendation: **fix the slots**. It is correct, it is a slot change at unchanged width, and it bumps `OBS_SCHEMA` 2 → 3, which **invalidates every checkpoint** — free today, because there is no corpus and no trained policy, and expensive the moment there is one. Rejected alternatives, both measured: shrinking the thigh capsule is anatomically wrong, since a kneeling human's lowest point *is* the distal femur; widening the contact band changes `mocap-core`'s number for every foot in the workspace to buy 4 mm | [mocap-rl](../crates/mocap-rl/SPEC.md) (`RL-12`) |
-| `DEC-13` | **which bones of a Rigify rig mocap should drive** — control bones, the underlying deform bones, or both. This was `ADD-6` from the start and `ADD-12` has made it bite: a session can now drive its **own** armature over the socket while the applier and the bake writer still index by the canonical name list, so `ADD-10` cannot be wired until this is answered. Recommendation unchanged from `ADD-6`'s own row: deform bones as the contract, with an optional pass onto the FK controls so animators can refine | [blender addon](../addons/blender/SPEC.md) (`ADD-6`, `ADD-10`) |
-| `DEC-14` | **an inline armature versus a path in `SessionOptions::target`** — `CORE-13` is **implemented inline and the ruling was taken without an owner**, so this records it rather than asks it. The argument: a path assumes the daemon shares a filesystem with the client, which nothing else in this protocol assumes. Measured: 6,709 bytes of CBOR for a 55-bone armature, 6,800 for the whole `CreateSession`, which is 0.65 of one reference frame and sent once per session. `CORE-4`'s inline budget deliberately does **not** extend to it — that caps latents because a latent rides in every frame — so no cap is declared, and an armature in a per-frame message would reopen it. Overturn this and the wire format changes; it is cheap now and expensive once a client outside this repository speaks it | [mocap-core](../crates/mocap-core/README.md) (`CORE-13`) |
+A question here graduates by becoming a record: give it the next `DEC` id, state the options you
+actually measured, and let the item that was waiting on it cite the record.
 
 D6, D7, D10, D11 and D12 were not decisions — they are work with an owner and an acceptance
 criterion: `IO-1`, `IO-2`, `PHY-3`, `BURN-1` and `DATA-2` respectively. D9 is a consequence of
@@ -45,43 +37,21 @@ be.
 | D9 | **No policy can fall on `KinematicBackend`.** It resolves ground contact by lifting the whole body out of the plane, so the root cannot sink however the legs fold, and nothing rotates the free base, so the root cannot tilt. Both `FallOptions` criteria are out of reach and `Evaluation::fall_rate` is structurally unreachable; a saturated policy fails on tracking error instead, every time. | [mocap-rl](../crates/mocap-rl/SPEC.md), [mocap-physics](../crates/mocap-physics/SPEC.md) | Nothing to decide — it is a consequence of having no solver. Recorded so that a `fall_rate` of zero is never read as a result. |
 | D12 | **No dataset reader is validated against real data.** All seven are tested only against hand-written fixtures. `DATA-2` has since built the arrival guards, and narrowed the defect: because 17, 6 and 68 are unique slice lengths, the pre-existing length check already refused every COCO-WholeBody part swap **except left/right hand**, so silent wrongness was confined to the hands and to intra-slice order — not the whole file. A declared layout plus box-containment now catches the hand swap; what remains undetectable is a permutation inside a slice, a part whose `*_valid` is clear, and a reordering that moves the boxes with the points. MPII is **decided**: the `.mat` is refused by byte signature rather than parsed, because v5 data elements are zlib-compressed and v7.3 is HDF5, and this crate has a dependency for neither — the refusal names the exact JSON conversion it expects. CelebA now validates column names and refuses the aligned landmark list by name. | [mocap-data](../crates/mocap-data/SPEC.md) | Nothing to decide. The readers are still unvalidated: the guards make a wrong file fail loudly and validate nothing. |
 
-## Product
-- Live mode: confirm reference machine, whether the 20 % cap covers GPU and CPU, latency target and allowed lookahead. (modes) — now blocking: without a reference machine `mocap bench --mode live` can only return *undecided*.
-- Camera hardware: webcams, phones, depth cameras, RGB only? (mocap-vision)
-- Which game engine first and which delivery path (plugin stream vs glTF/FBX clips)? (modes, mocap-retarget)
-
-## Architecture
-- One daemon process or separate extraction/mapper processes by default? (architecture)
-- Async runtime vs threads + channels. (architecture)
-- ~~Interchange wire encoding; latents inline or side channel; calibration in or out of the stream~~ — **all three decided** (`CORE-2`/`CORE-4`/`CORE-5`): CBOR, because a pure-Python client is a first-class consumer and a zero-copy schema would discard a working hand-written decoder for an unmeasured gain (reference frame **10 399 bytes**, 39 µs encode / 59 µs decode, ~0.6 % of one core at 60 fps); latents **inline** with a 256-value-per-subject budget enforced by refusing the frame, never truncating; calibration **referenced** — and the reference already existed as `camera_id`, so no new field was added. (mocap-core)
-- ~~`ServerMessage::Refused` carries free text only, so a client can classify a refusal only by matching on its wording~~ — **landed** (`CORE-1`, `DMN-2`, `DMN-16`): `RefusalKind` sits beside `reason` in `mocap_core::protocol`, including `Undecodable` for a message the daemon cannot decode. (mocap-daemon, mocap-core)
-- Remote daemon support and its security implications. (blender addon)
-
 ## ML / extraction
 - Live backbone bake-off result (DINOv3 ViT-S/16 vs DINOv3 ConvNeXt vs DINOv2 vs controls); wgpu attention efficiency; licences of DINOv3, Sapiens, ViTPose and SMPL-X. (mocap-vision)
-- Appearance embedding for cross-view association: train or reuse. (mocap-vision)
 - Can Burn wgpu cover needed ops (deformable attention etc.) at acceptable speed? (mocap-burn/data/train, roadmap) — unanswerable here: the Vulkan **loader** is missing (`libvulkan.so.1` absent, and `libEGL.so.1` too, so the GL path fails identically) — the Intel ICD manifests and Mesa driver libs *are* present and a render node exists, so the earlier "no Vulkan ICD" wording was wrong; measured by `NN-2`'s smoke check, which reports 0 adapters over `Backends(VULKAN | GL)`, so `wgpu` cannot be instantiated at all.
-- Backbone weight conversion path (safetensors vs ONNX). (mocap-burn/data/train)
 - Whether the legacy recipe localised only because of its pretrained backbone and lr 0.1. (mocap-burn)
-- Where the keypoint-flip index maps belong: per dataset in `mocap-data`, or with the topologies in `mocap-vision`. (mocap-data)
 
 ## Rig / retargeting
 - ~~Baseline version-bump handling; toe-less profile; channel limits and shape names~~ — **all three landed** (`RIG-7`, `RIG-5`, `RIG-4`). The pin is **5.2.2**, not 5.2.3: the old test compared only the version *series*, which is exactly what let the third digit drift, and one claim now runs through all three shipped files exactly. Still open: the finger synergy model (`RIG-6`, data-gated) and whether target engines accept non-uniform bone scale — **no engine has been tested at all**. (mocap-rig)
 - Learned retarget residual: worth it in Live, licences of R2ET/MeshRet. (mocap-retarget)
-- Corrective shapes on targets, since twist/helper bones are excluded. (mocap-retarget)
 - ~~Retarget-**in** from a foreign skeleton is unimplemented; only retarget-out exists~~ — **landed** (`RET-1`, `incoming.rs`). What is still true is narrower: no *real* foreign skeleton has been through it, every source in its tests being `fixture::foreign` or another clone of `Rig::canonical()`. (mocap-retarget)
-- Does the Blender writer key the Rigify-generated control rig or the underlying bones? (blender addon)
-- ~~Minimum supported Blender version~~ — **decided** (DEC-10, `ADD-1`): the manifest pins **5.2.2**, the version the shipped baseline was extracted from. A later item (`CLI-3`) caught an error in `ADD-1`'s reasoning: the Blender installed here is **5.2.3 LTS**, not 5.2.2, so the re-extraction ran on 5.2.3 and its byte-identical result is the **stronger** finding — the Rigify meta-rig is stable across 5.2.2 → 5.2.3, which is what `RIG-7` wanted to know. The pin stays at the extraction version so a user on 5.2.2 is not told to upgrade for a baseline their own Blender produced; the caveat is that 5.2.2 has never *hosted* the addon. A test now fails if the manifest's minimum excludes the version `rest_pose.toml` records, so raising the pin requires a re-extraction rather than a string edit. `crates/mocap-rig`'s SPEC, `canonical_rig.toml`, `mocap-retarget`'s SPEC and this repo's other 5.2.3 mentions are **`RIG-7`**'s to correct.
+- ~~Minimum supported Blender version~~ — **decided**, and the record is [DEC-10](adr/dec-10-minimum-blender-version.md). What is still owed here is `RIG-7`'s: `crates/mocap-rig`'s SPEC, `canonical_rig.toml`, `mocap-retarget`'s SPEC and this repo's other 5.2.3 mentions are its to correct. (mocap-rig)
 
 ## Physics / RL / style
-- Single generalist policy vs skill library. (mocap-physics/rl)
-- Rapier viability for RL at CPU scale vs starting GPU sim earlier. (mocap-physics/rl, roadmap) — unanswerable until the dependency can be fetched at all.
-- Hand simulation approach (face is kinematic). (mocap-physics/rl)
-- Where the motion prior sits (policy input vs pre-processor); the VQVAE itself is planned in `mocap-nn`, and the observation's `latent` slot is already reserved so adding it is not a layout change. (mocap-physics/rl, mocap-nn)
-- Is the de Leva adult-male table enough, scaled by height and mass, or is a second shipped body needed? (mocap-physics)
+- Rapier viability for RL at CPU scale vs starting GPU sim earlier. (mocap-physics/rl, roadmap) — the old note here said *unanswerable until the dependency can be fetched at all*, and that was wrong twice: `rapier3d v0.36.1` always resolved, and [DEC-24](adr/dec-24-rapier-backend.md) has now taken the backend. It becomes answerable when `PHY-4` lands, and `DEC-24`'s relaxation of bit-identity to a tolerance is what lets `parallel` be measured at all.
 - Should collision shapes be fitted to the character mesh rather than to bone length? (mocap-physics) — bears on D1 and D2.
-- Style data sources, text encoder choice, camera provision in live mode, causal vs lookahead staging. (mocap-style/retarget)
-- Which guarantees hold at `s = 1` (current direction: simulated body stays valid; stylisation confined to pre-processing and deformation). (mocap-style/retarget)
+- Style data sources, camera provision in live mode, causal vs lookahead staging. (mocap-style/retarget) — the text encoder is no longer one of these: [DEC-33](adr/dec-33-text-encoder.md) chose a small Apache-2.0 sentence embedding projected to `LATENT_DIMS`, and re-filed `STY-3` behind `STY-2`'s corpus rather than behind a decision.
 
 ## Legal / licensing
 - Repo is GPL-3.0. Check compatibility of ported code: ultralytics-derived layers (AGPL-3.0), SAM, Wise-IoU, ICP snippet, FACER and SPIGA references. (mocap-burn/data/train, roadmap)
@@ -89,10 +59,8 @@ be.
 - SMPL-X licence for training, fitting and shipping weights. The verified name-and-tree mapping table in `mocap_vision::smplx` reads no model, mesh or parameter file and does **not** settle it. (mocap-vision)
 
 ## Tooling / distribution
-- Daemon binary distribution for the Blender addon. (blender addon)
 - ~~Whether to keep MLflow-compatible tracking~~ — **decided** (`TRAIN-4`): plain metric files only, no tracking dependency. There is nothing to query (every metric is stub output from unit tests), a tracking client is a run-time failure mode in a crate whose design is seams exercisable on a CPU with no services, and `fit` must not be able to fail because a server is down. The long shape already *is* the interchange format — one row is exactly one `log_metric(key, value, step)` — so a would-be MLflow user writes an exporter against the documented shape and cannot break a run by failing.
-- `S3Store`: endpoint, addressing style and credentials. The conformance transcript is ready for it. (mocap-data)
-- When to retire `legacy/`. (roadmap)
+- `S3Store`: endpoint, addressing style and credentials. The conformance transcript is ready for it. (mocap-data) — [DEC-26](adr/dec-26-s3-dependencies.md) spent the dependency half, so what is left here is the service and the secrets, neither of which a decision creates.
 
 ## Resolved by the work just landed
 Moved here rather than deleted, because other specs refer to them.

@@ -1,6 +1,6 @@
 # 01 Architecture
 
-Status: draft · Owner: freya · Last revised: 2026-12-05
+Status: draft · Owner: freya · Last revised: 2026-12-15
 
 ## Overview
 ```
@@ -51,6 +51,8 @@ The Python prototype now lives in `legacy/` (reference only) and the workspace i
 | `mocap-cli` | Developer CLI: train, evaluate, record, replay, export | all |
 
 ### Hard dependency rule
+The decision and its reasoning: [DEC-22](adr/dec-22-extraction-mapper-separation.md).
+
 `mocap-vision`/`mocap-train` MUST NOT depend on `mocap-physics`/`mocap-rl`/`mocap-style`/`mocap-retarget`, and vice versa. Both sides depend only on the neutral crates: `mocap-core`, `mocap-rig`, `mocap-io`, `mocap-data`, `mocap-nn`. `tools/check_deps.py` enforces this.
 
 The tensor framework is a special case of the same rule. Both sides need Burn, but neither may reach it through the other, so `mocap-nn` owns the Burn dependency and the device/tensor seam: `mocap-burn` builds the extraction models on it and the mapper side builds its policy networks on it. No other crate may depend on `burn` directly, which the same check enforces.
@@ -64,7 +66,7 @@ The tensor framework is a special case of the same rule. Both sides need Burn, b
 6. **Retarget-out** to the character skeleton and export (Blender for Transfer, game engine for Live).
 
 ## Process model
-- **Daemon**: one Rust process owns GPU contexts, models and simulation. It exposes a local socket (Unix domain socket / named pipe, with a TCP-localhost option) speaking the protocol defined in 02 (stream messages) plus a small control API (sessions, config, start/stop, recording, retarget requests).
+- **Daemon** ([DEC-9](adr/dec-09-process-model-and-runtime.md)): one Rust process owns GPU contexts, models and simulation. It exposes a local socket (Unix domain socket / named pipe, with a TCP-localhost option) speaking the protocol defined in 02 (stream messages) plus a small control API (sessions, config, start/stop, recording, retarget requests).
 - **Pipelines** inside the daemon run as independent tasks connected by bounded channels: `capture → extraction → (optional record) → mapper → retarget → client`. Back-pressure policy: drop oldest and degrade quality in Live mode, block in Transfer mode. Mode is a per-session setting ([modes](modes.md)); Live sessions run under a budget governor.
 - **Stages are injected, not edited in.** A pipeline's stages come from `DaemonConfig::stages`, a factory the caller supplies, rather than from a hardcoded list in `pipeline.rs`. That is what makes the causality gate a reusable harness over `pipeline::Stages` instead of a test of one model: a future Live model is covered by pointing `DaemonConfig::stages` at its factory ([mocap-daemon](../crates/mocap-daemon/SPEC.md)). Tests substitute their own stages the same way.
 - **GPU sharing**: extraction and the policy may use the same wgpu device; scheduling is cooperative via a single submission queue owned by the daemon.
@@ -83,5 +85,14 @@ All frames carry a monotonic capture timestamp in seconds (f64) from a single cl
 - **Licensing**: the repo is GPL-3.0; ported third-party code must be compatibility-checked (see open-questions.md).
 
 ## Open questions
-- Single daemon process vs separate extraction and mapper processes (the Perception Stream already allows the split; is it worth running them apart by default)?
-- Async runtime choice (tokio vs plain threads + channels) given the GPU-bound workload.
+Both of this document's long-standing questions — one process or two, and async runtime or threads
+— are **taken**: [DEC-9](adr/dec-09-process-model-and-runtime.md). One process, threads plus
+bounded channels, no async runtime, revisited only if the GPU submission queue forces it. They are
+recorded here because they were asked here for eight days after the answer had already shipped in
+`mocap-daemon`, which is the failure [DEC-15](adr/dec-15-decision-records.md) was written to stop.
+
+The crate graph's own rule is [DEC-22](adr/dec-22-extraction-mapper-separation.md), and the two
+decisions this document's shape rests on are [DEC-19](adr/dec-19-canonical-rig.md) (one Canonical
+Rig) and [DEC-20](adr/dec-20-two-modes.md) (both modes first-class).
+
+Nothing else about the architecture is open.

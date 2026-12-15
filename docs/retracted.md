@@ -28,7 +28,8 @@ A row is a regular expression, matched case-insensitively against each line of e
 | Pattern | Why it is wrong | Allowed in |
 | --- | --- | --- |
 | `no Vulkan ICD` | `NN-2` measured the opposite: the Intel ICD manifests and Mesa driver libraries **are** installed and a render node exists. What is missing is the *loader* (`libvulkan.so.1`, and `libEGL.so.1` so GL fails the same way), which may be installable here rather than needing new hardware. | |
-| `unfetchable` | `rapier3d v0.36.1` resolves — `cargo add --dry-run` confirms it. Only crates.io's *web* API refuses unknown user agents, which is not the crate being unavailable. `PHY-4` waits on a dependency go-ahead, not on the network. | |
+| `unfetchable` | `rapier3d v0.36.1` resolves — `cargo add --dry-run` confirms it. Only crates.io's *web* API refuses unknown user agents, which is not the crate being unavailable. `PHY-4` no longer waits on anything external either: [DEC-23](adr/dec-23-dependency-policy.md) removed the permission question and [DEC-24](adr/dec-24-rapier-backend.md) took the backend. | |
+| `~100 ms` | [DEC-34](adr/dec-34-latency-target.md) withdrew the end-to-end latency target. It was a proposal to be "measured in M2 and M6" on a machine [DEC-11](adr/dec-11-reference-machine.md) ruled does not exist, with no GPU and no camera to measure it with — a pending verdict on a measurement nothing can perform. The tilde is load-bearing in this pattern: `mocap-daemon`'s frame-time recovery example legitimately says *200 frames at 100 ms on a 33 ms deadline*, which is arithmetic about a deadline and not a latency claim. | |
 | `retarget-\*{0,2}in\*{0,2}[^.]{0,40}?is (?:unimplemented\|not written)` | Retarget-in landed (`RET-1`, `incoming.rs`). The narrower claim that is still true is that no *real* foreign skeleton has been through it. | |
 
 ## Patterns that were tried and removed
