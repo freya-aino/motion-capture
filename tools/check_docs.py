@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Keep the specs honest: every crate documents itself and every relative markdown link resolves.
 
+It also checks the two id spaces the specs are held together by. **Work items** must be ordered
+once by one owner (`check_registry`). **Decisions** must be records under `docs/adr/` with a
+status, listed in their index, with supersession pointing both ways and gates naming work the
+plan actually orders -- and no work item may be landed while a decision it depends on is still
+`proposed` (`check_decisions`). That last rule is the one with history: four decisions sat
+recorded as open while the items depending on them had landed, with the real answers written out
+in prose elsewhere in the same file.
+
 A crate's documentation lives in exactly one file. It starts as `SPEC.md`, carrying the
 missing-work registry the integration plan orders. When the crate's registry first empties the
 spec becomes `README.md` and the SPEC is deleted: the document has stopped being a contract about
@@ -55,6 +63,7 @@ def spec_files():
     """Every document that can carry a work-item id."""
     yield from sorted(ROOT.glob("docs/*.md"))
     yield from sorted(ROOT.glob("docs/research/*.md"))
+    yield from sorted(ROOT.glob("docs/adr/*.md"))
     yield from sorted(ROOT.glob("crates/*/SPEC.md"))
     yield from sorted(ROOT.glob("crates/*/README.md"))
     yield ROOT / "addons" / "blender" / "SPEC.md"
@@ -305,6 +314,222 @@ def check_claims(errors):
                     )
 
 
+
+#: A decision id, wherever a spec cites one.
+DECISION = re.compile(r"`?\bDEC-(\d+)\b`?")
+
+#: The directory of decision records, and the index that must list every one of them.
+ADR = "docs/adr"
+ADR_INDEX = "docs/adr/README.md"
+
+#: A record's own file name: the id it is cited by, zero-padded, then a slug.
+ADR_NAME = re.compile(r"^dec-(\d+)-[a-z0-9-]+\.md$")
+
+#: The closed set of statuses a record may declare. `proposed` is framed but not taken;
+#: `superseded` must name the record that replaced it; `withdrawn` means the question stopped
+#: existing, which is not the same as answering it.
+STATUSES = {"proposed", "taken", "superseded", "withdrawn"}
+
+#: The record's second header line. `Gates` is the load-bearing field: it names the work items
+#: the decision blocks, which is what lets a decision's status be checked against the state of
+#: the work that cites it.
+ADR_FIELDS = re.compile(
+    r"^Decided: (?P<decided>[^·]+?) · Gates: (?P<gates>[^·]+?) · "
+    r"Supersedes: (?P<supersedes>[^·]+?) · Superseded-by: (?P<superseded_by>.+?)$",
+    re.M,
+)
+ADR_STATUS = re.compile(r"^Status: (?P<status>[a-z]+) · Owner: ", re.M)
+DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def decision_records():
+    """Every decision record, as `{id: (path, text)}`, keyed by the number it is cited by."""
+    out = {}
+    for doc in sorted((ROOT / ADR).glob("*.md")):
+        if doc.name == "README.md":
+            continue
+        found = ADR_NAME.match(doc.name)
+        if found:
+            out[int(found.group(1))] = (doc, doc.read_text())
+    return out
+
+
+def check_decisions(errors):
+    """A decision is a record with a status, and the work citing it must agree.
+
+    Decisions used to be a table inside open-questions.md, and the one thing no document
+    checked. Four rows went stale in the direction that matters -- `DEC-1`, `DEC-6`, `DEC-7`
+    and `DEC-8` carried no sign of having been taken while `PHY-1`, `VIS-3`, `CORE-2` and
+    `CORE-1` had already landed against them, with the answers written out in prose elsewhere
+    in the same file. Three more (`DEC-12`..`DEC-14`) existed in that table and nowhere else:
+    not in the plan, not in a phase, not cited by the components they blocked.
+
+    The rules here are the ones work items already had -- resolve, once, with an owner -- plus
+    the one that catches staleness by itself: an item cannot be landed while a decision it
+    depends on is still `proposed`. See docs/adr/dec-15-decision-records.md, which is the
+    decision to have these records at all.
+    """
+    plan_lines = (ROOT / PLAN).read_text().splitlines()
+    appendix_items, _ = plan_section(plan_lines, "## Appendix")
+    progress_items, _ = plan_section(plan_lines, "## Progress")
+    ordered_items = set(appendix_items) | set(progress_items)
+
+    records = decision_records()
+    if not records:
+        errors.append(f"{ADR}: no decision records; the register cannot be empty")
+        return
+    for doc in sorted((ROOT / ADR).glob("*.md")):
+        if doc.name != "README.md" and not ADR_NAME.match(doc.name):
+            errors.append(
+                f"{ADR}/{doc.name}: not named dec-<nn>-<slug>.md, so nothing ties it to the id "
+                "it is cited by"
+            )
+
+    # Every id a spec cites resolves to exactly one record. A citation with no record is the
+    # `DEC-12`..`DEC-14` failure: an id that reads as a reference and points at nothing.
+    cited = {}
+    for doc in spec_files():
+        if not doc.exists():
+            continue
+        for found in DECISION.findall(doc.read_text()):
+            cited.setdefault(int(found), doc.relative_to(ROOT).as_posix())
+    for num, where in sorted(cited.items()):
+        if num not in records:
+            errors.append(
+                f"{where}: DEC-{num} is cited but has no record in {ADR}/ -- write one, or stop "
+                "citing an id that resolves to nothing"
+            )
+
+    statuses, supersedes, superseded_by = {}, {}, {}
+    for num, (doc, text) in sorted(records.items()):
+        rel = doc.relative_to(ROOT).as_posix()
+        heading = text.splitlines()[0] if text else ""
+        if not heading.startswith(f"# DEC-{num} "):
+            errors.append(f"{rel}: first line must be '# DEC-{num} <title>', not {heading!r}")
+        found = ADR_STATUS.search(text)
+        if not found:
+            errors.append(f"{rel}: no 'Status: <status> · Owner: ...' line")
+            continue
+        status = found.group("status")
+        statuses[num] = status
+        if status not in STATUSES:
+            errors.append(
+                f"{rel}: status {status!r} is not one of {'/'.join(sorted(STATUSES))}"
+            )
+        fields = ADR_FIELDS.search(text)
+        if not fields:
+            errors.append(
+                f"{rel}: no 'Decided: ... · Gates: ... · Supersedes: ... · Superseded-by: ...' "
+                "line"
+            )
+            continue
+        decided = fields.group("decided").strip()
+        if status == "proposed":
+            if decided != "—":
+                errors.append(f"{rel}: status is proposed but it carries a Decided date")
+        elif not DATE.match(decided):
+            errors.append(
+                f"{rel}: status is {status} but Decided is {decided!r}; a decision that has "
+                "been taken has a date"
+            )
+        # `Gates` names work items, so they have to be items the plan actually orders --
+        # otherwise a record claims to block work nobody filed, which is the mirror of the
+        # `BURN-8` case `check_registry` exists for.
+        for item in ITEM.findall(fields.group("gates")):
+            if item not in ordered_items:
+                errors.append(
+                    f"{rel}: Gates names {item}, which {PLAN} orders nowhere -- a decision "
+                    "cannot gate work that does not exist"
+                )
+            # The same staleness the appendix sweep below looks for, caught from this side.
+            # That sweep reads the appendix, so it stops applying the moment an item lands and
+            # moves to Progress -- which is precisely when it matters. `PHY-4` proved the hole:
+            # with it landed and `DEC-24` flipped to `proposed`, the checker still said ok.
+            # Driving the rule from `Gates` closes it, because a record names the work it gates
+            # whether that work is done or not.
+            elif item in set(progress_items) and status == "proposed":
+                # Progress membership means *something* of the item landed; an id may sit in
+                # both tables, which is how this plan records work that landed in part. Either
+                # way a record cannot be undecided while work it gates has shipped.
+                errors.append(
+                    f"{rel}: Gates names {item}, which {PLAN}'s Progress table files as landed "
+                    "at least in part, but this record is still proposed -- either the decision "
+                    "was taken and its record does not say so, or the item is not done"
+                )
+        for field, store in (("supersedes", supersedes), ("superseded_by", superseded_by)):
+            cell = fields.group(field).strip()
+            store[num] = (
+                set() if cell == "—" else {int(n) for n in DECISION.findall(cell)}
+            )
+        for section in ("## Context", "## Options measured", "## Decision", "## Consequences"):
+            if section not in text:
+                errors.append(f"{rel}: no {section} section")
+
+    # Supersession resolves and points both ways, so a record can never be read as live when
+    # something has replaced it.
+    for num, targets in sorted(superseded_by.items()):
+        for target in sorted(targets):
+            if target not in records:
+                errors.append(f"DEC-{num}: Superseded-by names DEC-{target}, which has no record")
+            elif num not in supersedes.get(target, set()):
+                errors.append(
+                    f"DEC-{num}: says DEC-{target} supersedes it, but DEC-{target} does not say "
+                    "it supersedes DEC-" + str(num)
+                )
+        if targets and statuses.get(num) != "superseded":
+            errors.append(
+                f"DEC-{num}: names a record that superseded it but its status is "
+                f"{statuses.get(num)!r}"
+            )
+    for num, targets in sorted(supersedes.items()):
+        for target in sorted(targets):
+            if target not in records:
+                errors.append(f"DEC-{num}: Supersedes names DEC-{target}, which has no record")
+            elif num not in superseded_by.get(target, set()):
+                errors.append(
+                    f"DEC-{num}: says it supersedes DEC-{target}, which does not point back"
+                )
+
+    # The index is how a reader finds a record, so a record missing from it is invisible
+    # exactly where it matters -- the same reason every crate is checked against two tables.
+    # Read the index's table **rows**, not the whole file: the prose above them names records
+    # too, and counting those made every id the prose cites look listed three times.
+    listed = []
+    for line in (ROOT / ADR_INDEX).read_text().splitlines():
+        if line.startswith("|"):
+            listed += [int(n) for n in DECISION.findall(line.split("|")[1])]
+    for num, (doc, _) in sorted(records.items()):
+        count = listed.count(num)
+        if count == 0:
+            errors.append(f"{ADR_INDEX}: DEC-{num} has a record but is not in the index")
+        elif count > 1:
+            errors.append(f"{ADR_INDEX}: DEC-{num} is listed {count} times; list it once")
+
+    # The rule that catches staleness on its own. An item is landed when it is in the plan's
+    # Progress table; if its appendix row still depends on a decision nobody has taken, one of
+    # the two is wrong -- which is exactly how `DEC-1` sat 'open' while `PHY-1` was done.
+    landed = set(progress_items)
+    start = next(i for i, l in enumerate(plan_lines) if l.startswith("## Appendix"))
+    for line in plan_lines[start + 1 :]:
+        if not line.startswith("|"):
+            continue
+        cells = line.split("|")
+        if len(cells) < 6:
+            continue
+        item = ITEM.findall(cells[1])
+        if not item:
+            continue
+        for num in {int(n) for n in DECISION.findall(cells[4])}:
+            if num not in records:
+                continue
+            if item[0] in landed and statuses.get(num) == "proposed":
+                errors.append(
+                    f"{PLAN}: {item[0]} is landed but depends on DEC-{num}, which is still "
+                    "proposed -- either the decision was taken and its record does not say so, "
+                    "or the item is not done"
+                )
+
+
 def main() -> int:
     errors = []
     for crate in sorted((ROOT / "crates").iterdir()):
@@ -345,6 +570,7 @@ def main() -> int:
     check_crate_tables(errors)
     check_retracted(errors)
     check_claims(errors)
+    check_decisions(errors)
     for e in errors:
         print("ERROR:", e, file=sys.stderr)
     if not errors:
