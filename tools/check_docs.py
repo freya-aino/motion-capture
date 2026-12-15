@@ -110,6 +110,13 @@ def check_registry(errors):
     "one id, one owner" rule forbids -- a copy of `RL-5` was filed under `NN-1`, depending on
     itself. And an id **filed in a crate's registry but absent from the appendix** is work with
     a criterion but no phase, so nothing says when it happens.
+
+    The appendix also has to stay true the other way. An id **in the appendix that no Missing
+    work table files** is listed as outstanding with nothing outstanding behind it: either it
+    landed and nobody moved it, or its criterion was lost. On 2026-12-15, 73 of the appendix's
+    105 rows had landed, `CLI-11` among them: its Progress row was claimed in a commit message
+    and never written, and the ordering rule above was then satisfied by refiling it as
+    outstanding. An id may sit in both tables only while its owner still files part of it.
     """
     lines = (ROOT / PLAN).read_text().splitlines()
     appendix, duplicated = plan_section(lines, "## Appendix")
@@ -129,17 +136,32 @@ def check_registry(errors):
                 f"{where}: {found} is referenced but ordered nowhere -- file it in "
                 f"{PLAN}'s appendix (outstanding) or Progress (landed), or exempt it with a reason"
             )
+    filed = set()
     for crate in sorted((ROOT / "crates").iterdir()):
         if not crate.is_dir():
             continue
         for doc in (crate / "SPEC.md", crate / "README.md"):
             if not doc.exists():
                 continue
-            for found in sorted(registry_rows(doc) - set(appendix)):
+            rows = registry_rows(doc)
+            filed |= rows
+            for found in sorted(rows - set(appendix)):
                 errors.append(
                     f"{doc.relative_to(ROOT)}: {found} is filed as missing work but is not in "
                     f"{PLAN}'s appendix, so nothing orders it"
                 )
+    filed |= registry_rows(ROOT / "addons" / "blender" / "SPEC.md")
+    for found in sorted(set(appendix) - filed - EXEMPT.keys()):
+        if found in progress:
+            errors.append(
+                f"{PLAN}: {found} is in the appendix as outstanding, but Progress files it as "
+                f"landed and no Missing work table still files any of it: remove the row"
+            )
+        else:
+            errors.append(
+                f"{PLAN}: {found} is in the appendix as outstanding, but no Missing work table "
+                f"files it: it landed without a Progress row, or its criterion was lost"
+            )
 
 
 #: A crate named in the first cell of a markdown table row, either bare or as a link.
