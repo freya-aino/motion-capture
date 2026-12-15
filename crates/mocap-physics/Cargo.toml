@@ -6,14 +6,15 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# The Rapier multibody backend (SPEC.md, "Simulation backends"). Not a default feature and
-# currently empty: the backend is unwritten, so there is no code to gate on it. That, and
-# not the dependency, is what is missing — `cargo add --dry-run` resolves `rapier3d v0.36.1`
-# here; what refuses unknown user agents is only crates.io's web API, while `index.crates.io`
-# and `static.crates.io` answer. See SPEC.md, "Simulation backends".
-rapier = []
+# The Rapier multibody backend (SPEC.md, "Simulation backends"). Not a default feature, so the
+# default build and CI are unchanged and a failed port costs nothing already standing.
+# DEC-24 is the go-ahead; DEC-23 is why no permission was needed. `cargo add --dry-run` always
+# resolved `rapier3d` — what refuses unknown user agents is only crates.io's web API, while
+# `index.crates.io` and `static.crates.io` answer.
+rapier = ["dep:rapier3d"]
 
 [dependencies]
+rapier3d = { workspace = true, optional = true }
 mocap-core.workspace = true
 mocap-rig.workspace = true
 serde.workspace = true

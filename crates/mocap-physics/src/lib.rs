@@ -30,6 +30,8 @@ pub mod desc;
 pub mod grounding;
 pub mod kinematic;
 pub mod metrics;
+#[cfg(feature = "rapier")]
+pub mod rapier;
 pub mod state;
 
 pub use actuator::pd_torque;
@@ -41,6 +43,10 @@ pub use kinematic::{KINEMATIC_CANNOT_FALL, KinematicBackend, KinematicConfig};
 pub use metrics::{
     FallOptions, collidable_pairs, fallen, foot_skate, penetration_depth, self_penetration,
     support_polygon_margin,
+};
+#[cfg(feature = "rapier")]
+pub use rapier::{
+    REPEAT_STEPS, REPEAT_TOLERANCE_M, REPEAT_TOLERANCE_RAD, RapierBackend, RapierConfig,
 };
 pub use state::{Action, BodyState, ContactPoint};
 

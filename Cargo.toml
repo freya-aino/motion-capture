@@ -17,6 +17,15 @@ ciborium = "0.2.2"
 # Reachable only through mocap-nn; see tools/check_deps.py.
 burn = { version = "0.22", default-features = false, features = ["std", "autodiff", "optim"] }
 clap = { version = "4", features = ["derive"] }
+# Reachable only through mocap-physics' non-default `rapier` feature; see DEC-24.
+# default-features = false keeps `parallel` off unless asked for: it uses rayon, whose
+# work-stealing order is not reproducible, and DEC-24 relaxed repeat-run bit-identity to a
+# stated tolerance partly so that enabling it is a measurable choice rather than a silent one.
+# The port found the relaxation was needed either way: with `parallel` off, two runs still
+# diverge by 6.905e-4 rad over 240 steps, because floating-point reduction order in the island
+# solver is enough on its own. So this line does not buy bit-identity, and nothing should be
+# written as though it did.
+rapier3d = { version = "0.36", default-features = false, features = ["dim3", "f32", "std"] }
 tracing = "0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tracing-subscriber = "0.3"
