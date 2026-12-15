@@ -1101,35 +1101,56 @@ class RealDaemon(unittest.TestCase):
 
     # -- stopping --------------------------------------------------------------------
 
-    def test_the_addons_stop_signals_the_daemon_and_leaves_the_socket_behind(self):
-        """`CLI-7`, asserted rather than discovered. **This is not the behaviour we want.**
+    def test_the_addons_stop_shuts_the_daemon_down_cleanly_and_removes_the_socket(self):
+        """`CLI-7`, now fixed -- this test asserted the defect until `DEC-25`.
 
-        The addon's *Stop daemon* is `SIGTERM` then `SIGKILL` and `serve` handles no signals
-        (`crates/mocap-cli/SPEC.md`: that crate will not take a dependency for one), so the
-        socket file outlives the process. Fixing it needs that dependency decision; until then
-        the next `mocap serve` binds over the stale file, which is the mitigation the CLI spec
-        describes. Nothing in the mock has a process to signal, so only the real binary can say
-        this at all.
+        It used to read *the addon's stop signals the daemon and leaves the socket behind*,
+        because `stop` was `SIGTERM` then `SIGKILL` and `serve` handles no signals, so the
+        socket file outlived the process. That was recorded as blocked on a dependency decision
+        for `libc`/`signal-hook`; `DEC-23` found the rule forbidding it was written down
+        nowhere, and `DEC-25` took the cheaper route instead -- `stop` now asks over the
+        protocol first, which `serve` has always handled, and only then signals.
+
+        What it measures is unchanged and still worth measuring; the expectation is inverted.
+        Nothing in the mock has a process to stop, so only the real binary can say this.
         """
         process = self.serve()
-        self.assertEqual(process.stop(), -signal.SIGTERM)
+        self.assertTrue(daemon.socket_ready(self.socket)(), "bound before the stop")
+        self.assertEqual(process.stop(), 0, process.stderr_tail())
         self.assertFalse(process.running)
+        self.assertFalse(
+            os.path.exists(self.socket),
+            "a daemon asked to shut down removes its own socket",
+        )
+
+    def test_a_signalled_daemon_leaves_its_socket_and_the_probe_sees_through_it(self):
+        """The half `DEC-25` deliberately did **not** fix, and the probe that covers for it.
+
+        SIGTERM is still unhandled: a daemon stopped by a shell, a service manager or a crash
+        dies without cleanup and leaves its socket file behind. That is why `socket_ready` had
+        to stop being `os.path.exists` -- a stale file satisfied existence, so the next launch
+        was reported ready before the new daemon had bound and an immediate connect was
+        refused. It is now a real connect, as `tcp_ready` always was for TCP.
+
+        Signals the process directly rather than through `stop`, because `stop` no longer takes
+        this path first.
+        """
+        process = self.serve()
+        process.process.terminate()
+        deadline = time.monotonic() + 30.0
+        while process.running and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(process.returncode, -signal.SIGTERM)
         self.assertTrue(
             os.path.exists(self.socket),
-            "`serve` grew signal handling: `CLI-7` and this test can go",
+            "`serve` grew signal handling: this half of `DEC-25` can be revisited",
         )
-        # And the consequence for *this* module, which is worse than a stale file: readiness
-        # here is "the socket file exists" (`daemon.socket_ready`), and the stale file already
-        # satisfies it, so the next launch is reported ready before the daemon has bound and a
-        # connect straight afterwards can be refused. Deterministic half first, with no daemon
-        # running at all:
-        self.assertFalse(process.running)
-        self.assertTrue(
+        # The fix: existence no longer reads as readiness.
+        self.assertFalse(
             daemon.socket_ready(self.socket)(),
-            "a dead daemon's socket file reads as a listening one",
+            "a dead daemon's socket file must not read as a listening one",
         )
-        # The mitigation the CLI spec describes does hold: a second daemon binds over the stale
-        # file and serves, once it gets there. Retried, because the launch above did not wait.
+        # The mitigation still holds too: a second daemon binds over the stale file and serves.
         second = self.serve()
         self.assertTrue(second.running)
         deadline = time.monotonic() + 30.0

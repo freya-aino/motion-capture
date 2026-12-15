@@ -21,10 +21,10 @@
 //! the next daemon's bind clears a stale socket itself ([`mocap_daemon::Daemon::start`]), and the
 //! command says so rather than leaving a reader to find out.
 
-use mocap_daemon::{DEFAULT_TCP_PORT, Daemon, DaemonConfig};
+use mocap_daemon::{Client, DEFAULT_TCP_PORT, Daemon, DaemonConfig};
 use mocap_rig::Rig;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -118,13 +118,42 @@ pub fn serve(opts: &ServeOptions) -> Fallible<()> {
          source that exists here."
     );
     println!(
-        "shut down with the protocol's Shutdown command; the socket is removed then. A signal \
-         is not handled (no signal handling in this crate), so Ctrl-C leaves the socket behind \
-         and the next daemon's bind clears it."
+        "shut down with `mocap shutdown` (the protocol's Shutdown command); the socket is \
+         removed then. A signal is still not handled -- DEC-25 chose the protocol route over a \
+         signal-handling dependency -- so Ctrl-C leaves the socket behind and the next daemon's \
+         bind clears it."
     );
     // Blocks until `Shutdown`; closes the sessions and removes the socket file.
     daemon.wait();
     println!("daemon shut down");
+    Ok(())
+}
+
+/// Stop a running daemon by sending the protocol's `Shutdown` (`CLI-7`,
+/// [`DEC-25`](../../../docs/adr/dec-25-daemon-shutdown.md)).
+///
+/// This is the half of `CLI-7` that needed no dependency. The row recorded the item as blocked
+/// on a "no-new-dependencies rule" for `libc`/`signal-hook`; that rule was written down nowhere
+/// (`DEC-23`), and `DEC-25` then chose this route anyway, because `serve` already handles
+/// `Shutdown` -- closing the sessions and removing the socket -- and nothing sent it.
+///
+/// What this does **not** do is handle signals. A daemon stopped by SIGTERM from a shell, a
+/// service manager or a crash still dies without cleanup, which `DEC-25` accepts.
+pub fn shutdown(socket: Option<&Path>) -> Fallible<()> {
+    let path = socket.map_or_else(DaemonConfig::default_socket, Path::to_path_buf);
+    let target = path.to_str().ok_or("socket path is not valid UTF-8")?;
+    // Reachability, not absence: the path can also be unusable, and saying "no daemon is
+    // running" would send the reader looking in the wrong place (as `Attached::attach` notes).
+    let mut client = Client::connect(target, "mocap shutdown").map_err(|e| {
+        format!(
+            "cannot reach a daemon at {}: {e} (is one running? --socket selects another)",
+            path.display()
+        )
+    })?;
+    client
+        .request(mocap_core::protocol::Command::Shutdown)
+        .map_err(|e| format!("shutdown was refused: {e}"))?;
+    println!("daemon at {} shut down", path.display());
     Ok(())
 }
 
@@ -223,5 +252,39 @@ mod tests {
         // The same wait the command blocks on: it returns on `Shutdown` and removes the socket.
         daemon.wait();
         assert!(!socket.exists(), "the socket must not outlive the daemon");
+    }
+    /// `CLI-7`'s acceptance criterion, on the half that needed no dependency: the subcommand
+    /// stops a running daemon and the socket does not outlive it. Before `DEC-25` nothing sent
+    /// `Shutdown`, so the only stop path in the whole system was the signal the daemon does not
+    /// handle.
+    #[cfg(unix)]
+    #[test]
+    fn the_shutdown_subcommand_stops_a_daemon_and_removes_its_socket() {
+        let socket = tmp("shutdown-unit.sock");
+        let _ = std::fs::remove_file(&socket);
+        let daemon = start(&ServeOptions {
+            socket: Some(socket.clone()),
+            tcp: None,
+        })
+        .expect("serve");
+        assert!(socket.exists(), "the socket is bound before any client");
+        super::shutdown(Some(socket.as_path())).expect("shutdown");
+        daemon.wait();
+        assert!(!socket.exists(), "the socket must not outlive the daemon");
+    }
+
+    /// Phrased as reachability, not absence -- the same distinction `Attached::attach` makes:
+    /// the path can be unusable rather than unserved, and claiming no daemon is running would
+    /// send the reader looking in the wrong place.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_daemon_that_is_not_there_reports_reachability_not_absence() {
+        let socket = tmp("shutdown-absent.sock");
+        let _ = std::fs::remove_file(&socket);
+        let err = super::shutdown(Some(socket.as_path()))
+            .expect_err("nothing is listening")
+            .to_string();
+        assert!(err.contains("cannot reach a daemon at"), "{err}");
+        assert!(err.contains("--socket selects another"), "{err}");
     }
 }

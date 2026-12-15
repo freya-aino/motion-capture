@@ -21,8 +21,9 @@ Readiness is the *socket*, not the process
 ------------------------------------------
 `Popen` returning is not readiness: the daemon binds its listener after start-up, and connecting
 before the bind fails with `ECONNREFUSED`. So a launch waits for a predicate --
-`socket_ready(path)` (the Unix socket file exists) or `tcp_ready(host, port)` (a loopback
-connect succeeds) -- and only then is the client told to connect.
+`socket_ready(path)` or `tcp_ready(host, port)` -- and only then is the client told to connect.
+**Both are now real connects.** `socket_ready` used to be `os.path.exists(path)`, and that is the
+defect described at the end of this docstring.
 
 Stderr goes to a temporary file rather than a pipe: reading a pipe while the process still runs
 is what deadlocks, and the file lets a failure quote the tail without waiting for EOF.
@@ -35,11 +36,20 @@ itself spells. `tests/test_daemon_launch.py` launches that binary and handshakes
 skips with a reason when it is not built; the failure paths above are still driven by stand-in
 executables, because a real binary cannot be asked to exit, to never bind, or to not exist.
 
-One thing it is worth knowing before reading `socket_ready`: `serve` handles no signals
-(`CLI-7`), so a `stop` here leaves the socket **file** behind, and readiness being the file's
-existence means the *next* launch is reported ready before that daemon has bound. Asserted in
-`test_the_addons_stop_signals_the_daemon_and_leaves_the_socket_behind`; a connect-based
-readiness check for Unix sockets, as `tcp_ready` already does for TCP, is the addon-side fix.
+Stopping, and the defect that is now fixed
+------------------------------------------
+`serve` still handles no signals, so a *signalled* daemon leaves its socket **file** behind. While
+readiness was the file's existence, that meant the next launch was reported ready before the new
+daemon had bound and an immediate connect was refused -- mitigated only by the next bind clearing
+the file, which helps on a retry and not on the first attempt.
+
+`DEC-25` fixed both halves. `stop` now asks over the protocol first (`request_shutdown`), which
+`serve` has always handled, so the daemon closes its sessions and removes its own socket; the
+signal is the fallback for a wedged daemon. And `socket_ready` is a real connect, as `tcp_ready`
+always was, so a stale file no longer reads as a listening socket. Asserted in
+`test_the_addons_stop_shuts_the_daemon_down_cleanly_and_removes_the_socket` and
+`test_a_signalled_daemon_leaves_its_socket_and_the_probe_sees_through_it`, the second of which
+keeps measuring the signal path this decision deliberately did not fix.
 """
 
 from __future__ import annotations
@@ -49,6 +59,8 @@ import socket as socket_mod
 import subprocess
 import tempfile
 import time
+
+from . import protocol
 
 __all__ = [
     "LaunchError",
@@ -81,10 +93,28 @@ class LaunchError(Exception):
 
 
 def socket_ready(path: str):
-    """Readiness predicate: the daemon has created its Unix domain socket."""
+    """Readiness predicate: a connect to the daemon's Unix domain socket succeeds.
+
+    This used to be `os.path.exists(path)`, and the difference is a real defect (`ADD-7`,
+    `CLI-7`): a stale socket file left behind by a killed daemon already satisfies existence,
+    so the next launch was reported ready *before the new daemon had bound* and an immediate
+    connect was refused -- mitigated only by the next bind clearing the file, which helps on a
+    retry and not on the first attempt. `tcp_ready` below has always done a real connect; this
+    is the same test for the Unix socket, which is the fix `DEC-25` names.
+    """
 
     def ready() -> bool:
-        return os.path.exists(path)
+        if not os.path.exists(path):
+            return False
+        sock = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        try:
+            sock.settimeout(0.5)
+            sock.connect(path)
+            return True
+        except OSError:
+            return False
+        finally:
+            sock.close()
 
     return ready
 
@@ -109,10 +139,29 @@ class DaemonProcess:
     somebody else's daemon.
     """
 
-    __slots__ = ("path", "args", "process", "_stderr", "_stderr_path", "_tail")
+    __slots__ = (
+        "path",
+        "args",
+        "process",
+        "socket_path",
+        "_stderr",
+        "_stderr_path",
+        "_tail",
+    )
 
-    def __init__(self, path: str, args, process, stderr, stderr_path: str) -> None:
+    def __init__(
+        self,
+        path: str,
+        args,
+        process,
+        stderr,
+        stderr_path: str,
+        socket_path: str | None = None,
+    ) -> None:
         self.path = path
+        #: The Unix socket this daemon was started on, so `stop` can ask it to shut down
+        #: rather than only signalling it (`DEC-25`). `None` for a TCP daemon.
+        self.socket_path = socket_path
         self.args = tuple(args)
         self.process = process
         self._stderr = stderr
@@ -153,8 +202,48 @@ class DaemonProcess:
 
     # -- lifecycle --------------------------------------------------------------------
 
+    def request_shutdown(self, timeout: float = 1.0) -> bool:
+        """Ask the daemon to shut down over the protocol. True if it accepted the request.
+
+        `DEC-25`: the daemon has always handled `Shutdown` -- closing its sessions and removing
+        its socket -- and nothing sent it, so this addon's Stop button was the one path the
+        daemon does **not** handle. A signalled daemon leaves its socket file behind; one that
+        shuts down this way removes it.
+
+        Best effort by design: a wedged daemon is still killed by `stop` below, which is why
+        this reports rather than raises. Imported lazily so `daemon` does not depend on
+        `client` at module scope.
+        """
+        if self.socket_path is None or self.process.poll() is not None:
+            return False
+        try:
+            from .client import DaemonClient
+
+            c = DaemonClient(socket_path=self.socket_path)
+            try:
+                c.connect()
+                # `call`, not `request`: it waits for the daemon's "Ok", so a refusal is seen
+                # here rather than discovered as a timeout in `stop`.
+                accepted = c.call(protocol.Commands.shutdown(), timeout=timeout) == "Ok"
+            finally:
+                c.close()
+            return accepted
+        except Exception:
+            # Any failure here means we fall through to the signal, which is the old
+            # behaviour: never let a stop attempt leave a daemon running.
+            return False
+
     def stop(self) -> int | None:
-        """Terminate the daemon, kill it if it will not go, and return its exit code."""
+        """Shut the daemon down, kill it if it will not go, and return its exit code.
+
+        Order matters (`DEC-25`): the protocol request first, so the daemon cleans up and
+        removes its socket, and only then the signal it does not handle.
+        """
+        if self.process.poll() is None and self.request_shutdown():
+            try:
+                self.process.wait(timeout=_STOP_GRACE)
+            except subprocess.TimeoutExpired:
+                pass
         if self.process.poll() is None:
             self.process.terminate()
             try:
@@ -219,7 +308,9 @@ def launch(
         stderr.close()
         os.unlink(stderr.name)
         raise LaunchError(f"{path} would not start ({exc.strerror or exc})") from exc
-    daemon = DaemonProcess(path, command[1:], process, stderr, stderr.name)
+    daemon = DaemonProcess(
+        path, command[1:], process, stderr, stderr.name, socket_path=socket_path
+    )
 
     deadline = time.monotonic() + timeout
     while True:

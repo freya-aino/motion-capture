@@ -301,11 +301,38 @@ The benchmark's report, including the budget verdict, is a pure function of the 
 
 **It cannot pass, and does not pretend to.** Four inputs are missing and none of them is this crate's to supply: no model tiers to compare (`BURN-5`, `VIS-7` — there is no Live student and no Transfer teacher), no trained policy, so there is no Live trajectory to take a tracking error or a contact slide over, no GPU figure (`DEC-11`, and no machine labelled as the reference one), and no recorded baseline gap. So the verdict is **undecided** — the same rule `bench` already follows: a missing figure is reported as *not measured*, never as zero, and a pass needs every metric measured *and* nothing breached. A definite breach (a widened gap, an exceeded cap) outranks the missing inputs and reads *fail*, with the missing ones still listed beside it. That `Pass` is unreachable while anything is absent is asserted twice over: on injected evidence that is complete, where dropping any single input turns the pass into *undecided*, and on what this workspace can actually produce, where it is *undecided* and the three metrics are all unmeasured.
 
+## Stopping a daemon (`CLI-7`, [DEC-25](../../docs/adr/dec-25-daemon-shutdown.md))
+
+`mocap shutdown [--socket <path>]` connects and sends the protocol's `Shutdown`, which `serve`
+has always handled -- closing its sessions and removing its socket file -- and which nothing sent
+until now. It is the same `--socket` selector every other attaching subcommand takes.
+
+**This row used to record the item as blocked on a dependency, and the premise was wrong.** It
+said signal handling needs `libc`/`signal-hook`, "which the no-new-dependencies rule this
+workspace has worked under forbids -- so this is an owner decision, not a coding task". That rule
+was written down nowhere, while ten external crates sat in `[workspace.dependencies]`;
+[DEC-23](../../docs/adr/dec-23-dependency-policy.md) recorded the policy as open, and
+[DEC-25](../../docs/adr/dec-25-daemon-shutdown.md) then chose the protocol route anyway. So the
+item needed no dependency and never needed permission.
+
+**Signals are still unhandled, deliberately.** SIGTERM from a shell, a service manager or a crash
+kills the daemon without cleanup and leaves its socket file behind. What that cost was not the
+stale file but the addon's readiness check: `socket_ready` was *the file exists*, which a stale
+file satisfies, so the next launch was reported ready before the new daemon had bound and an
+immediate connect was refused. That check is now a real connect, as `tcp_ready` always was for
+TCP, and the addon's *Stop daemon* sends `Shutdown` before falling back to the signal -- without
+which this decision would have improved the CLI and left the button people actually press
+unchanged.
+
+Asserted by `the_shutdown_subcommand_stops_a_daemon_and_removes_its_socket` and
+`stopping_a_daemon_that_is_not_there_reports_reachability_not_absence` here, and by two tests in
+`addons/blender/tests/test_daemon_launch.py` -- one for the clean stop, one that keeps measuring
+the signal path this decision did not fix.
+
 ## Missing work
 
 Ordering, dependencies and gates: [integration plan](../../docs/integration-plan.md).
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `CLI-7` | **A daemon cannot be stopped cleanly from outside the protocol — and the stale socket it leaves is worse than it looks.** `ADD-7` measured the consequence: the addon's readiness check is *the socket file exists*, which a stale file already satisfies, so after a SIGTERM stop **the next launch is reported ready before the new daemon has bound** and an immediate connect is refused. The mitigation (the next bind clears a stale socket) holds only on a retry. A connect probe for Unix sockets — which the addon already does for TCP via `tcp_ready` — is the fix on that side, independently of the signal question. `serve` handles the protocol's `Shutdown` (closing sessions and removing the socket) but **no subcommand sends it**, and Ctrl-C/SIGTERM are not handled, so a signalled daemon leaves its socket file behind. That matters because the Blender addon's *Stop daemon* is exactly `SIGTERM` then `SIGKILL` (`addons/blender/mocap_blender/daemon.py`), i.e. the addon's only stop path is the unhandled one — mitigated solely by the next bind clearing a stale socket. Found by `CLI-5`. | Either a subcommand that sends `Shutdown` (`mocap serve --stop`, or a `shutdown` command), or signal handling so SIGTERM runs the same cleanup. **Signal handling needs a dependency** (`libc`/`signal-hook`), which the no-new-dependencies rule this workspace has worked under forbids — so this is an owner decision, not a coding task. | a dependency go-ahead (`libc` or `signal-hook`) | P3 |
 | `CLI-2` | **`bench` reading a real probe.** The GPU and VRAM figures are *not measured*, which correctly makes the Live verdict *undecided*. | With `DMN-1`'s probe present, the figures are measured and the verdict becomes decidable; the rule that a missing figure means *undecided* rather than a pass does not change. | `DMN-1`, GPU, DEC-11 | P3/P4 |

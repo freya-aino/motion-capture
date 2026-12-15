@@ -1,6 +1,6 @@
 # mocap-daemon
 
-Status: implemented (CPU reference pipeline) · Owner: freya · Last revised: 2026-12-08
+Status: implemented (CPU reference pipeline) · Owner: freya · Last revised: 2026-12-15
 
 One Rust process owning GPU contexts, models and simulation, serving a local socket (Unix domain socket / named pipe, TCP loopback option).
 
@@ -148,7 +148,7 @@ are what landed; no implementation has ever read a GPU. The 20 % GPU and VRAM ca
 never been measured against hardware — on this machine the Vulkan *loader* is missing
 (`libvulkan.so.1`, though the Intel ICD manifest, the Mesa driver libraries and
 `/dev/dri/renderD128` are all present), so `mocap-nn`'s smoke check enumerates zero adapters and
-there is nothing for a real probe to read. The reference machine is still unconfirmed (`DEC-11`,
+there is nothing for a real probe to read. No reference machine is confirmed, and that is now a ruling rather than an omission ([DEC-11](../../docs/adr/dec-11-reference-machine.md),
 [integration plan](../../docs/integration-plan.md): leave it unconfirmed and keep the verdict
 undecided; [modes](../../docs/modes.md) carries it as a proposal), so the caps do not even have a
 denominator. The Live verdict
@@ -178,6 +178,15 @@ Transfer jobs deliver to Blender (baked animation priors via the addon). Live se
 
 ### What this does not establish
 **No engine has ever consumed this feed.** No engine has been chosen, there is no engine-side plugin, and nothing outside this repository has read either the stream or a recorded clip. "Engine-ready" describes the *shape* of the output — fixed rate, timestamps, deform bones only, ARKit-52 weights, glTF the Blender import test accepts — not a verified integration. The clip's consumer evidence is Blender's importer ([mocap-io](../mocap-io/SPEC.md)), which is not a game engine. Separately, a Live **verdict** remains **undecided** for want of a GPU figure and a confirmed reference machine; this item does not change that.
+
+## The process model (`DMN-3`)
+
+One process, threads plus bounded channels, no async runtime:
+[DEC-9](../../docs/adr/dec-09-process-model-and-runtime.md) carries the decision, the rejected
+alternatives and the one condition that would reopen it. This section exists because the
+implementation had already chosen and the specs went on asking — the daemon shipped with threads
+and bounded channels while [architecture](../../docs/architecture.md) still listed both halves as
+open questions.
 
 ## What a session's stages are
 `DaemonConfig::stages` defaults to `pipeline::default_stages`, and that factory builds the
@@ -416,14 +425,16 @@ step 1 — the IK re-apply **with its contact locks** — for a source at or bel
 step **off**, so every shipped factory, every session and every byte of the `s = 0` path is where
 it was.
 
-**Off by default pending `DEC-11`, not because the step is bad.** Every measurement says the
+**Off by default by [DEC-11](../../docs/adr/dec-11-reference-machine.md), not because the step is bad.** Every measurement says the
 opposite: 4.52 ms p50 against a 33.3 ms budget, 35.7 mm of skate taken to 4.0 mm on a moving
 subject, back-pressure indistinguishable from the step's absence at the source's own rate, and
 `DMN-17`'s guard in front of the one fixture where the solve diverges. What is not settled is the
 *machine*: those figures were taken in release on this development box, and
-[`DEC-11`](../../docs/open-questions.md) is the open question that names the reference machine a
-Live verdict is owed. A verdict is a claim about a machine, so the default is the owner's to
-move and this crate does not move it.
+[DEC-11](../../docs/adr/dec-11-reference-machine.md) has ruled that **no reference machine is
+confirmed** and that a Live verdict stays *undecided* rather than drifting. A verdict is a claim
+about a machine, so with no machine named the default stays off — that is now a consequence of a
+taken decision rather than a question waiting on one, and it moves only if DEC-11 is **superseded**
+by a record naming a machine.
 
 **The 60 Hz p95 overrun is the stated limit.** The step's p95 on the hopping fixture —
 the cost case, where a contact re-plants after a hop and the solve is not already at its answer —
@@ -453,13 +464,13 @@ switch, in both modes. **Honouring it with a report was rejected**
 — a note does not give the dropped frames back, and `CLI-8` reserves reporting for a bound it only
 *records*, which here is the 60 Hz p95 itself, stated in this section. **Dropping the step
 silently was rejected too**, as `CLI-10`'s failure mode: an option that reads as applied and is
-not. The refusal is also the reversible direction — raise the constant when `DEC-11` has a machine
+not. The refusal is also the reversible direction — raise the constant if a record ever supersedes `DEC-11` with a machine
 whose p95 fits; shipping the overrun cannot be taken back by a later measurement.
 
 **30 Hz is the rate the step was measured at, which is a weaker claim than the rate the arithmetic
 allows, and the bound is deliberately the weaker one.** Divide 18.0 ms into a budget and 55.6 Hz
 comes out; the bound is not there. That p95 is one percentile of one fixture on one machine, so a
-bound sitting on it would have no margin and would move with the machine — `DEC-11`'s question,
+bound sitting on it would have no margin and would move with the machine — `DEC-11`'s subject,
 not an arithmetic one — and 30 Hz is the only rate at which the step has been run end to end
 (30 in, 30 out, 0 dropped, 59 engine samples), which is also what capture delivers and what every
 fixture in this crate is timestamped at. A bound above 30 Hz would be extrapolation presented as a
@@ -1148,15 +1159,19 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
-| `DMN-15` | **Whether Live takes the IK re-apply *by default*, which is a claim about a machine.** The step itself has landed as an option — `session_post_options_with` carries it at or below `MAX_REAPPLY_IK_SOURCE_HZ` (30 Hz), a faster source is refused by name, the bitwise and causality assertions hold on the step-on path too, and the 60 Hz **18.0 ms p95** against a 16.667 ms budget is recorded as the stated limit (*The IK re-apply is available per session* above). What is **not** decided is the default, and it cannot be decided here: every figure holding it off — 4.52 ms p50, 35.7 mm → 4.0 mm of skate, back-pressure unchanged at 30 Hz — was measured in release on this development box, and the GPU side of the same budget is still *unmeasured*. | `DEC-11` names the reference machine, the figures are re-measured there, and `session_post_options` either turns the step on by default for a 30 Hz source or records the machine's own reason not to. | `DEC-11` | P3 |
-| `DMN-3` | **The process model and runtime decided.** One process versus separate extraction and mapper processes, and threads versus an async runtime, are both still open while the implementation has already chosen. | Recorded as decided (recommendation: one process, threads plus bounded channels, matching what landed), with the condition that would reopen it — the shared GPU submission queue. | DEC-9 | P3 |
-| — | **Remote daemon support** and its security implications. | Out of scope until asked for; non-loopback addresses stay refused. | decision | P4 |
+| `DMN-15` | **Whether Live takes the IK re-apply *by default*, which is a claim about a machine — and [DEC-11](../../docs/adr/dec-11-reference-machine.md) has now answered it as far as it can be answered.** The step itself has landed as an option — `session_post_options_with` carries it at or below `MAX_REAPPLY_IK_SOURCE_HZ` (30 Hz), a faster source is refused by name, the bitwise and causality assertions hold on the step-on path too, and the 60 Hz **18.0 ms p95** against a 16.667 ms budget is recorded as the stated limit (*The IK re-apply is available per session* above). What is **not** decided is the default, and it cannot be decided here: every figure holding it off — 4.52 ms p50, 35.7 mm → 4.0 mm of skate, back-pressure unchanged at 30 Hz — was measured in release on this development box, and the GPU side of the same budget is still *unmeasured*. **Settled as far as this workspace can settle it**: DEC-11 ruled that no reference machine is confirmed and that a Live verdict stays *undecided*, so the step stays an **option, off by default**, and that is now a consequence of a taken decision rather than a pending question. This row reopens only if DEC-11 is **superseded** by a record naming a machine, at which point every figure here is re-measured there and `session_post_options` either turns the step on by default for a 30 Hz source or records that machine's own reason not to. | [DEC-11](../../docs/adr/dec-11-reference-machine.md), superseded | P4 |
+| — | **Remote daemon support** and its security implications. | Out of scope; non-loopback addresses stay refused, and [`DEC-36`](../../docs/adr/dec-36-remote-daemon.md) records it as a decision rather than a deferral — following [vision](../../docs/vision.md)'s non-goal, "Cloud service or multi-user product; this is a local, personal toolchain". The protocol staying unauthenticated is sound **because of** that ruling; any future remote support is a security design task first. | [`DEC-36`](../../docs/adr/dec-36-remote-daemon.md) | P4 |
 
 ## Open questions
 - ~~`protocol::Style` names a camera and describes none~~ — answered: the geometry is on the
   message (`CORE-6`) and this daemon prefers it (`DMN-14`, *The geometry on the message wins*). A
   client whose camera is not a capture camera can ask for staging; the shipped addon still does
   not (`ADD-2`, `DMN-6`).
-- Single process vs separate extraction and mapper processes.
-- Async runtime (tokio) vs threads and channels.
-- Remote daemon support and its security implications.
+- ~~Single process vs separate extraction and mapper processes~~ and ~~async runtime (tokio) vs
+  threads and channels~~ — **both decided** ([DEC-9](../../docs/adr/dec-09-process-model-and-runtime.md),
+  `DMN-3`): one process, threads plus bounded channels, no async runtime, which is what landed.
+  The split stays *available* — the Perception Stream allows it
+  ([DEC-22](../../docs/adr/dec-22-extraction-mapper-separation.md)) — it is the **default** that is
+  decided. Reopened only by the shared GPU submission queue, which is a measurement nothing here
+  can take.
+- Remote daemon support and its security implications — **settled** by [`DEC-36`](../../docs/adr/dec-36-remote-daemon.md): out of scope, non-loopback refused.

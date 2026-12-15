@@ -167,6 +167,16 @@ enum Command {
         #[arg(long)]
         tcp: Option<SocketAddr>,
     },
+    /// Stop a running daemon by sending the protocol's `Shutdown`.
+    ///
+    /// `CLI-7`/`DEC-25`: `serve` has always handled `Shutdown` -- closing the sessions and
+    /// removing the socket -- and nothing sent it, so the addon's only stop path was SIGTERM,
+    /// which is unhandled. This is the route that needs no dependency.
+    Shutdown {
+        /// Daemon socket to stop; defaults to the per-user socket.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Record a session to a Take file.
     Record {
         /// Destination Take file.
@@ -350,6 +360,7 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             &out,
         )?),
         Command::Serve { socket, tcp } => Ok(serve::serve(&serve::ServeOptions { socket, tcp })?),
+        Command::Shutdown { socket } => Ok(serve::shutdown(socket.as_deref())?),
         Command::Record {
             out,
             socket,
@@ -1055,6 +1066,26 @@ mod tests {
         match cli.command {
             Command::Serve { socket, tcp } => assert_eq!((socket, tcp), (None, None)),
             _ => panic!("expected serve"),
+        }
+    }
+
+    /// `CLI-7`/`DEC-25`: the one subcommand that can stop a daemon without a signal. It takes
+    /// the same `--socket` selector every other attaching subcommand takes, so a non-default
+    /// daemon is reachable.
+    #[test]
+    fn shutdown_defaults_to_the_per_user_socket_and_accepts_another() {
+        let cli = Cli::try_parse_from(["mocap", "shutdown"]).expect("parse");
+        match cli.command {
+            Command::Shutdown { socket } => assert_eq!(socket, None),
+            _ => panic!("expected shutdown"),
+        }
+        let cli = Cli::try_parse_from(["mocap", "shutdown", "--socket", "/run/mocap.sock"])
+            .expect("parse");
+        match cli.command {
+            Command::Shutdown { socket } => {
+                assert_eq!(socket, Some(PathBuf::from("/run/mocap.sock")));
+            }
+            _ => panic!("expected shutdown"),
         }
     }
 
