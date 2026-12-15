@@ -1950,7 +1950,16 @@ mod tests {
         for name in ["pelvis", "shin_l", "shin_r"] {
             assert!(flags[slot(name)], "{name} should be planted");
         }
-        for name in ["foot_l", "foot_r", "toe_l", "toe_r", "hand_l", "hand_r"] {
+        for name in [
+            "foot_l",
+            "foot_r",
+            "toe_l",
+            "toe_r",
+            "middle_3_l",
+            "middle_3_r",
+            "thigh_l",
+            "thigh_r",
+        ] {
             assert!(!flags[slot(name)], "{name} should not be planted");
         }
         // The reading `RL-9` exists for.
@@ -2026,46 +2035,39 @@ mod tests {
         assert!(mocap_physics::grounding::ground_offset(&body, clip.pose(0), 0.0) < 1e-6);
     }
 
-    /// Why a **crawl** is still not a clip here, and the reason `RL-12` stays open with a
-    /// different blocker: not the generator any more, and not the observation's *layout*
-    /// either, but the two links that layout picked.
+    /// Where a **crawl** actually rests, and the contact slots `RL-12` corrected so it can say
+    /// so ([DEC-12](../../../docs/adr/dec-12-contact-slots.md)).
     ///
-    /// This test replaces `a_crawl_is_blocked_by_this_generator_and_no_longer_by_the_layout`,
-    /// whose figures — 0.1080 m of penetration, the toe boxes 0.0657 m under the floor, the
-    /// hands 0.0348 m — were measured on a crawl **nobody had placed**: a hand-posed fold of
-    /// the hips, knees and shoulders with the root pitched over. They were a statement about
-    /// that fixture, and they said the generator was what a crawl needed. Placing the four
-    /// contacts falsifies it. [`fixtures::crawl_placed`] hands
-    /// [`mocap_rig::solver::WholeBody`] four strict contact tasks — both hand heads and both
-    /// shin heads — and it reaches all four to 1.7e-7 m in five iterations, from the old
-    /// fixture as its seed, with no joint outside its hard limits and **nothing** through the
-    /// floor. Four-target whole-body IK was never missing; `mocap-rig` has had it all along.
+    /// The generator was never the blocker. [`mocap_rig::solver::WholeBody`] takes four
+    /// simultaneous strict contacts — both hand heads and both shin heads — and reaches all four
+    /// to 1.7e-7 m in five iterations, from the old fixture as its seed, with no joint outside
+    /// its hard limits and **nothing** through the floor.
     ///
-    /// What a crawl cannot do is **say** what it is standing on, and that is geometry rather
+    /// What a crawl could not do was **say** what it was resting on, and that is geometry rather
     /// than arithmetic. A capsule's contact spheres sit at its bone's head and its tail, so:
     ///
     /// * the sphere a kneeling leg rests on is the **thigh's distal** one, centred on the knee
-    ///   joint with a radius of 0.09039 m against the shin's 0.05640 m. Resting the leg
-    ///   therefore leaves the shin's head — `CONTACT_BONES`' only knee slot — **0.03399 m**
-    ///   above the floor: 34 times [`PLANTED_TOLERANCE`] and 0.00399 m outside
-    ///   `CONTACT_ENTER_HEIGHT`, the band the workspace calls contact. Pulling the knee down
-    ///   until the shin's head enters that band puts the thigh capsule 0.00399 m **inside** the
-    ///   floor. There is no knee height at which both hold.
+    ///   joint with a radius of 0.09039 m against the shin's 0.05640 m. Resting the leg leaves
+    ///   the shin's head **0.03399 m** above the floor: 34 times [`PLANTED_TOLERANCE`] and
+    ///   0.00399 m outside `CONTACT_ENTER_HEIGHT`, and pulling the knee down until the shin's
+    ///   head enters that band puts the thigh capsule 0.00399 m **inside** the floor. There is
+    ///   no knee height at which both hold — so the knee needed a slot of its own.
     /// * a hand is a palm capsule with fifteen simulated finger links below it, and resting the
-    ///   assembly rests it on a fingertip: the palm — `hand_l`, the slot — is then **0.0801 m**
-    ///   up. Bringing the palm into the band puts the fingers 0.0506 m inside the floor.
+    ///   assembly rests it on a fingertip: the palm is then **0.0801 m** up.
     ///
-    /// So [`planted_on_floor`] on a legal crawl answers **all clear**, at the millimetre and at
-    /// the contact band alike, and [`crate::obs::support`] reads all clear as
-    /// [`Support::Flight`](crate::obs::Support::Flight): a body resting on four limbs,
-    /// described as airborne. That is exactly the defect `RL-9` exists to prevent, and it is
-    /// why a tenth generator would be worse than none — every clip here states a contact set
-    /// for every frame, and a crawl's would be a lie or a flight phase.
+    /// **The correction is asymmetric, and that is this test's main finding.** The decision's
+    /// recommendation was to move `shin_l`/`shin_r` to the thighs. Measured here, that would have
+    /// been wrong: a **sit plants the shins**, along their length, with no knee bend at all
+    /// (`a_sit_rests_on_its_pelvis_and_shins_rather_than_on_nothing`), so the shin slot was never
+    /// the misplaced one — it belongs to another skill. The thighs are therefore **added** and the
+    /// shins kept, while the palm slot, which no clip plants at all, **moved** to the fingertip.
+    /// Nine slots became eleven and [`crate::obs::OBS_SCHEMA`] went 2 → 3.
     ///
-    /// The half `RL-9` did land is asserted at the end: the contact *set* a crawl needs is
-    /// expressible and reads as grounded. It is the two bone names in it that are wrong.
+    /// Asserted at the end: with those slots a legal crawl states its contacts at **both**
+    /// tolerances and reads as [`Support::Grounded`](crate::obs::Support::Grounded), and the two
+    /// shin slots stay clear in it — the two skills do not collide on one slot.
     #[test]
-    fn a_crawl_is_placeable_and_blocked_by_the_contact_layout() {
+    fn a_crawl_states_its_contacts_on_the_slots_rl_12_corrected() {
         let body = Body::canonical();
         let r_thigh = fixtures::capsule_radius(&body, "thigh_l");
         let r_shin = fixtures::capsule_radius(&body, "shin_l");
@@ -2156,25 +2158,34 @@ mod tests {
             "the fingers are {fingers} m off the floor"
         );
 
-        // So nothing can be stated, at either tolerance, and all clear is a flight phase.
-        for tolerance in [PLANTED_TOLERANCE, band] {
-            let flags = planted_on_floor(&body, &pose, tolerance);
-            assert_eq!(flags, [false; crate::obs::CONTACTS], "at {tolerance} m");
-            assert_eq!(crate::obs::support(&flags), crate::obs::Support::Flight);
-        }
-
-        // The half `RL-9` did land: the set is expressible, and it reads as grounded.
+        // And now it states itself. The same pose, measured through the corrected slots, is a
+        // crawl at the millimetre and at the contact band alike -- not a flight phase.
         let slot = |name: &str| {
             crate::obs::CONTACT_BONES
                 .iter()
                 .position(|b| *b == name)
                 .expect("a contact slot")
         };
-        let mut flags = [false; crate::obs::CONTACTS];
-        for name in ["hand_l", "hand_r", "shin_l", "shin_r"] {
-            flags[slot(name)] = true;
+        let mut want = [false; crate::obs::CONTACTS];
+        for name in ["middle_3_l", "middle_3_r", "thigh_l", "thigh_r"] {
+            want[slot(name)] = true;
         }
-        assert_eq!(crate::obs::support(&flags), crate::obs::Support::Grounded);
+        for tolerance in [PLANTED_TOLERANCE, band] {
+            let flags = planted_on_floor(&body, &pose, tolerance);
+            assert_eq!(flags, want, "at {tolerance} m");
+            assert_eq!(crate::obs::support(&flags), crate::obs::Support::Grounded);
+            assert_eq!(&flags[..crate::obs::FOOT_CONTACTS], &[false; 4]);
+        }
+
+        // The two skills do not collide on one slot: a crawl's knees are bent, so the shin heads
+        // a *sit* rests on stay clear here by the same 0.03399 m measured above.
+        let flags = planted_on_floor(&body, &pose, band);
+        for name in ["shin_l", "shin_r", "pelvis"] {
+            assert!(
+                !flags[slot(name)],
+                "{name} should not be planted in a crawl"
+            );
+        }
     }
 
     /// The raw sit pose at any flexion, clamp included but without the clamp on the

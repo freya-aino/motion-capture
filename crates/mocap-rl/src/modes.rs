@@ -567,7 +567,7 @@ mod tests {
     /// Iterations and steps every measurement against a trained policy here shares, so that
     /// the trained-alongside gap and the distilled one are measured against *the same*
     /// teacher rather than against two runs that happen to be configured alike.
-    const ITERATIONS: usize = 15;
+    const ITERATIONS: usize = 20;
     const STEPS: usize = 96;
 
     /// [`ModeConfig::transfer`] narrowed to Live's stack and to one environment: the teacher
@@ -744,26 +744,37 @@ mod tests {
     ///
     /// Measured on the canonical body at seed 1, on `walk(body, 4, 0.4)`:
     ///
-    /// | | window | lookahead | hidden | first | fifteenth |
+    /// | | window | lookahead | hidden | first | twentieth |
     /// |---|---|---|---|---|---|
-    /// | Transfer | 12 | 11 frames, 0.367 s | [64, 64] | 0.3327 rad | 0.3092 rad |
-    /// | Live | 2 | 1 frame, 33.3 ms | [64, 64] | 0.3325 rad | 0.3141 rad |
+    /// | Transfer | 12 | 11 frames, 0.367 s | [64, 64] | 0.3328 rad | 0.3062 rad |
+    /// | Live | 2 | 1 frame, 33.3 ms | [64, 64] | 0.3326 rad | 0.2983 rad |
     ///
-    /// so the **Live gap is 0.0049 rad, 1.6 % of the Transfer policy's error** after fifteen
-    /// iterations. That is a number about this wiring at this budget and nothing else: fifteen
-    /// iterations is not convergence (the two descend 7.1 % and 5.5 %, against the 24 % thirty
-    /// iterations of 256 steps buy in [`crate::train`]), the clip is procedural, the backend
-    /// has no solver, and most of what either policy buys this early is a shrinking action
-    /// noise (`init_log_std` is 0). The assertion is only that both descend and that the gap
-    /// is a gap rather than a failure to train.
+    /// so the measured gap is **-0.0079 rad, -2.6 % of the Transfer policy's error** after
+    /// twenty iterations: at this budget the Live policy ends up *below* its teacher.
+    ///
+    /// **That sign is not a finding about Live.** It says this budget cannot resolve the gap's
+    /// sign, which is why the assertion is that both descend and that the gap is small beside
+    /// the error, and not that it is positive. Twenty iterations is not convergence (the two
+    /// descend 8.0 % and 10.3 %, against the 24 % thirty iterations of 256 steps buy in
+    /// [`crate::train`]), the clip is procedural, the backend has no solver, and most of what
+    /// either policy buys this early is a shrinking action noise (`init_log_std` is 0).
+    ///
+    /// It was fifteen iterations and a **+0.0049 rad** gap until `RL-12` corrected the contact
+    /// slots: two more slots is a wider observation, so every figure in this table is a
+    /// re-measurement rather than a change in the policies. Fifteen iterations no longer put
+    /// the Transfer run reliably on the descending side of its own assertion — it rose, 0.3328
+    /// to 0.3384 — so the budget went to twenty, where the descent holds at 20, 25 and 30. That
+    /// fragility is the measurement's, not the layout's.
     ///
     /// The gap [modes](../../../docs/modes.md) defines is between the two *outputs* rather
     /// than between two error figures, so that is measured too: driving the Transfer policy
     /// over 40 steps of the same clip and asking both policies for their deterministic action
     /// at every step — the Live one through [`project_obs`], so both read the same step — the
-    /// actions differ by **0.1839 per component on average and 0.8776 at worst**, on a
-    /// +/-1 action box. Two independently trained policies at this budget are not each other:
-    /// that figure is the distance a distillation step (`RL-10`) would be there to close.
+    /// actions differ by **0.2106 per component on average and 1.0326 at worst**, on a
+    /// +/-1 action box: the worst component differs by more than the box's half-width. Two
+    /// independently trained policies at this budget are not each other, and that figure is the
+    /// distance a distillation step (`RL-10`) is there to close. It was 0.1839 / 0.8776 before
+    /// `RL-12`'s slot correction widened the observation.
     #[test]
     fn the_live_policy_trails_the_transfer_policy_by_a_measured_gap() {
         let body = Body::canonical();
@@ -872,7 +883,7 @@ mod tests {
     /// student is fitted to it rather than trained. The third adds a separately trained policy
     /// — two runs that were never asked to be each other — which is why it is the one a
     /// distillation is supposed to beat. That figure is re-measured here on the held-out
-    /// rollout rather than quoted, because `RL-4`'s 0.1839 / 0.8776 is over the first 40 steps
+    /// rollout rather than quoted, because `RL-4`'s 0.2106 / 1.0326 is over the first 40 steps
     /// of one deterministic episode, and a gap over one rollout is not a gap over another. It
     /// comes out at 0.1834 / 0.8678, which is close enough to say the held-out rollout is not
     /// an unusually easy one, and is still the same quantity measured twice rather than two

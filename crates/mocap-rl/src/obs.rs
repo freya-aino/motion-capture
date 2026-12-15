@@ -22,9 +22,17 @@
 //! The `latent` block is a reserved slot, and today it carries
 //! [`mocap_style::StyleParams::latent`] or zeros. `mocap-nn`'s VQVAE motion prior now exists
 //! and [`crate::prior::MotionPrior::latent`] produces exactly this slot's width, so filling it
-//! with the prior's latent instead of the style's is a decision nobody has made — and, because
-//! the slot is already here, would not be a layout change either. What the prior is used for
+//! with the prior's latent instead of the style's is a decision — `DEC-32` — and, because
+//! the slot is already here, not a layout change either. What the prior is used for
 //! so far is the reward's plausibility term ([`crate::prior`]).
+//!
+//! **`DEC-32` takes it as a policy input and names the condition for wiring it.** "Instead of"
+//! is the operative phrase: the two latents are the same 32 values, so the prior's displaces the
+//! style's, and style conditioning then reaches the policy through `style_s` alone. That is the
+//! price of keeping `OBS_SCHEMA` at 3; carrying both would cost schema 4 and every checkpoint.
+//! It is **not wired yet**, because a prior trained on `clips`' analytic trajectories has learned
+//! the generator rather than human motion -- filling the slot with that would be worse than the
+//! zeros it replaces, which are at least honest.
 
 use mocap_core::math::{Quat, Vec3, sub};
 use mocap_core::pose::Pose;
@@ -36,7 +44,7 @@ use mocap_style::{LATENT_DIMS, StyleParams};
 pub const ROOT: usize = 11;
 
 /// Width of the `contacts` block: one flag per link in [`contact_links`].
-pub const CONTACTS: usize = 9;
+pub const CONTACTS: usize = 11;
 
 /// How many of [`CONTACT_BONES`]' slots are feet, and they are the **first** ones.
 ///
@@ -52,10 +60,12 @@ pub const FOOT_CONTACTS: usize = 4;
 /// without its width changing — a reordering of [`CONTACT_BONES`], a block that starts
 /// carrying something else — which is the case the widths in a checkpoint header cannot see.
 ///
-/// `1` was the four-slot contact block (feet and toes only); `2` is the nine-slot block below.
+/// `1` was the four-slot contact block (feet and toes only); `2` was the nine-slot block
+/// `RL-9` widened it to; `3` is the eleven-slot block below, which `RL-12` corrected
+/// ([DEC-12](../../../docs/adr/dec-12-contact-slots.md)).
 ///
 /// [`ACTION_SCHEMA`]: mocap_physics::ACTION_SCHEMA
-pub const OBS_SCHEMA: u32 = 2;
+pub const OBS_SCHEMA: u32 = 3;
 
 /// Width of one intent frame per joint: a target quaternion.
 pub const INTENT_PER_JOINT: usize = 4;
@@ -67,38 +77,55 @@ pub const INTENT_ROOT: usize = 3;
 ///
 /// The first [`FOOT_CONTACTS`] are the feet and the toes — the contacts balance and foot-skate
 /// depend on — in the order and at the indices they have always had. The rest are what `RL-9`
-/// added: the bones the curriculum's remaining ground-contact skills actually plant. A sit
-/// rests on the **pelvis**; a crawl rests on the **hands and the knees**, and the knee is not a
-/// bone on this rig — it is the head of the shin, so the link a kneeling body plants was taken
-/// to be `shin_l` / `shin_r`.
+/// added and `RL-12` corrected: the bones the curriculum's remaining ground-contact skills
+/// actually plant. A sit rests on the **pelvis and the two shins** (the long-sit: straight legs
+/// lying along the floor). A crawl rests on its **hands and knees**, and neither of those was
+/// the link this block first named.
 ///
-/// **Two of these nine are the wrong link, measured** (`RL-12`). The knee is the shin's head as
-/// a *joint*, but a capsule's contact spheres sit at its bone's head and tail, so the sphere a
-/// kneeling leg rests on is the **thigh's** distal one — centred on that same joint, radius
-/// 0.09039 m against the shin's 0.05640 m. A crawl that rests its legs on the floor therefore
-/// leaves `shin_l` **0.0340 m** up: 0.0040 m outside [`mocap_core::pose::CONTACT_ENTER_HEIGHT`],
-/// so the slot cannot even be set by the band. `hand_l` / `hand_r` fail the same way for a
-/// different reason: a hand is a palm capsule with fifteen simulated finger links below it, and
-/// a resting hand rests on a fingertip with the palm **0.0801 m** up. The consequence is in
-/// `mocap_rl::clips`: a legal crawl pose measures as *nothing planted*, which [`support`] reads
-/// as [`Support::Flight`] — the defect `RL-9` exists to prevent, one layer down. Fixing it is a
-/// change of slot, not of width, and still bumps [`OBS_SCHEMA`], so it is `RL-12`'s to decide
-/// rather than a correction to make in passing.
+/// **`RL-12` measured where a crawl actually rests, and the correction was asymmetric**
+/// ([DEC-12](../../../docs/adr/dec-12-contact-slots.md)). A capsule's contact spheres sit at
+/// its bone's head *and* tail, so:
+///
+/// * the sphere a kneeling leg rests on is the **thigh's distal** one — centred on the knee
+///   joint, radius 0.09039 m against the shin's 0.05640 m — which leaves the shin's head
+///   0.03399 m up, 0.00399 m outside [`mocap_core::pose::CONTACT_ENTER_HEIGHT`]. There is no
+///   knee height at which both the shin's head and the thigh capsule are legal. So the knee
+///   needed `thigh_l`/`thigh_r`, and they are **added** rather than substituted: the decision's
+///   own recommendation was to move `shin_l`/`shin_r`, and that was measured wrong here, because
+///   a **sit plants the shins** — at 0.039 mm, along their length, with no knee bend at all.
+///   The shin slot was never the misplaced one; it belongs to a different skill.
+/// * a hand is a palm capsule with fifteen simulated finger links below it, and a resting hand
+///   rests on a fingertip, leaving the palm 0.0801 m up. No clip plants `hand_l`/`hand_r` — a
+///   sit asserts they are clear and nothing else reaches for them — so that slot *was* simply
+///   the wrong link, and it **moved** to `middle_3_l`/`middle_3_r`, the link the assembly rests
+///   on.
+///
+/// Together those bumped [`OBS_SCHEMA`] 2 → 3 and the block from nine slots to eleven. The
+/// widening was free: there is no corpus and no trained policy, so there was no checkpoint to
+/// invalidate, which is the whole timing argument for taking the decision when it was taken.
 ///
 /// **Why that set and not a larger one.** Every slot here is a value in every observation of
-/// every step, and adding one invalidates every checkpoint ([`OBS_SCHEMA`]), so a slot that
-/// nothing ever plants costs the whole corpus of trained policies to buy a constant zero. The
-/// curriculum names three ground-contact skills — sit, crouch, crawl — and between them they
-/// plant exactly these nine links: the two feet and two toes (crouch, and every gait), the
-/// pelvis (sit) and the hands and shins (crawl — the four the paragraph above corrects to the
-/// thigh and the palm's assembly, which is a change of slot and not of width). The obvious
-/// further candidates are
-/// deliberately out: a forearm (an elbow-propped crawl), the chest or the upper back (lying
-/// down, a roll, a fall recovery) and the head belong to skills the curriculum does not name
-/// and no clip here produces, and the next skill that needs one pays the same invalidation
-/// again rather than this one paying it in advance for a guess.
+/// every step, so a slot that nothing ever plants costs the whole corpus of trained policies to
+/// buy a constant zero. The curriculum names three ground-contact skills — sit, crouch, crawl —
+/// and between them they plant exactly these eleven links: the two feet and two toes (crouch,
+/// and every gait), the pelvis and the two shins (sit), and the two fingertips and two thighs
+/// (crawl). The obvious further candidates are deliberately out: a forearm (an elbow-propped
+/// crawl), the chest or the upper back (lying down, a roll, a fall recovery) and the head belong
+/// to skills the curriculum does not name and no clip here produces, and the next skill that
+/// needs one pays the same invalidation again rather than this one paying it in advance for a
+/// guess.
 pub const CONTACT_BONES: [&str; CONTACTS] = [
-    "foot_l", "toe_l", "foot_r", "toe_r", "pelvis", "hand_l", "hand_r", "shin_l", "shin_r",
+    "foot_l",
+    "toe_l",
+    "foot_r",
+    "toe_r",
+    "pelvis",
+    "middle_3_l",
+    "middle_3_r",
+    "shin_l",
+    "shin_r",
+    "thigh_l",
+    "thigh_r",
 ];
 
 /// What a set of contact flags says is holding the body up.
@@ -441,10 +468,10 @@ mod tests {
         assert_eq!(l.joints, 51);
         assert_eq!(l.latent_dims, 32);
         assert!(l.phase);
-        // 204 rotations + 153 velocities + 11 root + 9 contacts + 4 * 207 intent
+        // 204 rotations + 153 velocities + 11 root + 11 contacts + 4 * 207 intent
         // + 51 confidence + 1 s + 32 latent + 1 phase. It was 1285 with the four-slot
-        // contact block `RL-9` replaced.
-        assert_eq!(l.len(), 1290);
+        // contact block `RL-9` replaced and 1290 with the nine-slot block `RL-12` corrected.
+        assert_eq!(l.len(), 1292);
         assert!(!l.is_empty());
     }
 
@@ -636,17 +663,25 @@ mod tests {
             &CONTACT_BONES[..FOOT_CONTACTS],
             &["foot_l", "toe_l", "foot_r", "toe_r"]
         );
-        // And the five new ones are the sit's and the crawl's.
+        // And the seven that are not feet are the sit's and the crawl's.
         assert_eq!(
             &CONTACT_BONES[FOOT_CONTACTS..],
-            &["pelvis", "hand_l", "hand_r", "shin_l", "shin_r"]
+            &[
+                "pelvis",
+                "middle_3_l",
+                "middle_3_r",
+                "shin_l",
+                "shin_r",
+                "thigh_l",
+                "thigh_r"
+            ]
         );
     }
 
     /// The toe-less 53-joint profile (`mocap_rig::Profile::Toeless`), which is the one shipped
     /// rig that lacks a contact bone. The two toe slots must behave the way a missing bone
-    /// already behaved — `None`, observed as never in contact — and the other seven must
-    /// resolve, including the five `RL-9` added.
+    /// already behaved — `None`, observed as never in contact — and the other nine must
+    /// resolve, including the five `RL-9` added and the two `RL-12` did.
     ///
     /// The body has to be built with the toe *segments* dropped as well: `Body::build` refuses
     /// a description naming a bone the rig does not have, so a toe-less body is a toe-less rig
@@ -721,7 +756,7 @@ mod tests {
 
         // A crawl: hands and knees, no foot.
         let mut crawl = [false; CONTACTS];
-        for b in ["hand_l", "hand_r", "shin_l", "shin_r"] {
+        for b in ["middle_3_l", "middle_3_r", "thigh_l", "thigh_r"] {
             crawl[slot(b)] = true;
         }
         assert_eq!(support(&crawl), Support::Grounded);
@@ -760,8 +795,17 @@ mod tests {
             }
             // `foot_r` and `foot_l` swapped: same width, a different observation.
             for bone in [
-                "foot_r", "toe_l", "foot_l", "toe_r", "pelvis", "hand_l", "hand_r", "shin_l",
+                "foot_r",
+                "toe_l",
+                "foot_l",
+                "toe_r",
+                "pelvis",
+                "middle_3_l",
+                "middle_3_r",
+                "shin_l",
                 "shin_r",
+                "thigh_l",
+                "thigh_r",
             ] {
                 h.str(bone);
             }

@@ -635,7 +635,7 @@ mod tests {
             .stated()
             .expect("a generated clip states its contacts");
         let mut crawl_flags = [false; crate::obs::CONTACTS];
-        for name in ["hand_l", "hand_r", "shin_l", "shin_r"] {
+        for name in ["middle_3_l", "middle_3_r", "thigh_l", "thigh_r"] {
             let i = crate::obs::CONTACT_BONES
                 .iter()
                 .position(|b| *b == name)
