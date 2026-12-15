@@ -90,7 +90,7 @@ has no entry in `context.preferences.addons`. Supported Blender: `blender_versio
 Characters set up with [Faceit](https://faceit-doc.readthedocs.io/en/latest/) are the reference face target. Character setup detects Faceit/ARKit-named shape keys and maps them automatically; the addon writes the weights to shape keys (or the Faceit control rig) when baking. The addon matches Faceit's shape-key naming rather than depending on the Faceit addon being installed. Faceit's mocap/recording import is a fallback path, not required.
 
 ## Open question: which bones are keyed
-Rigify-generated rigs have control bones on top of deform bones. Whether the bake writes to the meta-rig bones, the FK controls of the generated rig, or both (so animators can refine through the usual controls) is undecided (`ADD-6`). Until it is decided, the bake keys whatever bone the applier wrote: the pose bone at the joint's index by default, or the bone the character setup's map names when `use_bone_map` is on (see "Character setup, measured"). The map answers "which bone of *this* rig is this joint", which is a different question from "which bone of a Rigify rig should mocap drive", and that second one is still open.
+Rigify-generated rigs have control bones on top of deform bones. Whether the bake writes to the meta-rig bones, the FK controls of the generated rig, or both (so animators can refine through the usual controls) was `ADD-6`'s question, and [DEC-13](../../docs/adr/dec-13-driven-bones.md) decided it: the **deform** bones are the contract, with an optional pass onto the FK controls. That pass is not wired yet, so the bake keys whatever bone the applier wrote: the pose bone at the joint's index by default, or the bone the character setup's map names when `use_bone_map` is on (see "Character setup, measured"). The map answers "which bone of *this* rig is this joint", which is a different question from "which bone of a Rigify rig should mocap drive", and [DEC-13](../../docs/adr/dec-13-driven-bones.md) answered the second one with the deform bones.
 
 ## Rig baseline and deformation
 Baseline is the Rigify human meta-rig as loaded by **Blender 5.2.2 LTS** (see the decision
@@ -373,8 +373,8 @@ is the daemon's own message.
 writes each joint's rotation to the bone the map names and the root to the mapped root bone, and
 the bake writer is handed the same list so its keys land on the bones the poses were written to.
 Off -- the default -- both zip onto pose bones by index, exactly as before, because which bones a
-Rigify rig should be driven through is still `ADD-6`'s open question and this item is not the
-place to answer it. The UI session asserts the difference: with the map on, a rotation lands on
+Rigify rig should be driven through was `ADD-6`'s question, decided by [DEC-13](../../docs/adr/dec-13-driven-bones.md) (the deform
+bones), and making the map the default is `ADD-10`'s wiring rather than this item's. The UI session asserts the difference: with the map on, a rotation lands on
 `mixamorig:LeftArm` by name while the bone at that joint's *index* stays at rest.
 
 **The proportion fit was blocked and is now written**, and the thing that unblocked it is the
@@ -471,8 +471,8 @@ on connect and which spells the canonical names.
 empty ones, because the Rust struct is `#[serde(deny_unknown_fields)]` and a key got wrong is a
 refused session rather than a character quietly missing a difference. `send_proportions` is
 **off by default**, for the same reason `use_bone_map` is: a session driving a fitted character
-describes a rig of its own, and which bones of a Rigify rig mocap should drive is still `ADD-6`'s
-question. What the target carries is **proportions only**: no `names` and no `mapping`, because
+describes a rig of its own, and turning it on by default waits on `ADD-10`, the UI wiring
+[DEC-13](../../docs/adr/dec-13-driven-bones.md) unblocked. What the target carries is **proportions only**: no `names` and no `mapping`, because
 which bone drives which joint is that same undecided question and a fit must not answer it by
 sending one.
 
@@ -536,8 +536,8 @@ in **all 159 positions**, which is exactly the reason not to depend on it; that 
 how that rig was built, not a guarantee.
 
 **The whole armature, and no opinion about which bones matter.** Every bone is sent, helpers
-included. Which bones of a Rigify rig mocap should *drive* is `ADD-6`'s open question, and
-sending a subset would answer it by omission: an armature is a statement of what the character
+included. Which bones of a Rigify rig mocap should *drive* is the deform set ([DEC-13](../../docs/adr/dec-13-driven-bones.md)), but
+that is a statement about driving, not describing, and sending a subset would conflate them: an armature is a statement of what the character
 has, the mapping is `automap`'s and the verdict is the conformance report's.
 
 **The `like` hint, and what it does not claim.** `like` names the canonical bone a bone takes its
@@ -546,7 +546,7 @@ armature file carries none of those. It is a hint and not an identity claim (`IO
 where it comes from: `rigmap`'s name match, the same source `mocap_io::bvh::armature` uses, taken
 against `rigmap.CANONICAL` and never against a described rig. The field has to name a bone
 `Rig::canonical()` has (anything else is `RigError::UnknownBone`), and reaching for `runtime.rig`
-here would be `ADD-10`, which is deferred behind `ADD-6`. Measured on the metarig: **50 of 159**
+here would be `ADD-10`, which `ADD-6`'s decision unblocked and which still needs a Blender run. Measured on the metarig: **50 of 159**
 bones carry a hint -- the 50 of 55 canonical joints `rigmap` matches on that rig, a number
 `tests/test_rigmap.py` owns -- and the hint is not cosmetic: the session's description comes back
 spread over **seven** joint groups -- `torso`, `face`, `arm`, `hand`, `finger`, `leg`, `foot`
@@ -610,7 +610,7 @@ description the criterion rests on costs 0.2 s at either size. Whole session: **
 **What this does not do, named rather than implied.** It says which character the *daemon*
 drives. It does not decide which of the armature's bones the *addon* keys when those poses come
 back: the applier and the bake writer still index by the joint order unless the bone map is
-turned on, and wiring either to `runtime.rig` is `ADD-10`, behind `ADD-6`. A session driving its
+turned on, and wiring either to `runtime.rig` is `ADD-10`, which `ADD-6`'s decision unblocked. A session driving its
 own armature is the case that makes that wiring worth having, and it is deliberately still
 outstanding.
 
@@ -1029,9 +1029,9 @@ against the Rust default separately in `tests/test_clip.py`.
 - A **character that renamed its joints** is not fitted, because the bone map is keyed by canonical
   names until `ADD-10` threads the described rig through it. The fit says *not fitted* per group
   rather than fitting against the wrong bones.
-- Which bones a bake keys is still `ADD-6`'s question. The bone map makes a non-baseline rig
-  drivable *by name*, but it is off by default and the applier's index zip is still the baseline
-  path, because this item is not the place to decide that.
+- Which bones a bake keys is decided ([DEC-13](../../docs/adr/dec-13-driven-bones.md): the
+  deform bones) and not yet wired. The bone map makes a non-baseline rig drivable *by name*, but
+  it is off by default and the applier's index zip is still the baseline path until `ADD-10`.
 - **Camera sources** are a plain text field and there are no preview thumbnails, until the
   external capture system's listing is defined. The *staging* camera is no longer in that
   position: a scene camera stages today (`ADD-11`, "The camera the addon can honestly offer").
@@ -1044,7 +1044,6 @@ Ordering, dependencies and gates: [integration plan](../../docs/integration-plan
 | --- | --- | --- | --- | --- |
 | `ADD-1` | **A *recorded* take, as opposed to a generated one.** The session's reach is otherwise closed: a real `mocap serve` runs inside `blender -b`, solves and reduces a real `mocap rollout` take, and real f-curves carry exactly `reduce`'s key set (see "What has landed"). What the original *Testing* line asked for was a daemon replaying a **recorded** Take, and a rollout take is procedural -- the controller is the zero action, the reference is a procedural clip. Nothing in this repository can produce a recorded one, because camera capture is a separate system; that is the same dependency `ADD-5` waits on, not a gap in the addon. What a recorded take would add over a generated one is motion no part of this workspace authored, so a bake of it could disagree with the solver in ways a procedural reference cannot show. | The session replays a take recorded from real capture and asserts the baked keyframes against it. | capture system | P4 |
 | `ADD-2` | **One of the three things this row carried is left, and it is not effort.** The **deformation-channel declaration** landed, the **overlays** draw, and the **proportion fit** has now landed too: `CORE-12` put `RigJoint.rest` on the description, `proportions.fit` compares it group by group with the character's own `armature.data.bones`, the Proportions panel shows each ratio and each decline, and `protocol.target_character` sends it on `SessionOptions::target`. Asserted on a non-baseline rig (the UI session's Mixamo armature: `torso 1.2500000186264504`, `hand 2.000000029802323`, `face` declined for want of a jaw bone) and closed against the real daemon, which applies the fit and describes it back as `1.25x` legs -- see "The proportion fit". What remains is the **Physical Body overlay**, and it cannot draw for a reason no work here changes: no stream carries a simulated body (`StreamKind` is `Frames|Poses|Engine|Governor`), so the toggle stays and the panel draws the reason. The one ordinary remainder is `GPUBatch.draw` itself -- a single call needing a region and a view matrix -- with both guards above it exercised. | A stream carries a simulated body and the third overlay draws it. | a body-state stream | P4 |
-| `ADD-6` | ~~**Which bones are keyed**~~ — **decided**: [DEC-13](../../docs/adr/dec-13-driven-bones.md) makes the **deform** bones the contract, with an optional pass onto the FK controls for animators to refine, and rejects a control-bone contract because a generated control rig's bone set is a function of the meta-rig's options — the same generator whose output moves between versions ([DEC-10](../../docs/adr/dec-10-minimum-blender-version.md)). The question this row carried is closed; what it was blocking is `ADD-10`. | Nothing: the decision is the deliverable, and the wiring it unblocks is `ADD-10`'s. The optional FK pass is explicitly **out** of that scope. | — | P2 |
 | `ADD-10` | **The bone map follows the canonical name list in the UI.** `ADD-9` landed the module half: `rigmap.map_bones(names, rig=...)` matches against whichever joint list it is handed, so a 53-joint session's map has 53 entries at that rig's indices and the armature's toe bones are reported *unused* rather than mapped onto the joints that moved up. What did **not** change is the UI: the Map bones operator, the Conformance panel and `_bone_names` all call `map_bones` with no `rig`, so a connected session's own rig is still not what the panel, the applier or the bake writer index by. The blocker is a **fixture**, and it was measured rather than guessed: the wiring was written, run and reverted, because `tests/test_headless_ui.py` describes a deliberately artificial **4-joint** rig and the one long Blender session connects to it *before* character setup, so the wiring correctly produced `2/4 joints mapped` and failed the session's `len(rows) == len(rigmap.CANONICAL_NAMES)`. Making it pass means rewriting that session around a plausible character rig -- which would also have to re-express `ADD-2`'s non-baseline-rig conformance coverage and the proof that the applier follows the map rather than an index zip, and which decides what the bake writer indexes by. That last part is `ADD-6`'s question, so this waits on a decision rather than on effort. The coverage it would have to re-express now exists -- `ADD-2`'s channel declaration, conformance and proportion-fit assertions have all landed -- so this no longer waits on `ADD-2`. The fit is deliberately *not* what unblocks it either: `properties.proportion_fit` looks a described joint's name up in a map built against the canonical list, so it needed no `rig=` argument anywhere and decided nothing here. | The UI passes `runtime.rig` when a session has described one, with the headless session's described rig a plausible character rig rather than 4 diagnostic joints, and the applier and bake assertions expressed in that rig's indices. **`ADD-6` is now decided** ([DEC-13](../../docs/adr/dec-13-driven-bones.md): the deform bones are the contract), so what is left here is effort and a **Blender run**, not a ruling. Two things the fixture rewrite has to get right, found by reading it rather than running it: the session's named-joint assertions (`upper_arm_l`, `thumb_2_r`, `chest`, `jaw`) and its `50/55 joints mapped` report only survive if `DESCRIBED_RIG` becomes the canonical 55 **in canonical order**, so that the described index and `CANONICAL_INDEX` agree; and `ADD-2`'s proportion-fit figures are exact literals (0.1/0.08 = 1.25 torso, 0.1/0.05 = 2.0 hand) chosen for a 4-joint rig, so over 50 mapped bones they become group **averages** and must be recomputed rather than carried over. | a Blender run | P4 |
 | `ADD-5` | **Camera sources.** Launching a daemon and pushing a calibration have landed (see "Launching the daemon" and "The camera the addon can honestly offer"), but the *source* list is still a plain text field with no thumbnails, because the external capture system has no listing to read. A scene camera *can* stage now -- `ADD-11` sends its geometry as `Style::view` -- so what is left in this row is only the source list. | Camera sources are listed and previewed from the capture system's own enumeration. | capture system | P4 |
 | `ADD-13` | **No daemon binary ships with the extension.** [DEC-31](../../docs/adr/dec-31-daemon-distribution.md) ruled that per-platform binaries ship inside it; what ships is the `daemon_path` preference and nothing else, which is the option that decision rejected. The paragraph under "Launching the daemon" -- the binary "is distributed separately" and "nothing is fetched or checksummed" -- correctly describes what ships today and becomes wrong when this lands. No release pipeline exists for any platform, and none has ever been run. | An installed extension starts a session on a machine with no Rust toolchain and no separately installed binary, on each supported platform; `daemon_path` still overrides a bundled binary, and `tests/test_daemon_launch.py` still passes against a developer build. **Unverifiable here**: no Blender in this environment or in CI (only a `blender-5.2.3.drv` derivation, never built), and no binary is produced. | [DEC-31](../../docs/adr/dec-31-daemon-distribution.md), a release pipeline | P4 |

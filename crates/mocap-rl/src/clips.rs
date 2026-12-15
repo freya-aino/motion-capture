@@ -928,9 +928,10 @@ fn stride_of(speed: f32, cycle_frames: usize) -> f32 {
 /// descending onto the floor is stopped by translation rather than by a contact impulse, and
 /// the landing absorb is kinematics too. A policy tracking this clip can be *scored* frame by
 /// frame — the targets are poses, and tracking error is a pose difference — and nothing about
-/// the result is a statement about jumping. Only a real solver (`rapier3d`, which cannot be
-/// fetched) can be asked whether a take-off like this one is producible at all, which is why
-/// [`MAX_TAKEOFF_ACCEL`] is a bound written down rather than a force checked.
+/// the result is a statement about jumping. Only a real solver can be asked whether a take-off
+/// like this one is producible at all. `mocap-physics`' `RapierBackend` is one since `PHY-4`,
+/// but nothing has asked it yet, which is why [`MAX_TAKEOFF_ACCEL`] is still a bound written
+/// down rather than a force checked.
 ///
 /// The legs do **not** tuck in flight: the airborne pose is the take-off pose translated
 /// along the arc. A tuck would make the root's arc and the body's clearance two different
