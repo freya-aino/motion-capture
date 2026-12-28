@@ -454,7 +454,7 @@ pub fn evaluate_exported<B: PhysicsBackend>(
                             &references[e],
                             env.clip().contacts_at(reference_frames[e]).support(),
                         ),
-                        &actions[e * action_dim..(e + 1) * action_dim],
+                        env.applied_action(e),
                     );
                     if wants_frames {
                         poses.push((e, env.backend().state(e).to_pose(env.backend().body())));

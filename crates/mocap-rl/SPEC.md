@@ -166,6 +166,56 @@ A checkpoint written before the hash existed carries no field, which reads back 
 
 Advantage normalisation is this crate's responsibility, not `mocap-nn`'s: `PpoLearner::update` uses advantages exactly as given, because whitening a rollout with no spread would divide by zero and `NaN` the update. `rollout::normalise_advantages` centres and scales, and only centres when the standard deviation is below `MIN_STD`.
 
+## Training on a solver (`RL-11`, `RL-3`)
+
+**The setting is refinement, not balance** ([DEC-41](../../docs/adr/dec-41-physics-refines-motion.md)). On `mocap_physics::RapierBackend` a tracking episode is run the way `mocap_physics::align::Aligner` runs a frame: the joints are driven toward the reference and the free base is pulled toward the reference's own root by the residual wrench. Three additions to `TrackingEnvConfig` carry that, all off by default, so every kinematic run is what it was:
+
+- **`root_assist: Option<RootAssist>`** applies the aligner's pull — `mocap_physics::align::RootPull`, the same law at the same default 2 Hz, critically damped, the reference's root velocity fed forward — on every substep. It is help the body did not give itself, so it is reported: `TrackingEnv::assist()` returns its mean as a fraction of body weight (`AssistReport`).
+- **`action: ActionMode`** is `Absolute` (the output is the PD target, as before) or `Residual { scale }`: the PD target is the **oracle action** for the frame the step is headed for plus `scale` times the output. A zero output is the oracle, so a policy in this mode replaces the oracle where the aligner has it and starts from it. The reward's energy and rate terms are charged on the action the joints were asked for (`TrackingEnv::applied_action`), which `metrics::evaluate` reads too.
+- **`pushes: Option<Pushes>`** is perturbation (`RL-3`): a horizontal force on the root of a magnitude drawn as a fraction of body weight, for a drawn direction and a fixed number of control steps, at drawn intervals, from a generator of its own seeded from the environment's. **Only the root is pushed** — it is the one link `PhysicsBackend::set_root_wrench` reaches.
+
+A backend that does not declare `supports_root_wrench` is refused the assist and the pushes at construction rather than left to ignore them. Four kinematic tests in `env.rs` hold the plumbing (a zero residual is the oracle; the assist carries the root and reports what it gave; the refusal; a push is drawn from the seed and reaches the root). The solver runs are `solver.rs`, compiled only for tests under the non-default `rapier` feature (`cargo test -p mocap-rl --features rapier`), on the procedural `walk(body, 4, 0.4)` at 8 substeps (240 Hz), from frame 0.
+
+**What every figure below is.** One run each, on a procedural clip nobody performed, on a solver that repeats itself only to a tolerance. They say that a policy can be trained and evaluated on the solver, that the harness counts a fall when one happens and that a push reaches the body. They say nothing about motion quality, and nothing here was tuned.
+
+**`Evaluation::fall_rate` now comes back `Measured` from a solver** (`RL-11`, `PHY-9`). Three tests that run in seconds, 120 control steps each:
+
+| Run | Fall rate | Tracking error | Root drift | Wrench, of body weight |
+| --- | --- | --- | --- | --- |
+| Saturated targets, no wrench, tracking terminations off | **0.2500** | 1.2598 rad | 0.0563 m | — |
+| Saturated targets, wrench on | **1.0000** | every episode ends on its first step | — | 24.5 |
+| Oracle, wrench on (the refinement setting) | **0.0000** | 0.0175 rad | 0.0192 m | 0.378 |
+| Oracle, no wrench | **0.0250** | 0.0231 rad | 0.1130 m | — |
+
+`a_saturated_policy_on_the_solver_reports_a_measured_fall_rate` is the acceptance criterion as written. The second row is the wrench doing what it is not for: it refines a motion the joints are following and does not rescue one they are not. The fourth row is not a bar — standalone balance is a non-goal — it is what shows the zero in the third is a measurement (`under_the_residual_wrench_the_oracle_follows_a_walk_and_without_it_a_fall_is_counted`). Both oracle rows read **0.03 m** of penetration, and that is the solver's: `Aligner` on the same clip reads 0.0305 m after its first frame.
+
+**A policy was trained on it.** `a_policy_trained_on_the_solver_has_a_measured_fall_rate` is `#[ignore]`d because it is a training run; the command is
+
+```text
+cargo test -p mocap-rl --release --features rapier -- --ignored --nocapture a_policy_trained_on_the_solver_has_a_measured_fall_rate
+```
+
+PPO, seed 11, residual scale 0.25, `init_log_std` −2.3, two hidden layers of 64, 8 environments × 64 steps × 30 iterations (15 360 control steps), γ 0.6, λ 0.8, lr 3e-4, 5 epochs. **511 s** of wall time on a machine that was running other builds at once. The rollout's tracking error went 0.0346 rad → 0.0319 rad with exploration noise on and moved both ways in between; no training episode ended in a fall. Evaluated deterministically on a fresh environment (seed 12, 4 environments × 120 steps = 480 frames) next to the oracle:
+
+| Controller | Fall rate | Tracking error | Root drift | Skate | Wrench, of body weight |
+| --- | --- | --- | --- | --- | --- |
+| Oracle (zero residual) | `Measured(0.0000)` | 0.0175 rad | 0.0192 m | 0.0517 m | 0.378 |
+| Trained | `Measured(0.0000)` | **0.0200 rad** | 0.0188 m | 0.0543 m | 0.320 |
+
+**The trained policy tracks worse than the oracle it started from**, by 0.0025 rad, and leans on the wrench less. Thirty iterations at this batch size did not find an improvement on the oracle and this run is not evidence that one exists; what it shows is that the loop closes on the solver and the fall rate it reports is a measurement. The test asserts only what must hold on any run: the rate is `Measured`, every figure is finite, the tracking error is inside the termination's own bound.
+
+**Perturbation training** (`RL-3`). `a_push_reaches_the_body_on_the_solver_and_the_residual_wrench_answers_it` is the quick half: with the oracle and the wrench, pushes of 0.3 to 0.6 of body weight for 6 steps every 8 to 16 land **6** times in 120 steps, move the root drift 0.0192 m → 0.0219 m and the wrench's mean 0.378 → 0.422 of body weight, and nothing falls. The training half is `a_policy_trained_under_pushes_is_evaluated_under_them` (`#[ignore]`d, same command with that name): seed 21, the configuration above, one policy trained under those pushes (**823** entered its rollouts, 515 s) and one without (503 s), all three evaluated under the same 26 pushes at seed 22:
+
+| Controller, under pushes | Fall rate | Tracking error | Root drift | Wrench, of body weight |
+| --- | --- | --- | --- | --- |
+| Oracle | `Measured(0.0000)` | 0.0177 rad | 0.0219 m | 0.433 |
+| Trained under pushes | `Measured(0.0000)` | 0.0201 rad | 0.0220 m | 0.421 |
+| Trained without | `Measured(0.0000)` | 0.0211 rad | 0.0226 m | 0.391 |
+
+The push-trained policy reads 0.0010 rad better than the plain one and both read worse than the oracle. **One seed each, so that difference is not a finding.** The structural reason to expect little is that the push and the wrench act on the same link: the wrench cancels most of a shove before a joint feels it. A push that taught the joints something would have to land on a limb, which the backend seam cannot express, or be run without the wrench, which is the setting DEC-41 rules out.
+
+**Not done, and what it would take.** No clip but `walk`; no second seed; no reference-state initialisation on the solver (a travelling clip is not periodic, so a late start runs into a reference that stops dead); no curriculum; no checkpoint from these runs is kept. **A checkpoint does not record its `ActionMode`**, so a residual policy loaded into an absolute environment is not refused — the header would need the field. A control step costs about 30 ms per environment in release here (8 substeps at the 3.27 ms `mocap-physics` measured, on a loaded machine), so a run of DeepMimic's order — tens of millions of steps — is days on this CPU path, and that, not the wiring, is what stands between this and a policy worth judging.
+
 ## Rollout export and the debug view (`RL-7`)
 
 The harness used to measure a rollout and throw the rollout away: six numbers over a run came back and the per-frame state the body passed through reached nobody. `export` is the other half.
