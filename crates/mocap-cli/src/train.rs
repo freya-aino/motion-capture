@@ -19,7 +19,7 @@ use mocap_data::{Dataset, LocalStore, ObjectStore, Subset};
 use mocap_train::backend::TrainBackend;
 use mocap_train::checkpoint::Checkpoint;
 use mocap_train::eval::{DetectionMetrics, evaluate_batch};
-use mocap_train::export::{Export, ExportMeta, Precision, Tier};
+use mocap_train::export::{Calibrated, Export, ExportMeta, Precision, Tier};
 use mocap_train::fit::{FitConfig, fit};
 use mocap_train::loss::IouKind;
 use mocap_vision::config::ModelConfig;
@@ -398,7 +398,11 @@ pub fn eval(spec_path: &std::path::Path, which: &str) -> Result<(), Box<dyn std:
 ///
 /// **The metadata does not flatter the payload.** `fused` is set from what folding actually
 /// re-parameterised, and `precision` is read back off the payload's own manifest before the
-/// envelope is built, so a disagreement refuses the export instead of writing the file.
+/// envelope is built, so a disagreement refuses the export instead of writing the file. The
+/// header's calibration record ([`Calibrated`], `BURN-8`) is built from the pass that ran — the
+/// number of scales it produced, which [`payload`] has compared against the bytes, and the batch
+/// the spec named — so the envelope says what calibrated the artefact without the framework
+/// that reads the scales.
 pub fn export(
     spec_path: &std::path::Path,
     which: &str,
@@ -450,6 +454,7 @@ pub fn export(
         box_param: spec.box_param.clone(),
         fused,
         lookahead,
+        calibrated: calibration_record(calibrated.as_ref(), spec.calibration.as_ref()),
     }
     .at_checkpoint(&ck);
     let path = destination(out, &meta);
@@ -517,6 +522,21 @@ fn calibration_requirement(
          or export at `--precision f16` or `--precision f32`, which carry no activation scales."
             .into(),
     )
+}
+
+/// What the envelope's header says calibrated the payload: the scales the pass produced and the
+/// batch the spec named for it. `None` unless a pass ran, so the header cannot name a batch that
+/// calibrated nothing — and [`Export::validate`] refuses an int8 Live artefact without one.
+fn calibration_record(
+    ranges: Option<&ActivationRanges>,
+    cal: Option<&CalibrationSpec>,
+) -> Option<Calibrated> {
+    let (ranges, cal) = (ranges?, cal?);
+    Some(Calibrated {
+        sites: ranges.scales().len(),
+        split: cal.split.clone(),
+        size: cal.size,
+    })
 }
 
 /// Runs the one calibration pass the spec names and returns its activation ranges.
@@ -743,6 +763,12 @@ mod tests {
             box_param: "center_size".into(),
             fused: true,
             lookahead: 2,
+            // What `calibration_ranges` below stands in for: 59 sites over a two-image batch.
+            calibrated: calibration_is_needed(Tier::Live, precision).then(|| Calibrated {
+                sites: 59,
+                split: "val".into(),
+                size: 2,
+            }),
         }
     }
 
@@ -787,8 +813,9 @@ mod tests {
 
     /// A stand-in for the batch a run spec names: two images of off-centre brightness, the same
     /// fixed batch `mocap-burn`'s `fold.rs` calibrates on. The real path reads them from the
-    /// dataset's own split, which [no corpus is here to provide](../mocap-train/SPEC.md), so
-    /// what these tests assert about calibration is everything but where the images came from.
+    /// dataset's own split, so the tests that use this assert everything about calibration but
+    /// where the images came from; that half is
+    /// `an_int8_live_export_calibrates_on_the_batch_its_run_spec_names`, on a synthetic corpus.
     fn calibration_ranges(t: &BurnTrainer) -> ActivationRanges {
         let mut r = mocap_data::rng::Rng::new(5);
         let images = mocap_data::TensorF32::new(
@@ -824,6 +851,20 @@ mod tests {
         // And the envelope carries it: the longer manifest is as opaque to `Export` as the rest.
         let e = Export::new(live_meta(Precision::Int8), weights).expect("a valid Live artefact");
         e.validate().expect("a valid artefact");
+        // The header's record is built from the pass and the spec, and from nothing else.
+        let named = CalibrationSpec {
+            split: "train".into(),
+            size: 2,
+        };
+        assert_eq!(
+            calibration_record(Some(&ranges), Some(&named)),
+            Some(Calibrated {
+                sites: 59,
+                split: "train".into(),
+                size: 2
+            })
+        );
+        assert_eq!(calibration_record(None, Some(&named)), None, "no pass ran");
         // Uncalibrated, the same payload is smaller by the 59 manifest lines it does not carry.
         let (plain, _) = payload(&t, Tier::Live, Precision::F32, None).expect("an f32 payload");
         eprintln!(
@@ -866,6 +907,208 @@ mod tests {
             .expect_err("an uncalibrated int8 payload")
             .to_string();
         assert!(e.contains("int8 in its weights only"), "{e}");
+        // And at the envelope, which refuses the label even around a calibrated payload: a
+        // header that names no calibration is the weight-only artefact as far as a reader of
+        // the file can tell.
+        let ranges = calibration_ranges(&t);
+        let (weights, _) = payload(&t, Tier::Live, Precision::Int8, Some(&ranges))
+            .expect("a calibrated int8 payload");
+        let e = Export::new(
+            ExportMeta {
+                calibrated: None,
+                ..live_meta(Precision::Int8)
+            },
+            weights,
+        )
+        .expect_err("an int8 Live envelope that names no calibration")
+        .to_string();
+        assert!(e.contains("weight-only"), "{e}");
+    }
+
+    /// A WIDER-Face-shaped dataset small enough to train on in a test: `n` images of seeded
+    /// noise, each a different image, one face apiece. Returns the path of a run spec over it
+    /// with `tail` appended, all specs under one `dir` sharing a run name and so a checkpoint.
+    fn tiny_run(dir: &std::path::Path, name: &str, tail: &str) -> PathBuf {
+        let wider = dir.join("wider");
+        if !wider.exists() {
+            let mut r = mocap_data::rng::Rng::new(17);
+            for (split, n) in [("train", 9usize), ("val", 3)] {
+                let images = wider.join(split).join("images");
+                std::fs::create_dir_all(&images).expect("a writable temp directory");
+                let mut ann = String::new();
+                for i in 0..n {
+                    let img = image::RgbImage::from_fn(64, 48, |_, _| {
+                        image::Rgb([0u8; 3].map(|_| (255.0 * r.next_f32()) as u8))
+                    });
+                    // PNG bytes under a `.jpg` name, as the dataset's own tests write them: the
+                    // decoder reads the content, not the extension.
+                    img.save_with_format(images.join(format!("{i}.jpg")), image::ImageFormat::Png)
+                        .expect("an image write");
+                    ann += &format!("{i}.jpg\n1\n10 8 30 24 0 0 0 0 0 0\n");
+                }
+                std::fs::write(wider.join(split).join(format!("{split}_bbx_gt.txt")), ann)
+                    .expect("an annotation write");
+            }
+            std::fs::write(
+                dir.join("data.toml"),
+                format!(
+                    "checkpoints_dir = {:?}\n[datasets]\nwider_face = {:?}\n",
+                    dir.join("checkpoints"),
+                    wider
+                ),
+            )
+            .expect("a config write");
+        }
+        let h = head();
+        let spec = dir.join(format!("{name}.toml"));
+        std::fs::write(
+            &spec,
+            format!(
+                "data_config = {:?}\nrun_name = \"tiny\"\nseed = 3\nepochs = 1\n\
+                 batch_size = 4\nnum_workers = 0\nmax_faces = {}\nlr = 0.01\n\
+                 [model]\nbackbone = \"yolo\"\ninput_size = {SIZE}\nfinetune = false\n\
+                 [model.head]\ninput_dims = {}\ninput_length = {}\noutput_dims = {}\n\
+                 output_length = {}\nnum_heads = {}\n{tail}",
+                dir.join("data.toml"),
+                h.output_length,
+                h.input_dims,
+                h.input_length,
+                h.output_dims,
+                h.output_length,
+                h.num_heads
+            ),
+        )
+        .expect("a spec write");
+        spec
+    }
+
+    /// `BURN-8`'s acceptance criterion, through the command itself rather than from the payload
+    /// up: a run is trained, and `export` at `--mode live --precision int8` opens the dataset,
+    /// draws the batch the spec names, runs the pass on the checkpoint's folded model and writes
+    /// a file whose payload carries those scales and whose header says what calibrated them.
+    /// The corpus is twelve images of noise, so this asserts the wiring and nothing about what a
+    /// real batch's ranges are.
+    #[test]
+    fn an_int8_live_export_calibrates_on_the_batch_its_run_spec_names() {
+        let dir = std::env::temp_dir().join(format!("mocap-export-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a writable temp directory");
+        let on_val = tiny_run(&dir, "val", "[calibration]\nsize = 2\n");
+        let on_train = tiny_run(
+            &dir,
+            "train",
+            "[calibration]\nsplit = \"train\"\nsize = 2\n",
+        );
+        let too_many = tiny_run(&dir, "many", "[calibration]\nsize = 64\n");
+        let unnamed = tiny_run(&dir, "unnamed", "");
+        run(&on_val).expect("one epoch on the tiny corpus");
+
+        let int8 = |spec: &std::path::Path, out: &str| {
+            let out = dir.join(out);
+            export(spec, "last", Tier::Live, 0, Precision::Int8, &out).map(|()| {
+                Export::decode(&std::fs::read(&out).expect("the artefact was written"))
+                    .expect("a decodable artefact")
+            })
+        };
+        let scales = |e: &Export| {
+            let w = FoldedWeights::from_bytes(&e.weights).expect("the payload reads back");
+            assert_eq!(w.dtype().expect("one dtype"), WeightDtype::Int8);
+            w.activations().to_vec()
+        };
+
+        // The artefact: int8 weights, 59 activation scales, and a header that names the batch.
+        let val = int8(&on_val, "val.mexp").expect("a calibrated int8 export");
+        assert_eq!(val.meta.precision, Precision::Int8);
+        assert!(val.meta.fused);
+        assert_eq!(
+            val.meta.calibrated,
+            Some(Calibrated {
+                sites: 59,
+                split: "val".into(),
+                size: 2
+            })
+        );
+        assert_eq!(scales(&val).len(), 59);
+
+        // The scales are the ones a pass over that batch produces: the first two examples of
+        // the validation split, fetched here one by one rather than through the export path.
+        let Prepared {
+            base,
+            full,
+            parts,
+            mut backend,
+            ..
+        } = prepare(&on_val).expect("the same run");
+        let ck = Checkpoint::decode(
+            &LocalStore::new(&base.checkpoints_dir)
+                .get("tiny/last.ckpt")
+                .expect("the checkpoint the run wrote"),
+        )
+        .expect("a checkpoint");
+        backend.load_state(&ck.state).expect("a fitting state");
+        let batch_of = |indices: &[usize]| {
+            let mut data = Vec::new();
+            for &i in indices {
+                data.extend_from_slice(full.get(i).expect("an example").image.data());
+            }
+            mocap_data::TensorF32::new(vec![indices.len(), 3, SIZE, SIZE], data)
+                .expect("a well formed batch")
+        };
+        let expect = |indices: &[usize]| {
+            backend
+                .calibrate(&batch_of(indices))
+                .expect("a folded model")
+                .ranges(ActStat::Peak)
+        };
+        assert_eq!(
+            scales(&val),
+            expect(&parts[1][..2]).scales(),
+            "scale for scale"
+        );
+
+        // Which batch is named decides the scales, and the header follows the spec.
+        let train = int8(&on_train, "train.mexp").expect("a calibrated int8 export");
+        assert_eq!(
+            train.meta.calibrated.as_ref().map(|c| c.split.as_str()),
+            Some("train")
+        );
+        assert_eq!(scales(&train), expect(&parts[0][..2]).scales());
+        assert_ne!(scales(&train), scales(&val), "another batch, other ranges");
+
+        // The batch is a function of the spec alone: the same export twice is the same file.
+        let again = int8(&on_val, "again.mexp").expect("a calibrated int8 export");
+        assert_eq!(again, val);
+
+        // Refused, and no file: a batch the split cannot fill, and a spec that names none.
+        let e = int8(&too_many, "many.mexp")
+            .expect_err("64 images from a 3-image split")
+            .to_string();
+        assert!(e.contains("asks for 64") && e.contains("val split"), "{e}");
+        let e = int8(&unnamed, "unnamed.mexp")
+            .expect_err("int8 with no batch named")
+            .to_string();
+        assert!(e.contains("[calibration]"), "{e}");
+        assert!(!dir.join("many.mexp").exists() && !dir.join("unnamed.mexp").exists());
+
+        // And f32 from the spec that names no batch is unaffected, and says so in its header.
+        let out = dir.join("f32.mexp");
+        export(&unnamed, "last", Tier::Live, 0, Precision::F32, &out).expect("an f32 export");
+        let f32 = Export::decode(&std::fs::read(&out).expect("a read")).expect("a decode");
+        assert_eq!(f32.meta.calibrated, None);
+        assert!(
+            FoldedWeights::from_bytes(&f32.weights)
+                .expect("the payload reads back")
+                .activations()
+                .is_empty()
+        );
+        eprintln!(
+            "BURN-8: int8 Live artefact {} bytes ({} activation scales, batch of 2), f32 Live \
+             artefact {} bytes",
+            val.encode().expect("an encodable artefact").len(),
+            scales(&val).len(),
+            f32.encode().expect("an encodable artefact").len()
+        );
+        std::fs::remove_dir_all(&dir).expect("a cleanup");
     }
 
     /// A run spec names its calibration batch, with `val` as the default half of the split; a

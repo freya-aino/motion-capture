@@ -353,13 +353,31 @@ and no number is invented for it here. The exporter has since caught up: `mocap 
 live --precision int8` runs this pass over a batch its run spec names and writes the 59 scales
 into the artefact, and refuses rather than writing an uncalibrated one
 ([mocap-cli](../mocap-cli/SPEC.md)'s `CLI-9`, which is where the question of *which* batch
-belonged).
+belonged). `BURN-8` — this crate's name for the same wiring — is therefore landed, and what it
+added on top of `CLI-9` is on the other two sides of the seam: [mocap-train](../mocap-train/SPEC.md)'s
+envelope now records what calibrated an int8 artefact and refuses an int8 Live one that names
+nothing, and `mocap-cli` asserts the whole path through the command, from a trained checkpoint
+to the scales in the file. Nothing in this crate's code changed for it; one test did (below).
+
+**Why `BURN-7` is not a backend switch.** Read from Burn 0.22.1's source, not run: the backend
+trait has no quantised convolution at all, and the one quantised kernel the `wgpu` path (cubecl)
+does have, `q_matmul`, takes the quantised handles and multiplies in the float dtype — the same
+int8-storage, f32-arithmetic this crate already measures on `flex`. So moving `run_quantised`
+onto the device that now opens would measure Burn's dequantise-and-convolve on a GPU, not an
+int8 kernel. A kernel that accumulates in integers has to be written — a compute shader, or an
+engine that already has one — and it needs something the artefact does not yet carry: the scale
+of each convolution's **input**. A site here is where a tensor leaves a block, and where
+several sites meet — `C2f` concatenates the outputs of different blocks, a bottleneck adds its
+input to its output — the result is not on any one site's int8 grid, so an integer kernel must
+requantise there with a range nothing has calibrated.
 
 **What this did not unblock on its own, and what has since closed.** This payload alone did not
 close D11. `Export::validate` accepts a Live artefact built from it
-(`the_live_export_envelope_accepts_the_folded_payload` builds one for each of the three
-precisions, and one more from a calibrated int8 payload, whose longer manifest the envelope
-carries as opaquely as the rest), and `TRAIN-3` and `CLI-1` have since landed on the other side, so
+(`the_live_export_envelope_accepts_the_folded_payload` builds one at f32, one at f16 and one
+from a calibrated int8 payload whose header names its 59 sites and its batch, the count read
+back off the payload's own manifest because the envelope carries the payload opaquely; since
+`BURN-8` the same test asserts that the weight-only int8 payload is **refused** as a Live
+artefact, where it used to be the third accepted precision), and `TRAIN-3` and `CLI-1` have since landed on the other side, so
 `mocap export --mode live` now writes a `fused` artefact at all three precisions — with `fused`
 derived from this fold rather than from the requested mode. **D11 is closed.**
 And every number above was measured on `flex`, on a detector three steps into training against

@@ -4005,6 +4005,7 @@ name = "mocap-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "image",
  "mocap-burn",
  "mocap-core",
  "mocap-daemon",
