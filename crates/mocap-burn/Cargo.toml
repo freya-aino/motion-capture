@@ -11,6 +11,10 @@ default = ["flex"]
 flex = ["burn/flex", "mocap-nn/flex"]
 # Vendor-agnostic GPU backend (Vulkan / Metal / DX12) via CubeCL.
 wgpu = ["burn/wgpu", "mocap-nn/wgpu"]
+# Burn's operation fusion and kernel autotuning, off unless asked for; see mocap-nn's Cargo.toml
+# and "Measured on `wgpu`" in SPEC.md.
+fusion = ["burn/fusion", "mocap-nn/fusion"]
+autotune = ["burn/autotune", "mocap-nn/autotune"]
 
 [dependencies]
 mocap-core.workspace = true

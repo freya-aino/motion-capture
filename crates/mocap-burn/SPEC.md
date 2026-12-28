@@ -1,6 +1,6 @@
 # mocap-burn
 
-Status: implemented on CPU, unvalidated · Owner: freya · Last revised: 2026-12-28
+Status: implemented on CPU, unvalidated; first `wgpu` measurements on one card · Owner: freya · Last revised: 2026-12-28
 
 ## Stack
 - **Burn 0.22** as the tensor/autodiff/NN framework. Burn 0.22 uses a runtime-dispatched API: `Tensor<D>` and modules carry no backend type parameter, and the backend is chosen by the `Device` (`Device::flex()`, `Device::wgpu(..)`, `.autodiff()`).
@@ -31,9 +31,153 @@ Switching framework means writing one new crate that implements `TrainBackend` a
 
 
 ## Vendor-agnostic validation
-CI/test matrix: CPU `flex` (always), Vulkan (software or hardware runner), and manually run Metal/DX12. Each model has a numerical test comparing outputs to the CPU backend within a tolerance. Status (M1): **the `wgpu` feature did not compile at all** until `NN-2` found it — `backend::gpu_device` called `Device::wgpu()` with no argument against Burn 0.22's adapter-selector signature, so this sentence was stale and nobody had built it. Fixed in `mocap-nn`; the only GPU run so far is `NN-2`'s smoke check (next paragraph). M1 contains a **performance gate**: face detector training throughput on wgpu must be within an agreed factor of the PyTorch baseline, otherwise revisit the stack decision.
+CI/test matrix: CPU `flex` (always), Vulkan (software or hardware runner), and manually run Metal/DX12. Each model has a numerical test comparing outputs to the CPU backend within a tolerance: `tests/gpu.rs`, which reports and skips where no device constructs. Status (M1): **the `wgpu` feature did not compile at all** until `NN-2` found it — `backend::gpu_device` called `Device::wgpu()` with no argument against Burn 0.22's adapter-selector signature, so this sentence was stale and nobody had built it. Fixed in `mocap-nn`. M1 contains a **performance gate**: face detector training throughput on wgpu must be within an agreed factor of the PyTorch baseline, otherwise revisit the stack decision. **The gate has no verdict**: its `wgpu` side is measured below, no PyTorch baseline has been measured, and no factor has been agreed.
 
-**Unblocked on 2026-12-28, and not yet run:** the flake's dev shell (`nix develop`) supplies the Vulkan loader the development machine lacked, and inside it `NN-2`'s smoke check constructs a `wgpu` device on the AMD Radeon RX 9070 (Vulkan, radv Mesa 26.3.2). The throughput gate, the cross-backend numeric agreement test and the VRAM footprint report have no CPU-only stand-in and have not been run on that device — nor has the deformable-attention op spike, which is a GPU question. Everything asserted today runs on `flex`.
+**Run on 2026-12-28.** The flake's dev shell (`nix develop`) supplies the Vulkan loader the development machine lacked, and inside it the four GPU-gated items ran for the first time: the cross-backend numeric agreement test, the throughput measurement, the VRAM footprint report and the deformable-attention op spike. The next section records them. **One backend on one card was run** — Vulkan on an AMD Radeon RX 9070. Metal, DX12, a software Vulkan runner and a second GPU vendor are still unrun, so "vendor-agnostic" has been measured for one vendor. Nothing in CI runs any of it: there is no GPU runner, and without a device the tests skip.
+
+### Measured on `wgpu`
+**The machine.** AMD Radeon RX 9070 (RADV GFX1201) over Vulkan, radv Mesa 26.3.2; AMD Ryzen 7 7700X, 16 threads; inside `nix develop`. It is **not a named reference machine** — [DEC-11](../../docs/adr/dec-11-reference-machine.md) names none — so every figure here is about this machine and none is a Live verdict. It was also **not idle**: other builds and at least one other GPU user ran throughout. Load average read between 8 and 28 on the 16 threads at the start and end of the runs below, and `gpu_busy_percent` between 6 and 100 at their starts. Timings are therefore given run by run with their ranges, never as one number, and a ratio between two of them is good to its first digit at best.
+
+**The build.** Burn 0.22.1, CubeCL 0.11.3, wgpu 30.0.1, f32 throughout, shaders as WGSL through naga. Two configurations, because the difference between them is larger than anything else in this section:
+
+- `--features wgpu` — **what the workspace builds.** Its `burn` entry is `default-features = false`, which leaves out two things Burn's own default `wgpu` build switches on: *fusion* (consecutive tensor operations batched into one generated kernel instead of each being launched) and *autotune* (the candidate kernels for an operation timed on first use, the fastest kept). `cargo tree -e features` confirms neither is enabled.
+- `--features wgpu,fusion,autotune` — two opt-in pass-through features added to `mocap-nn` and `mocap-burn` for this measurement. Not a default: see what it costs below.
+
+#### Cross-backend agreement
+`tests/gpu.rs`, 18 tests. Each case builds a module **once, on `flex`**, moves a copy to the GPU with `Module::to_device` — so both sides hold the same weights bit for bit and the comparison is about kernels, not about two backends' random generators — and runs one seeded input through both. What is asserted is the worst absolute deviation **as a fraction of the tensor's peak magnitude**: relative, because a freshly initialised `YoloBackbone`'s deepest map peaks at 1.4e-8 and an absolute bound would pass it whatever the GPU computed; relative to the peak rather than value by value, because a per-value bound on entries near zero asserts on rounding noise. Each case also asserts a non-zero peak.
+
+| what | cases | worst deviation, as a fraction of the peak |
+| --- | --- | --- |
+| conv blocks: `ConvBlock` (eval, and in training mode on batch statistics), `BottleneckBlock`, `C2f` at two kernels, `Sppf` | 6 | 2.3e-7 |
+| attention blocks: `AttentionBlock`, `PyramidTransformer`, `LlLmAttention` | 3 | 2.6e-7 |
+| `YoloBackbone`, three maps peaking at 3.8e-4, 6.5e-6 and 1.4e-8 | 3 | 7.6e-7 |
+| `ConvNextV2`, tiny at 64 px and atto at 224 px, three maps each, GRN weights non-zero | 6 | 1.2e-6 |
+| `PyramidTransformerHead`, all four refinements; `Detection`, boxes and class logits | 6 | 5.3e-7 |
+| `Detector` end to end, the boxes of all four stages | 4 | 1.3e-7 |
+| the **folded** detector (`fold`, f32), all four stages | 4 | 2.2e-7 |
+| the three M2 heads forward: `SegmentationHead` boxes, scores and mask logits, `SimccHead`, `SmplxHead` | 5 | 3.9e-7 |
+| the IoU family, six kinds, loss and `1 - IoU` over 256 boxes | 12 | 5.7e-7 (CIoU) |
+| `detection_loss` with padding and a degenerate box | 1 | loss `1.4188187` and IoU `6.745968e-2` on both, to the digits printed |
+| `roi_align`; `deformable_sample` forward | 2 | 1.9e-6; 8.7e-8 |
+| **one plain SGD step** from a shared checkpoint: the step's loss, then the predictions after it | 1 | loss `1.1066206` on `flex`, `1.1066203` on `wgpu`; predictions 3.7e-7 |
+| **one SAM step** (rho 0.05, adaptive) | 1 | loss `1.0634148` / `1.0634143`; predictions 2.1e-6 |
+| one SGD step through the ConvNeXt-V2 backbone | 1 | loss `1.2443259` on both; predictions 9.1e-8 |
+| input gradients of the three M2 heads | 3 | `SegmentationHead` 2.7e-6, `SimccHead` 5.7e-7, **`SmplxHead` 2.6e-4** |
+| `deformable_sample`, gradient with respect to the sampling locations | 1 | 2.2e-7 |
+
+**The asserted tolerances** are `2e-5` for a forward pass and `1e-3` for anything that has been through a backward pass, an order of magnitude above the worst forward deviation and four times the worst backward one. Both backends are f32; they differ in summation order and in the transcendental functions the shader compiler supplies, and every measured deviation but one is that size. The one is `SmplxHead`'s input gradient: 2.6e-4 of a gradient peaking at 8.1e-5, an absolute deviation of 2.1e-8, a hundred times worse relatively than any other case. A sum-of-squares loss gave 5.6e-4 and the fixed random projection the test now uses gave 2.6e-4, so the loss is part of it and not all of it. **Why this head is not established** — its forward pass agrees to 3.7e-7 — and the backward tolerance is sized by it.
+
+**What the comparison does not say.** No fault was injected on the GPU side, so the claim that a wrong kernel would be caught rests on the two sides sharing no kernel code and on deviations being five orders below the outputs — not on a demonstrated failure. The inputs are seeded noise and the weights are initialisations, or a few SGD steps from one; nothing here has seen data. And a training *step* agreeing says nothing about a training *run*: rounding differences compound, and after a few hundred steps the two backends will hold different weights.
+
+**With fusion and autotune**, the same 18 tests: all 18 pass at the same tolerances. The worst cases are the same two — `SmplxHead`'s input gradient 2.6e-4, `SegmentationHead`'s 2.6e-6 — and the plain SGD step's loss reads `1.1066229` on `wgpu` against `1.1066206` on `flex`, a deviation in the sixth digit where the unfused build's was in the seventh. The debug-build file takes 215 s instead of 7 s, nearly all of it autotune's first-use timing. One run.
+
+#### What was broken on `wgpu`, and what was done
+1. **The detector could not train at all.** The first training step ever attempted panicked inside `burn-cubecl`: `interpolate_backward kernel failed … Bilinear interpolation backward is not supported by JIT backend`. Burn 0.22.1's CubeCL backends have a bilinear interpolate *forward* kernel and a backward for nearest only, and `PyramidTransformerHead` upsamples twice (`SegmentationHead` resizes twice too). **Fixed** in `mocap_burn::sampling`: bilinear interpolation is separable and linear, so the resize is two matrix products with one constant matrix per axis (`resize_bilinear_by_matmul`), and a matmul is differentiable everywhere. `head::upsample2` and `head::resize_to` take that form **only on an autodiff device that is not `flex`** (`needs_matmul_resize`): inference keeps the native kernel, and `flex` keeps the native op with its own backward, so no figure this spec measured on the CPU moved. On `flex` the matmul form agrees with the native op to 3.6e-7 and its gradient to 1.2e-6 (`tests/sampling.rs`); across backends it is covered by the training steps and the `SegmentationHead` gradient in the table above. The matrices are built and uploaded per call, which is an allocation a Live inference graph must not make — and does not, since inference never takes this path.
+2. **The workspace's `wgpu` build is Burn without fusion or autotune**, which is a configuration fact rather than a defect, and is the largest single effect on throughput measured here. It is described under throughput, and it is why the two opt-in features exist.
+3. **`NN-2`'s smoke check reported "no device" beside tests that were running on one.** The `wgpu` runtime registers once per process; `mocap-nn`'s other tests run on the default device, which with the feature on is the GPU, so whenever one of them got there first the check's own initialisation was refused (`Service already initialized`) and it printed outcome 2 with its no-driver advice. Seen in `cargo test -p mocap-nn --features wgpu` on this machine. **Fixed** in `mocap_nn::smoke`: that refusal now means a device exists, the smoke operation runs on it (the adapter's facts are reported as not read), and `check` probes once per process. `tests/gpu.rs` was not affected — it asks the check before touching a device.
+4. **Nothing else.** Every ported block, head, backbone and loss ran forward on the first attempt, a `flex` checkpoint loads into a `wgpu` trainer through `save_state`/`load_state`, and SAM's perturb/restore runs unchanged.
+
+#### Training throughput — a measurement, not the gate
+`examples/gpu_throughput.rs` times `BurnTrainer::train_step` on one fixed batch: the host-to-device upload, the forward pass, the loss with its scalar read-backs, the backward pass and the SGD update — twice over under SAM — with the clock stopped after `Device::sync`. The model is the prototype's shape: `HeadConfig::prototype()` (a 320-channel 7x7 deepest map, five slots, four heads) on 224x224 inputs, batch 64, behind the from-scratch `YoloBackbone` or a randomly initialised ConvNeXt-V2 atto. The batch is **seeded noise** — there is no dataset — so data loading and augmentation are outside every figure. `--infer` times `predict` instead, for scale.
+
+```
+nix develop -c cargo run --release -p mocap-burn --features wgpu[,fusion,autotune] --example gpu_throughput -- \
+    --backend wgpu --backbone yolo|convnext-atto --batch 64 --steps 5 --repeats 5 --warmup 2 [--sam|--infer]
+nix develop -c cargo run --release -p mocap-burn --features wgpu --example gpu_throughput -- \
+    --backend flex --backbone yolo|convnext-atto --batch 64 --steps 1 --repeats 3 --warmup 1 [--sam|--infer]
+```
+
+Images per second, seed 0. Each `wgpu` cell is the **median of each of three runs** (a run is five repeats of five steps) and, in brackets, the slowest and fastest single repeat across all three. `flex` was run once, three repeats of one step.
+
+| backbone, step | `flex` | `wgpu` | `wgpu` + fusion + autotune |
+| --- | --- | --- | --- |
+| Yolo, plain SGD | 3.8 [3.7 – 4.9] | 35.2 / 48.9 / 46.4 [27.4 – 49.4] | 207.5 / 120.4 / 137.9 [102.8 – 208.5] |
+| Yolo, SGD + SAM (rho 0.4, adaptive) | 2.4 [2.4 – 2.5] | 14.5 / 16.6 / 16.2 [12.3 – 22.6] | 41.4 / 69.0 / 46.2 [38.2 – 82.4] |
+| ConvNeXt-V2 atto, plain SGD | 3.8 [3.3 – 3.8] | 24.5 / 33.8 / 32.0 [23.0 – 34.6] | 98.5 / 130.8 / 148.1 [87.2 – 175.3] |
+| ConvNeXt-V2 atto, SGD + SAM | not measured | 14.9 / 14.9 / 13.0 [10.7 – 17.2] | 53.0 / 51.2 / 42.3 [23.0 – 81.4] |
+| Yolo, forward only | 15.8 [15.4 – 16.1] | 181.6 / 184.6 / 165.5 [162.5 – 185.5] | 205.4 / 251.3 / 310.5 [189.6 – 337.0] |
+| ConvNeXt-V2 atto, forward only | 9.3 [7.2 – 9.9] | 212.7 / 211.7 / 211.6 [192.8 – 215.3] | 407.4 / 326.9 / 373.1 [311.3 – 417.5] |
+
+**What can be said.** On this machine `wgpu` trains the detector roughly an order of magnitude faster than `flex` as the workspace builds it, and fusion plus autotune are worth a further factor of about three to four on a plain SGD step. The spread is the caveat in both directions: the fused configuration's three medians for one cell range over almost a factor of two, the second run started with the card reading 100 % busy from another process, and `flex` was competing for its cores with other builds the whole time, which flatters the GPU.
+
+**What cannot be said: whether the gate passes.** The gate is throughput *relative to PyTorch*. No PyTorch baseline was measured — the dev shell has no PyTorch and nobody has run the legacy trainer on this card — and no acceptable factor has been agreed. These are absolute figures on a busy machine; they are the numerator of a ratio with no denominator. What they do settle is narrower: a training step runs on `wgpu`, and which Burn configuration is measured matters more than anything else about the measurement, so a baseline comparison must name it.
+
+**Why the unfused build is slow**, measured rather than guessed. CubeCL's profiler (`CUBECL_DEBUG_OPTION=profile`) over exactly one ConvNeXt-atto training step at batch 8 logs **6,970 kernel launches** and 353.64 ms of device time. 4,746 of the launches are elementwise — `KernelBinop` 2,744, `KernelScalarBinop` 1,520, `UnaryFloat` 482 — and together cost 23.97 ms; fusing those is what fusion is for. The device time is elsewhere: `ReduceKernel` 196.30 ms over 699 launches (the sums and means of LayerNorm, GRN, the BatchNorm statistics and every broadcast's backward), `MatmulEntry` 71.48 ms over 248, `DirectConv2dKernel` 44.05 ms over 80, `ConvTranspose2dDirectNhwcKernel` 12.24 ms over 39. One exploratory unprofiled run of that configuration read 11.7 images/s, about 0.7 s a step, which would put roughly half the step outside device time; that comparison is across two runs and is an estimate. One profile, one step, one batch size, and the step profiled was the process's first, so only its device times are quoted and not its wall time.
+
+**What fusion and autotune cost.**
+- *Warm-up.* The first two steps of a process took 3.7 – 15.2 s without them and **50 – 99 s** with them, in every one of the twelve fused training runs. That is shader generation and kernel timing, paid again by each process here; nothing was done to persist it.
+- *Reproducibility.* Without them the same seed printed the same last loss in all three runs (`0.7947023` for Yolo SGD). With them it printed `0.79470205`, `0.7935115` and `0.794385`. Inferred, not verified: autotune picks kernels by timing, timings vary on a shared machine, and a different kernel sums in a different order.
+- *Agreement with `flex`*: unchanged at the tolerances asserted (above), from one run — and autotune's kernel choice was seen to vary between processes, so one run is one sample of it.
+
+**SAM costs more than its two passes.** A SAM step is two forward-backward passes, so half the SGD throughput is the expectation; measured, it is about a third without fusion and anywhere from a fifth to somewhat over a half with it. `mocap_nn::sam`'s norm visitor reads one scalar back from the device **per parameter tensor** (`into_scalar` inside `NormVisitor::visit_float`), which on a GPU is one synchronisation per tensor. That the read-backs exist is read off the code; that they account for the gap is inferred and was not measured, and the visitor was left alone because summing on the device instead changes the rounding of every SAM figure asserted on `flex`.
+
+#### VRAM footprint
+`examples/gpu_vram.rs`, one model per process — the allocator's pools only grow, so a second model in the same process would be measured on top of the first one's high-water mark. Three sources side by side, because they answer different questions: what was **sized up front** (the parameter count times four bytes, and for the detector the activation values `BurnTrainer::calibrate` counts at its sites — arithmetic, no device); **Burn's accounting** (`Device::memory_pool_usage`: bytes handed to live tensors, and bytes reserved from the driver with pages kept for reuse, sampled after every step); and **the kernel's** (amdgpu's per-process `drm-memory-vram` from `/proc/self/fdinfo`, which is what the process costs the card, shader and pipeline objects included). The device-wide `mem_info_vram_used` is printed and not tabulated: it moved by the same amount as the per-process figure while other processes held about a gigabyte of the card.
+
+```
+nix develop -c cargo run --release -p mocap-burn --features wgpu --example gpu_vram -- \
+    --model yolo|convnext-atto|segmentation|simcc|smplx --mode infer|train --batch N [--steps 8]
+```
+
+MiB, `--features wgpu`, eight steps each. A process with the device open and no model reads **42.89** from the kernel and 8.05 reserved by the allocator; every row below includes that.
+
+| model, mode, batch | weights, sized | activations, sized | allocator in use | allocator reserved, peak | process VRAM (kernel) |
+| --- | --- | --- | --- | --- | --- |
+| Yolo detector, inference, 1 | 42.98 | 9.30 | 43.01 | 76.12 | 171.43 / 168.84 |
+| Yolo detector, inference, 8 | 42.98 | 74.43 | 43.01 | 208.12 | 337.26 / 333.24 |
+| Yolo detector, training (plain SGD), 8 | 42.98 | 74.43 | 85.62 | 824.12 | 1310.04 / 1308.75 |
+| Yolo detector, training, 64 | 42.98 | 595.46 | 85.62 | 5472.12 | 5574.09 / 5574.07 |
+| ConvNeXt-V2 atto detector, inference, 1 | 37.74 | 2.19 | 37.78 | 70.86 | 214.75 / 187.50 |
+| ConvNeXt-V2 atto detector, inference, 8 | 37.74 | 17.49 | 37.78 | 202.86 | 315.55 / 329.84 |
+| ConvNeXt-V2 atto detector, training, 8 | 37.74 | 17.49 | 75.14 | 972.87 | 1581.67 / 1571.27 |
+| ConvNeXt-V2 atto detector, training, 64 | 37.74 | 139.92 | 75.14 | 6670.87 | 6778.05 / 6775.46 |
+| `SegmentationHead`, inference, 1 | 0.24 | not counted | 0.25 | 11.21 | 80.35 / 95.88 |
+| `SimccHead`, inference, 1 | 0.37 | not counted | 0.37 | 11.12 | 100.86 / 95.69 |
+| `SmplxHead`, inference, 1 | 0.11 | not counted | 0.12 | 8.90 | 100.88 / 118.82 |
+
+**No Live tier is in this table, because none exists.** The distilled, re-parameterised Live student is unbuilt (`Backbones`, `VIS-7`), so "the footprint is reported per tier" (`Model tiers and Live budget`) is met for the models that exist: the two detectors, which are Transfer-side candidates at the prototype's shape, and the three M2 heads alone on synthetic feature maps at the cascade's default config. Nothing here is compared against the Live VRAM cap — that cap is a fraction of a reference machine [DEC-11](../../docs/adr/dec-11-reference-machine.md) has not named.
+
+What the table shows:
+- **The up-front figure predicts the weights and nothing else.** Allocator bytes in use after a forward pass are the weights to within 0.04 MiB, and in training twice that (consistent with one optimiser buffer per weight; inferred from the factor, not traced). But the activation count is not a footprint: going from batch 1 to batch 8 adds 132.00 MiB of reservation to either detector, 18.86 MiB per image, against 9.30 MiB per image counted for Yolo and 2.19 for ConvNeXt, which has 31 sites to Yolo's 59 — the count follows where the sites are, and the allocation does not. A tier that reserves VRAM "up front from the selected tier" ([modes](../../docs/modes.md)) cannot do it from this count.
+- **Reservation is the step's high-water mark and stays.** Training at batch 64 reserves 5.4 – 6.6 GiB while 75 – 86 MiB is live between steps. It grows once, between the first step and the second (3,064 to 5,472 MiB for Yolo), and a 40-step trace then reads 5,472 MiB after every step: a pool that settles, not a leak.
+- **The kernel's figure is higher than the allocator's**, by 95 MiB (Yolo inference, batch 1) to 609 MiB (ConvNeXt training, batch 8). The difference is everything the allocator does not own — pipelines, staging buffers, the driver's own — and it is the kernel's figure a budget would be charged.
+- **Weights arrive lazily.** After the model is built the allocator holds 0.45 MiB; the 43 MiB appear with the first forward pass. A footprint read before the first step is not the model's.
+
+**Spread.** The whole table was run twice, an hour apart. Every allocator figure repeated to the hundredth of a MiB, which is what a deterministic allocator on a fixed graph should do. The kernel's figure did not: it is given as `first / second` run, agrees to a few MiB for the detectors in training, and differs by up to 27 MiB (ConvNeXt inference, batch 1) and by 18 MiB in either direction for the heads — whose rows are therefore mostly the process's fixed cost, about 80 – 120 MiB, rather than anything about the head. The detectors' parameter counts are 11,265,884 (Yolo) and 9,893,144 (ConvNeXt-V2 atto) including the prototype head; the heads' are 62,936, 96,720 and 29,612. Fusion and autotune were not measured for memory.
+
+#### Op coverage and the deformable-attention spike (`BURN-6`)
+The five named ops, then the spike. **None needs a custom kernel to run**; one would be faster with one.
+
+| op | on `flex` | across backends |
+| --- | --- | --- |
+| depthwise conv, LayerNorm, GELU, GRN | `tests/ops.rs`: ConvNeXt-V2, where all four live, against a scalar `f64` oracle of the network written out as loops — worst deviation 5.8e-7 on maps peaking at 1.7 – 3.5. Dropping GRN from the oracle moves the deepest map by 3.1, and making the depthwise kernel read the neighbouring channel by 0.80, so the assertion would notice either. | ConvNeXt-V2 forward at two widths, and a training step through it for the four backward passes (table above). |
+| RoIAlign | `sampling::roi_align`, new: the `aligned` form over `grid_sample_2d`, against a scalar oracle on a non-square map with non-square, fractional and frame-leaving boxes at three `RoiConfig`s (worst 9.2e-7), and a ramp test that pins the half-cell convention without the oracle. | 8 RoIs to 14x14 at stride 16: 1.9e-6 of the peak. |
+| deformable attention's sampling core | `sampling::deformable_sample`, new: per-query bilinear reads at learned locations, weighted and summed, against a scalar oracle including locations outside the map (6.0e-7), and **its gradient with respect to the sampling locations against central differences** (worst 3.4e-4 on components up to 4.8). | Forward 8.7e-8 of the peak; the location gradient 2.2e-7. |
+
+**RoIAlign is written and not wired.** `SmplxHead` still takes an already-aligned patch; nothing calls `roi_align` between step 2's boxes and step 3's head, because there is no cascade to call it from. Two stated deviations from torchvision: the boxes are plain data, so no gradient flows into them, and a sample outside the map reads the border value where torchvision zeroes one more than a cell outside — a difference only for a box that leaves the frame. It gathers the map once per RoI, which is fine for eight instances and not for hundreds of proposals.
+
+**The spike's question was whether Burn's `wgpu` backend can express and run bilinear sampling at learned offsets, and how fast.** `examples/gpu_sampling.rs`: one 40x40 stride-16 map of a 640 px frame, 256 channels, two images; every one of the 1,600 positions a query reading 32 locations (eight heads of four points — a Deformable DETR encoder layer's sampling), beside dense attention over the same 1,600 tokens (`MultiHeadAttention`, eight heads), which is what deformable attention exists to be cheaper than. Milliseconds per call, median of 20 after one discarded, each call ending in a scalar read-back; two runs of each, as `a / b`.
+
+```
+nix develop -c cargo run --release -p mocap-burn --features wgpu[,fusion,autotune] --example gpu_sampling -- --backend both --repeats 20
+```
+
+| | `flex` | `wgpu` | `wgpu` + fusion + autotune |
+| --- | --- | --- | --- |
+| `deformable_sample`, inference | 171.5 | 1.47 / 1.66 | 1.70 |
+| `deformable_sample`, forward + backward to features, weights and locations | 3146.5 | 45.2 / 45.4 | 66.3 |
+| dense attention, inference | 354.5 | 8.24 / 9.23 | 4.90 |
+| dense attention, forward + backward | 956.4 | 36.6 / 39.2 | 20.5 |
+| `roi_align`, 8 RoIs to 14x14, inference | 7.39 | 0.31 / 1.48 | 0.36 |
+| `roi_align`, forward + backward to features | 165.6 | 2.37 / 5.86 | 3.52 |
+
+`flex` and the fused build were run once. The two `roi_align` rows are sub-millisecond calls on a shared card and their two runs differ by a factor of two to five; read them as "about a millisecond" and no finer. The largest single-call range inside one run was 52.5 – 71.0 ms (fused `deformable_sample` backward).
+
+**The answer has two halves.**
+- **Inference: yes, natively, and fast.** `grid_sample_2d` is a CubeCL kernel in Burn 0.22 (`burn-cubecl`'s `kernel::grid_sample`), bilinear only, with all three padding modes. Sampling 102,400 locations costs about 1.5 ms, a fifth of dense attention over the same tokens in the unfused build.
+- **Training: yes, and through a slow path.** `burn-autodiff` 0.22.1 does not implement `float_grid_sample_2d`, so on an autodiff device the op falls back to the backend-generic reference decomposition (`burn-backend`'s `float_grid_sample_2d_ref`): the same arithmetic composed from slices, gathers and multiplies, and differentiated through those. Read off the source; the measurement agrees with it — forward plus backward costs about thirty times the forward kernel, where dense attention's ratio is about four, so **training through deformable sampling is slower than the dense attention it replaces** at this size (45 ms against 37 – 39 ms unfused; 66 ms against 21 ms fused, one run). The gradient is right — it matches central differences on `flex` and `flex` on `wgpu` — it is only expensive.
+
+So the roadmap's fallback, a custom CubeCL kernel, is **not needed for the op to exist, for inference, or for correctness**. It is what a *training-speed* requirement would call for: a `grid_sample_2d` backward (the scatter of each output gradient into its four taps, and the two location derivatives) registered as one autodiff node in place of the decomposition. That kernel was not written. Nothing in this workspace trains through deformable attention yet, there is no multi-scale multi-head layer around `deformable_sample`, and Burn's own `DeformConv2d` — which does have a CubeCL backward — was not measured.
 
 ## Backbones
 Strategy: reuse best-practice pretrained backbones rather than training from scratch.
@@ -137,9 +281,10 @@ one of them.
 
 Two deviations again. Multi-HMR's query comes from a **detection score map**, which does not
 exist at this seam — step 2 supplies the instance and step 3 gets a patch — so the query is the
-patch's own pooled summary. And the patch arrives **already aligned**: `RoIAlign` is not in this
-crate, it is `BURN-6`, so the head takes the RoI patch as its input rather than cutting it. That
-op now has a named consumer, which it did not have when `BURN-6` was written.
+patch's own pooled summary. And the patch arrives **already aligned**: nothing cuts it for this
+head, so it takes the RoI patch as its input rather than cutting one. The op has since been
+written for `BURN-6` — `sampling::roi_align`, see "Measured on `wgpu`" — and is **not wired in**:
+nothing calls it between step 2's boxes and this head.
 
 **Measured: three overfits, with the untrained figure beside each.** `tests/heads.rs`, on `flex`,
 Adam, a synthetic **feature map** rather than an image in every case — the head is what is
@@ -183,8 +328,10 @@ parameter vector; the segmentation head is never asked to match an instance
 to a target, because instance assignment is a matching problem and the synthetic batch is
 slot-ordered by construction; the keypoint head has no flip augmentation path through it; the
 SMPL-X head's parameters are never passed through a body model, because there is no SMPL-X model
-or weights here (`mocap_vision::smplx` is a name table, and says so); and no head has been run
-on a GPU, so the usual rule holds — no throughput, memory or cross-backend figure is claimed.
+or weights here (`mocap_vision::smplx` is a name table, and says so). On a GPU the three heads
+have been run for exactly two things, recorded under "Measured on `wgpu`": their forward pass and
+input gradient agree with `flex`, and their weights' footprint was read. No throughput figure is
+claimed for a head, and none of the overfits above has been run there.
 
 ## Losses and optimisation
 - Box: Wise-IoU / EIoU family (port `IouLoss`), L1 on keypoints with residual supervision at every refinement stage. Oracle: `mocap_train::loss`; tensor version: `mocap_burn::iou` (tested for equality, including SIoU only in the oracle).
@@ -363,7 +510,9 @@ carries as opaquely as the rest), and `TRAIN-3` and `CLI-1` have since landed on
 `mocap export --mode live` now writes a `fused` artefact at all three precisions — with `fused`
 derived from this fold rather than from the requested mode. **D11 is closed.**
 And every number above was measured on `flex`, on a detector three steps into training against
-itself: **no Live artefact has ever been run on a GPU or in an engine**, nothing here says a
+itself. The folded f32 detector has since been run on `wgpu`, where its four stages agree with
+`flex` to 2.2e-7 of the peak ("Measured on `wgpu`") — an agreement, not a timing, and of the f32
+model only: **no f16 or int8 artefact has been run on a GPU, and none in an engine**, nothing here says a
 folded model is accurate, and the f16/int8 deviations are deviations from this crate's own f32
 output, not a quality result. The int8 activation figures carry one more caveat of their own: the
 calibration batch is seeded noise at a brightness of 2.0 to 2.5, so the input site's range is
@@ -523,6 +672,16 @@ because most of them need a device and a trained-for-a-few-steps model:
   `mocap_nn::quant`'s own tests cover the mechanism: site naming, that a site outside a context
   is the identity, that a panicking pass leaves no context installed, and that a quantised
   activation reads back as `i8` values and one scale.
+- `ops.rs` — `BURN-6` on `flex`: ConvNeXt-V2 against a scalar `f64` oracle of the whole network
+  (depthwise conv, LayerNorm, exact-erf GELU, GRN), and that the oracle with GRN removed or the
+  depthwise kernel reading the wrong channel disagrees by far more than the tolerance.
+- `sampling.rs` — `roi_align` and `deformable_sample` against scalar oracles, the location
+  gradient against central differences, and the matmul-form bilinear resize against the native
+  op in value and in gradient, with a test that `flex` never takes the matmul form.
+- `gpu.rs` — cross-backend agreement, 18 tests, every one of which **skips with its reason**
+  without the `wgpu` feature or without a device; so in `cargo test -p mocap-burn` they pass
+  having asserted nothing, and only `nix develop -c cargo test -p mocap-burn --features wgpu`
+  on a machine with a driver runs them. Seven seconds there.
 
 No proptest; fixed seeds through `mocap_data::rng::Rng`. Burn's RNG seed is global to the device,
 so every file that seeds keeps a `static SERIAL: Mutex<()>` and holds it for the duration of such
@@ -544,4 +703,7 @@ criterion is asserted by a test, not when the code exists.
 
 ## Open questions
 - Is converting through safetensors enough for all chosen backbones, or will some need ONNX import?
-- Does Burn's wgpu backend support all ops needed (deformable attention is on the reading list)? Spike in M1; a device opens since 2026-12-28 and the spike has not been run.
+- Does Burn's wgpu backend support all ops needed (deformable attention is on the reading list)? Spiked on 2026-12-28 ("Measured on `wgpu`"): yes for inference, natively; yes for training, through a slow generic decomposition. Still open: whether anything will train through deformable attention, which is what would justify a custom backward kernel.
+- Should the workspace's `wgpu` build enable Burn's `fusion` and `autotune`? Measured: a factor of three to four on a training step, against a minute of warm-up per process and run-to-run results that are no longer bit-reproducible. Owner decision; both are opt-in features until it is taken.
+- What is the PyTorch baseline, on which card, and what factor of it is acceptable? The M1 throughput gate cannot return a verdict until both exist.
+- What makes `SmplxHead`'s input gradient agree a hundred times worse across backends than every other case (2.6e-4 of the peak)?
