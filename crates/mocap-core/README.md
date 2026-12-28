@@ -694,6 +694,49 @@ ignorable — an older daemon cannot decode a `Subscribe` that names it — so
 `align_rapier` says the daemon can align on the solver at all
 (`the_assist_stream_is_gated_on_its_capability`). One assist is **169 bytes** of CBOR.
 
+## `ADD-2`: the Physical Body, as a stream
+
+`Event::Body { session, body: TrackBody }` on `StreamKind::Body` carries the body a session's
+physics alignment simulates, one track per event, after each frame: `links: Vec<BodyShape>`,
+`pads: Vec<BodyPad>` and `contacts: Vec<BodyContact>`. It exists so a client can *draw* the
+body — the Blender addon's Physical Body overlay had nothing to draw, because nothing on the
+wire was a body.
+
+**The shapes are already posed.** A `BodyShape` is `Capsule { a, b, radius }`,
+`Box { centre, rotation, half }` or `Sphere { centre, radius }`, in world space, right-handed,
+Y-up, metres. The alternative was to send a `BodyState` and let the client pose the links, and
+it was not taken: a client would then need `mocap-physics`' body — which link is a capsule
+along its bone and which a box on its centre of mass, the dimensions, the pads — and a second
+copy of that in another language is the drift `ADD-8` removed for the rig. A pad carries its
+link, centre and radius; a contact its link, position, normal, force and depth, as the
+simulator reported them.
+
+**What the type does not say.** It is the body *the simulation holds*, not the pose the session
+publishes: the pose goes on through post-processing and retarget-out onto the session's
+character, and the body stays the canonical body where the simulator left it. And nothing in
+the type says a body exists — per `DEC-41` it does only while alignment refines a reference,
+and what a daemon does about a session with none is `mocap-daemon`'s (*The Physical Body, as a
+stream*).
+
+### Version impact: minor, with a capability
+
+A new `StreamKind` variant and a new `Event` variant, neither ignorable: an older daemon cannot
+decode a `Subscribe` naming `Body`, and an older client cannot decode the event. So
+`capability::BODY_STREAM` = `body_stream` gates the stream, and the event goes only to that
+stream's subscribers, so a client that never asks never receives it
+(`the_body_stream_is_gated_on_its_capability_and_moves_no_existing_bytes`, which also holds
+every earlier stream name and event to the bytes it had). `pads` and `contacts` are
+`#[serde(default)]` (`a_body_with_no_pads_and_no_contacts_decodes_from_its_links_alone`). A
+shape variant is **not** ignorable — `a_body_shape_is_named_and_an_unknown_one_is_refused` —
+so a fourth shape would need a capability of its own.
+
+**Cost, measured and not bounded.** The canonical body at rest with no contacts is 52 links (46
+capsules, 5 boxes, 1 sphere) and 2 pads: **3,218 bytes** of CBOR, **3,246** as the
+`ServerMessage` that carries it (`mocap-daemon`'s
+`encoding_cost_of_a_body_frame_is_recorded`) — about 31% of the 10,399-byte reference frame,
+per track per frame, and more with contacts. That is a debug stream's cost, paid only by a
+connection that subscribes; nothing here caps it.
+
 ## What still does not happen
 
 Each of these is a type and a test; the work that makes it *do* something is in another crate,

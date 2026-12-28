@@ -38,6 +38,7 @@ __all__ = [
     "CAPABILITY_SESSION_ARMATURE",
     "CAPABILITY_SESSION_ALIGN",
     "CAPABILITY_ALIGN_RAPIER",
+    "CAPABILITY_BODY_STREAM",
     "ADDITIVE_CAPABILITIES",
     "CANONICAL_SKELETON",
     "JointGroup",
@@ -59,6 +60,12 @@ __all__ = [
     "server_message_kind",
     "Commands",
     "StreamKind",
+    "AlignSimulator",
+    "align_request",
+    "BodyShape",
+    "body_shape",
+    "TrackBody",
+    "track_body",
     "Mode",
     "SessionState",
     "style",
@@ -103,6 +110,12 @@ CAPABILITY_SESSION_ARMATURE = "session_armature"
 CAPABILITY_SESSION_ALIGN = "session_align"
 #: The daemon was built with a solver and aligns on `"Rapier"`; without it that is refused.
 CAPABILITY_ALIGN_RAPIER = "align_rapier"
+#: `ADD-2`: the daemon sends `Event::Body` to a subscriber of `StreamKind.BODY` -- the Physical
+#: Body a session's alignment simulates. Gates the stream, for the reason `session_align` gates
+#: `Assist`: an older daemon cannot decode a `Subscribe` that names it. It says the daemon *can*
+#: send a body, not that a session has one: a session that does not align is refused when it
+#: subscribes, in the daemon's own words (`Runtime.body_refusal`).
+CAPABILITY_BODY_STREAM = "body_stream"
 
 #: `capability::ADDITIVE`, for a client that mirrors the list.
 ADDITIVE_CAPABILITIES = (
@@ -111,6 +124,7 @@ ADDITIVE_CAPABILITIES = (
     CAPABILITY_SESSION_ARMATURE,
     CAPABILITY_SESSION_ALIGN,
     CAPABILITY_ALIGN_RAPIER,
+    CAPABILITY_BODY_STREAM,
 )
 
 #: `mocap_core::topology::CANONICAL_BODY`: the topology id `PoseFrame.skeleton_id` carries for
@@ -224,7 +238,29 @@ class StreamKind:
     GOVERNOR = "Governor"
     #: Gated on `CAPABILITY_SESSION_ALIGN` (`DMN-21`).
     ASSIST = "Assist"
-    ALL = (FRAMES, POSES, ENGINE, GOVERNOR, ASSIST)
+    #: Gated on `CAPABILITY_BODY_STREAM` (`ADD-2`), and refused by a session that does not align.
+    BODY = "Body"
+    ALL = (FRAMES, POSES, ENGINE, GOVERNOR, ASSIST, BODY)
+
+
+class AlignSimulator:
+    """`protocol::AlignSimulator`: what a session's physics alignment runs on (`DMN-21`).
+
+    Not renamed by serde, so the variants keep their Rust spelling. `KINEMATIC` is the
+    dependency-free stand-in every daemon has -- its body cannot fall, so what it shows is the
+    body following the reference rather than a measurement of it -- and `RAPIER` is the solver,
+    which a daemon has only if it advertises `CAPABILITY_ALIGN_RAPIER` and refuses by name
+    otherwise.
+    """
+
+    KINEMATIC = "Kinematic"
+    RAPIER = "Rapier"
+    ALL = (KINEMATIC, RAPIER)
+
+
+def align_request(simulator: str) -> Any:
+    """`protocol::AlignRequest`, for `session_options(align=...)`."""
+    return {"simulator": simulator}
 
 
 class Mode:
@@ -447,6 +483,201 @@ def rig_description(payload: Any) -> RigDescription:
     )
 
 
+class BodyShape:
+    """One link's collision shape, as `protocol::BodyShape` poses it in world space (`ADD-2`).
+
+    **mocap-core's conventions -- right-handed, Y-up, metres** -- so a Blender caller converts
+    with `convert` before drawing; `ui/overlay.py` is the caller that does.
+
+    `kind` is the variant's own name and decides which fields mean something:
+
+    * `CAPSULE` -- a cylinder from `a` to `b` capped with spheres of `radius`;
+    * `BOX` -- at `centre`, its axes the columns of `rotation` (`[x, y, z, w]`), with half
+      extents `half` along them;
+    * `SPHERE` -- at `centre`, of `radius`.
+
+    Everything is already resolved by the daemon: nothing here knows that a capsule spans a
+    bone or that a box sits on a link's centre of mass, which are `mocap-physics`' rules and
+    would be a second copy of them (`ADD-8`'s lesson, applied to the body).
+    """
+
+    CAPSULE = "Capsule"
+    BOX = "Box"
+    SPHERE = "Sphere"
+    KINDS = (CAPSULE, BOX, SPHERE)
+
+    __slots__ = ("kind", "a", "b", "centre", "rotation", "half", "radius")
+
+    def __init__(
+        self,
+        kind: str,
+        a=None,
+        b=None,
+        centre=None,
+        rotation=None,
+        half=None,
+        radius: float = 0.0,
+    ) -> None:
+        def floats(value):
+            return None if value is None else tuple(float(c) for c in value)
+
+        self.kind = kind
+        self.a = floats(a)
+        self.b = floats(b)
+        self.centre = floats(centre)
+        self.rotation = floats(rotation)
+        self.half = floats(half)
+        self.radius = float(radius)
+
+    def __eq__(self, other: Any) -> bool:
+        if not isinstance(other, BodyShape):
+            return NotImplemented
+        return all(getattr(self, f) == getattr(other, f) for f in self.__slots__)
+
+    def __repr__(self) -> str:  # pragma: no cover - diagnostics only
+        fields = ", ".join(
+            f"{f}={getattr(self, f)}"
+            for f in self.__slots__[1:]
+            if getattr(self, f) not in (None, 0.0)
+        )
+        return f"BodyShape({self.kind}, {fields})"
+
+
+def _vector(value: Any, length: int) -> bool:
+    return isinstance(value, (list, tuple)) and len(value) == length
+
+
+def body_shape(payload: Any) -> BodyShape | None:
+    """Decode one `protocol::BodyShape`, or `None` for one this addon cannot read.
+
+    `None` -- for a variant this addon has never heard of, or one missing a field it needs --
+    is **counted by the caller, never drawn as something else**: `TrackBody.unreadable` is that
+    count and the Debug panel reports it, because a body drawn with a link silently missing
+    reads as a body that has no such link. The Rust side refuses an unknown shape outright
+    (which is why adding one needs a capability); this is the same refusal, made per link so
+    the links that *were* read are still drawn.
+    """
+    if not isinstance(payload, dict) or len(payload) != 1:
+        return None
+    kind, body = next(iter(payload.items()))
+    if not isinstance(body, dict):
+        return None
+    radius = body.get("radius")
+    if kind == BodyShape.CAPSULE:
+        a, b = body.get("a"), body.get("b")
+        if _vector(a, 3) and _vector(b, 3) and radius is not None:
+            return BodyShape(kind, a=a, b=b, radius=radius)
+    elif kind == BodyShape.BOX:
+        centre, rotation, half = body.get("centre"), body.get("rotation"), body.get("half")
+        if _vector(centre, 3) and _vector(rotation, 4) and _vector(half, 3):
+            return BodyShape(kind, centre=centre, rotation=rotation, half=half)
+    elif kind == BodyShape.SPHERE:
+        centre = body.get("centre")
+        if _vector(centre, 3) and radius is not None:
+            return BodyShape(kind, centre=centre, radius=radius)
+    return None
+
+
+class TrackBody:
+    """A decoded `protocol::TrackBody`: one track's Physical Body after one frame (`ADD-2`).
+
+    The body **the simulation holds**, which is not the pose the session publishes: the pose
+    goes on through post-processing and retarget-out onto the session's character, while this
+    stays the canonical body where the solver left it. So it is drawn in the session's world
+    frame and is not expected to sit exactly on the character.
+
+    * `links` -- one `BodyShape` per rigid link that could be read, in the body's own order;
+    * `pads` -- `(centre, radius)` per contact pad (the heel of a foot), world space;
+    * `contacts` -- `(position, normal, force)` per ground contact after the frame;
+    * `unreadable` -- how many links arrived in a shape this addon cannot read.
+    """
+
+    __slots__ = (
+        "track_id",
+        "frame_index",
+        "timestamp",
+        "links",
+        "pads",
+        "contacts",
+        "unreadable",
+    )
+
+    def __init__(
+        self,
+        track_id: int,
+        frame_index: int,
+        timestamp: float,
+        links=(),
+        pads=(),
+        contacts=(),
+        unreadable: int = 0,
+    ) -> None:
+        self.track_id = int(track_id)
+        self.frame_index = int(frame_index)
+        self.timestamp = float(timestamp)
+        self.links: tuple[BodyShape, ...] = tuple(links)
+        self.pads: tuple[tuple, ...] = tuple(pads)
+        self.contacts: tuple[tuple, ...] = tuple(contacts)
+        self.unreadable = int(unreadable)
+
+    def summary(self) -> str:
+        """One line for the Debug panel: what this body is made of."""
+        line = f"track {self.track_id}: {len(self.links)} link(s)"
+        if self.pads:
+            line += f", {len(self.pads)} pad(s)"
+        line += f", {len(self.contacts)} contact(s)"
+        if self.unreadable:
+            line += f", {self.unreadable} link(s) in a shape this addon cannot read"
+        return line
+
+    def __repr__(self) -> str:  # pragma: no cover - diagnostics only
+        return f"TrackBody({self.summary()}, frame {self.frame_index})"
+
+
+def track_body(payload: Any) -> TrackBody | None:
+    """Decode `Event::Body`'s `body` (the `TrackBody` struct), or `None` if it is not one.
+
+    Converts nothing: the positions stay in mocap-core's axes and metres, exactly as
+    `rig_description` leaves a `RestBone`. A pad or a contact missing its position is dropped
+    rather than placed at the origin -- zeros are a position.
+    """
+    if not isinstance(payload, dict) or "links" not in payload:
+        return None
+    links = []
+    unreadable = 0
+    for raw in payload.get("links") or ():
+        shape = body_shape(raw)
+        if shape is None:
+            unreadable += 1
+        else:
+            links.append(shape)
+    pads = [
+        (tuple(float(c) for c in pad["centre"]), float(pad.get("radius", 0.0)))
+        for pad in payload.get("pads") or ()
+        if isinstance(pad, dict) and _vector(pad.get("centre"), 3)
+    ]
+    contacts = [
+        (
+            tuple(float(c) for c in contact["position"]),
+            tuple(float(c) for c in contact["normal"]),
+            float(contact.get("force", 0.0)),
+        )
+        for contact in payload.get("contacts") or ()
+        if isinstance(contact, dict)
+        and _vector(contact.get("position"), 3)
+        and _vector(contact.get("normal"), 3)
+    ]
+    return TrackBody(
+        payload.get("track_id", 0),
+        payload.get("frame_index", 0),
+        payload.get("timestamp", 0.0),
+        links,
+        pads,
+        contacts,
+        unreadable,
+    )
+
+
 # --------------------------------------------------------------------------------------
 # Payload builders
 # --------------------------------------------------------------------------------------
@@ -470,20 +701,31 @@ def session_options(
     tier: str | None = None,
     engine_rate_hz: float | None = None,
     target: Any = None,
+    align: Any = None,
 ) -> Any:
     """`protocol::SessionOptions`. `target` is `target_character(...)` or `None` (`CORE-10`).
 
     `None` means the session's poses stay canonical, which is also what a daemon predating the
     field does with it: `#[serde(default)] Option<TargetCharacter>`, so the key is ignorable and
     carrying it is a minor bump.
+
+    `align` is `align_request(...)` or `None` (`DMN-21`): physics alignment for this session,
+    which is what gives it a Physical Body to stream (`ADD-2`). **The key is left out when there
+    is no request**, unlike every other optional field here, because that is what the Rust type
+    does -- `#[serde(skip_serializing_if = "Option::is_none")]` -- so a session that asks for no
+    alignment is byte for byte the message it was before the field existed, which the golden
+    vectors in `tests/test_protocol.py` hold.
     """
-    return {
+    options = {
         "mode": mode,
         "tier": tier,
         "source": source,
         "engine_rate_hz": engine_rate_hz,
         "target": target,
     }
+    if align is not None:
+        options["align"] = align
+    return options
 
 
 #: `protocol::TARGET_SCHEMA`: the schema a `target_character` description is at.

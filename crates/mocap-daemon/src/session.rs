@@ -164,7 +164,29 @@ impl Session {
             .map(|c| c.path().display().to_string())
     }
 
-    pub fn subscribe(&self, connection: u64, streams: Vec<StreamKind>, outbox: Arc<Outbox>) {
+    /// Replace `connection`'s subscription with `streams`.
+    ///
+    /// Refused, with the subscription the connection already has left as it was, when `streams`
+    /// names [`StreamKind::Body`] and this session does not align (`ADD-2`): the Physical Body
+    /// exists only while alignment refines a reference (`DEC-41`), so there is nothing to
+    /// send, and a subscription that could never deliver would read as a body that is merely
+    /// late. `StreamKind::Assist` on such a session is answered with silence instead, and stays
+    /// so: that is what `DMN-21` shipped, and its figures are a report, not something a client
+    /// waits to draw.
+    pub fn subscribe(
+        &self,
+        connection: u64,
+        streams: Vec<StreamKind>,
+        outbox: Arc<Outbox>,
+    ) -> Result<(), String> {
+        if streams.contains(&StreamKind::Body) && self.align.is_none() {
+            return Err(format!(
+                "session {} does not align, so it has no Physical Body to stream: the body \
+                 exists only while physics alignment refines the session's motion. Create the \
+                 session with `align` (or start the daemon with one) to subscribe to `Body`",
+                self.id
+            ));
+        }
         let mut subs = self.subscribers.lock().expect("lock");
         subs.retain(|s| s.connection != connection);
         subs.push(Subscriber {
@@ -172,6 +194,16 @@ impl Session {
             streams,
             outbox,
         });
+        Ok(())
+    }
+
+    /// Whether any subscriber asked for `kind`.
+    fn wanted(&self, kind: StreamKind) -> bool {
+        self.subscribers
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|s| s.streams.contains(&kind))
     }
 
     pub fn unsubscribe(&self, connection: u64) {
@@ -386,6 +418,7 @@ impl Session {
         let mut validator = mocap_core::validate::StreamValidator::default();
         let mut engine_out = vec![];
         let mut assists = vec![];
+        let mut bodies = vec![];
         while let Some(input) = self.input.pop() {
             let (frame, arrived) = match input {
                 Input::Calibration(c) => {
@@ -419,6 +452,9 @@ impl Session {
                 tracing::warn!(session = self.id, "recording: {e}");
             }
             let style = self.style.lock().expect("lock").clone();
+            // The Physical Body is posed only for a frame somebody will be sent it for
+            // (`ADD-2`); asked per frame, so a subscriber that joins mid-session gets the next.
+            stages.mapper.capture_bodies(self.wanted(StreamKind::Body));
             let poses: Vec<_> = stages
                 .mapper
                 .map(&frame, &style)
@@ -440,6 +476,7 @@ impl Session {
             // Physics alignment's figures for this frame (`DMN-21`), after its poses so a client
             // has the pose an assist belongs to by the time the assist arrives.
             stages.mapper.drain_assists(&mut assists);
+            stages.mapper.drain_bodies(&mut bodies);
             for p in poses {
                 stages.engine.push(p.clone(), &mut engine_out);
                 self.publish(
@@ -457,6 +494,17 @@ impl Session {
                     Event::Assist {
                         session: self.id,
                         assist,
+                    },
+                    false,
+                );
+            }
+            // And the body each of those poses was read from, in the same order.
+            for body in bodies.drain(..) {
+                self.publish(
+                    StreamKind::Body,
+                    Event::Body {
+                        session: self.id,
+                        body,
                     },
                     false,
                 );
@@ -673,7 +721,8 @@ mod tests {
             env(&rig, 16),
         );
         let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
-        s.subscribe(1, vec![StreamKind::Poses], outbox.clone());
+        s.subscribe(1, vec![StreamKind::Poses], outbox.clone())
+            .unwrap();
         // Two subjects held at different elbow angles for several frames.
         for i in 0..4 {
             assert!(s.push_frame(frame(&rig, i, &[(1, 0.0), (2, 0.6)])));
@@ -707,7 +756,7 @@ mod tests {
             env(&rig, 4),
         );
         let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
-        s.subscribe(1, vec![], outbox.clone());
+        s.subscribe(1, vec![], outbox.clone()).unwrap();
         assert_eq!(s.state(), SessionState::Idle);
         s.start_capture().expect("start");
         assert_eq!(s.state(), SessionState::Capturing);
@@ -925,7 +974,8 @@ mod tests {
             env(&rig, 32),
         );
         let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
-        s.subscribe(1, vec![StreamKind::Engine], outbox.clone());
+        s.subscribe(1, vec![StreamKind::Engine], outbox.clone())
+            .unwrap();
         for i in 0..9 {
             assert!(s.push_frame(frame(&rig, i, &[(1, 0.1)])));
         }
@@ -961,7 +1011,8 @@ mod tests {
             1,
             vec![StreamKind::Poses, StreamKind::Engine],
             outbox.clone(),
-        );
+        )
+        .unwrap();
         for i in 0..8 {
             assert!(s.push_frame(frame(&rig, i, &[(1, 0.1)])));
         }
@@ -1021,7 +1072,8 @@ mod tests {
             env(&rig, 32),
         );
         let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
-        s.subscribe(1, vec![StreamKind::Engine], outbox.clone());
+        s.subscribe(1, vec![StreamKind::Engine], outbox.clone())
+            .unwrap();
         let root = [0.2f32, 1.3, 0.4];
         for i in 0..4 {
             let mut f = Frame::new("session", i, i as f64 / 30.0);
@@ -1167,10 +1219,12 @@ mod tests {
         );
         let first: Arc<Outbox> = Arc::new(Queue::new(16));
         let second: Arc<Outbox> = Arc::new(Queue::new(16));
-        s.subscribe(1, vec![StreamKind::Poses], first.clone());
+        s.subscribe(1, vec![StreamKind::Poses], first.clone())
+            .unwrap();
         // The same connection re-subscribing replaces its earlier registration rather than
         // doubling every event.
-        s.subscribe(1, vec![StreamKind::Poses], second.clone());
+        s.subscribe(1, vec![StreamKind::Poses], second.clone())
+            .unwrap();
         s.push_frame(frame(&rig, 0, &[(1, 0.2)]));
         assert!(drain_poses(&second, 1).len() == 1);
         assert!(first.is_empty(), "the replaced outbox must get nothing");
@@ -1242,7 +1296,8 @@ mod tests {
             1,
             vec![StreamKind::Frames, StreamKind::Governor],
             outbox.clone(),
-        );
+        )
+        .unwrap();
         let mut i = 0;
         let give_up = Instant::now() + Duration::from_secs(60);
         while step.load(Ordering::SeqCst) == 0 {
@@ -1299,7 +1354,8 @@ mod tests {
             env(&rig, 8),
         );
         let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
-        s.subscribe(1, vec![StreamKind::Poses], outbox.clone());
+        s.subscribe(1, vec![StreamKind::Poses], outbox.clone())
+            .unwrap();
         // Two frames claiming the same index: the stream validator rejects the second.
         s.push_frame(frame(&rig, 0, &[(1, 0.1)]));
         s.push_frame(frame(&rig, 0, &[(1, 0.1)]));
@@ -1343,7 +1399,8 @@ mod tests {
             env(&rig, 64),
         );
         let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
-        s.subscribe(1, vec![StreamKind::Poses], outbox.clone());
+        s.subscribe(1, vec![StreamKind::Poses], outbox.clone())
+            .unwrap();
         s.set_style(style.clone());
         for f in frames {
             s.push_frame(f.clone());
@@ -1414,7 +1471,8 @@ mod tests {
             .expect("a scaled canonical conforms");
         let s = Session::new(1, opts, "canonical".into(), stages, env(&rig, 64));
         let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
-        s.subscribe(1, vec![StreamKind::Poses], outbox.clone());
+        s.subscribe(1, vec![StreamKind::Poses], outbox.clone())
+            .unwrap();
         for f in &frames {
             s.push_frame(f.clone());
         }
@@ -1503,7 +1561,8 @@ mod tests {
             env(&rig, 64),
         );
         let outbox: Arc<Outbox> = Arc::new(Queue::new(256));
-        s.subscribe(1, vec![StreamKind::Poses], outbox.clone());
+        s.subscribe(1, vec![StreamKind::Poses], outbox.clone())
+            .unwrap();
         s.set_style(Style {
             s: 1.0,
             camera: Some("front".into()),

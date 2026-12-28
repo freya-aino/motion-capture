@@ -18,6 +18,18 @@
 //! what a session actually aligns on, read off its mapper, and a session whose stages would not
 //! do what it asked is refused rather than run unaligned.
 //!
+//! # The body, for a client that wants to see it
+//!
+//! While a session aligns, its Physical Body exists, and a subscriber of [`StreamKind::Body`]
+//! is sent it (`ADD-2`): one [`Event::Body`] per track per frame, every link's collision shape
+//! posed in world space by [`track_body`], with the contact pads and the ground contacts. It is
+//! the body the simulation holds, read after the frame's last step — not the pose the session
+//! publishes, which goes on through post-processing and retarget-out. Nothing is posed unless
+//! someone is subscribed ([`Mapper::capture_bodies`]), and a session that does not align has no
+//! body, so subscribing to the stream there is refused rather than answered with silence.
+//!
+//! [`Event::Body`]: mocap_core::protocol::Event::Body
+//! [`StreamKind::Body`]: mocap_core::protocol::StreamKind::Body
 //! [`Event::Assist`]: mocap_core::protocol::Event::Assist
 //! [`StreamKind::Assist`]: mocap_core::protocol::StreamKind::Assist
 //! [`capability::SESSION_ALIGN`]: mocap_core::protocol::capability::SESSION_ALIGN
@@ -39,10 +51,12 @@
 use crate::pipeline::Mapper;
 use mocap_core::calibration::Calibration;
 use mocap_core::pose::PoseFrame;
-use mocap_core::protocol::{AlignSimulator, Style, TrackAssist};
+use mocap_core::protocol::{
+    AlignSimulator, BodyContact, BodyPad, BodyShape, Style, TrackAssist, TrackBody,
+};
 use mocap_core::stream::Frame;
 use mocap_physics::align::{AlignOptions, AlignReport, Aligner, body_for};
-use mocap_physics::{Body, KinematicBackend, PhysicsBackend, PhysicsError};
+use mocap_physics::{Body, KinematicBackend, PhysicsBackend, PhysicsError, Shape};
 use mocap_rig::Rig;
 use std::collections::BTreeMap;
 
@@ -96,6 +110,69 @@ impl AlignBackend {
     }
 }
 
+/// The body `backend` holds in environment 0, as the protocol carries it (`ADD-2`): every
+/// link's collision shape posed in world space, the contact pads, and the contacts of the last
+/// step.
+///
+/// This is the one place a link's frame conventions are resolved for a client — a capsule from
+/// the bone's head along its local +Y, a box and a sphere on the link's centre of mass, as
+/// [`mocap_physics::Shape`] defines them — so that no client mirrors them.
+pub fn track_body<B: PhysicsBackend>(
+    backend: &B,
+    track_id: u64,
+    frame_index: u64,
+    timestamp: f64,
+) -> TrackBody {
+    let body = backend.body();
+    let w = backend.state(0).world(body);
+    let mut links = Vec::with_capacity(body.links.len());
+    let mut pads = Vec::new();
+    for (i, l) in body.links.iter().enumerate() {
+        links.push(match l.shape {
+            Shape::Capsule { radius, length } => BodyShape::Capsule {
+                a: w.heads[l.joint],
+                b: w.point(l.joint, [0.0, length, 0.0]),
+                radius,
+            },
+            Shape::Box { half } => BodyShape::Box {
+                centre: w.point(l.joint, l.com_local),
+                rotation: w.rotations[l.joint],
+                half,
+            },
+            Shape::Sphere { radius } => BodyShape::Sphere {
+                centre: w.point(l.joint, l.com_local),
+                radius,
+            },
+        });
+        for &(centre, radius) in &l.pads {
+            pads.push(BodyPad {
+                link: i as u32,
+                centre: w.point(l.joint, centre),
+                radius,
+            });
+        }
+    }
+    let contacts = backend
+        .contacts(0)
+        .iter()
+        .map(|c| BodyContact {
+            link: c.link as u32,
+            position: c.position,
+            normal: c.normal,
+            force: c.force,
+            depth: c.depth,
+        })
+        .collect();
+    TrackBody {
+        track_id,
+        frame_index,
+        timestamp,
+        links,
+        pads,
+        contacts,
+    }
+}
+
 /// Aligns every pose an inner mapper produces, one [`Aligner`] per track.
 pub struct AlignedMapper<M: Mapper> {
     inner: M,
@@ -110,6 +187,10 @@ pub struct AlignedMapper<M: Mapper> {
     /// at most [`MAX_PENDING`]: a mapper used outside a session, which nobody drains, keeps the
     /// newest rather than growing for ever.
     pending: Vec<TrackAssist>,
+    /// Whether to pose each track's body after its frame ([`Mapper::capture_bodies`]).
+    capture: bool,
+    /// The bodies posed since the session last drained them, bounded like `pending`.
+    bodies: Vec<TrackBody>,
 }
 
 impl<M: Mapper> AlignedMapper<M> {
@@ -132,6 +213,8 @@ impl<M: Mapper> AlignedMapper<M> {
             tracks: BTreeMap::new(),
             reports: BTreeMap::new(),
             pending: Vec::new(),
+            capture: false,
+            bodies: Vec::new(),
         })
     }
 
@@ -165,6 +248,17 @@ impl<M: Mapper> Mapper for AlignedMapper<M> {
         out.append(&mut self.pending);
     }
 
+    fn capture_bodies(&mut self, on: bool) {
+        self.capture = on;
+        if !on {
+            self.bodies.clear();
+        }
+    }
+
+    fn drain_bodies(&mut self, out: &mut Vec<TrackBody>) {
+        out.append(&mut self.bodies);
+    }
+
     fn map(&mut self, frame: &Frame, style: &Style) -> Vec<PoseFrame> {
         let poses = self.inner.map(frame, style);
         let mut out = Vec::with_capacity(poses.len());
@@ -185,6 +279,14 @@ impl<M: Mapper> Mapper for AlignedMapper<M> {
                     "physics alignment diverged; the body restarted on the reference"
                 );
             }
+            if self.capture {
+                self.bodies.push(track_body(
+                    aligner.backend(),
+                    reference.track_id,
+                    reference.frame_index,
+                    reference.timestamp,
+                ));
+            }
             self.reports.insert(reference.track_id, report);
             self.pending.push(TrackAssist {
                 track_id: reference.track_id,
@@ -203,6 +305,10 @@ impl<M: Mapper> Mapper for AlignedMapper<M> {
         if self.pending.len() > MAX_PENDING {
             let excess = self.pending.len() - MAX_PENDING;
             self.pending.drain(..excess);
+        }
+        if self.bodies.len() > MAX_PENDING {
+            let excess = self.bodies.len() - MAX_PENDING;
+            self.bodies.drain(..excess);
         }
         // Drop the tracks that have gone. A live tracker can mint a new id every time a
         // performer re-enters the frame, and every id kept a whole simulated body — on Rapier a

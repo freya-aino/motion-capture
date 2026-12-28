@@ -3,10 +3,10 @@
 use mocap_core::math::Quat;
 use mocap_core::mode::Mode;
 use mocap_core::protocol::{
-    ARMATURE_SCHEMA, AlignRequest, AlignSimulator, ArmatureBone, ClientMessage, Command, Event,
-    JobOutcome, JointGroup, RefusalKind, Reply, ServerMessage, SessionId, SessionInfo,
+    ARMATURE_SCHEMA, AlignRequest, AlignSimulator, ArmatureBone, BodyShape, ClientMessage, Command,
+    Event, JobOutcome, JointGroup, RefusalKind, Reply, ServerMessage, SessionId, SessionInfo,
     SessionOptions, SessionState, SourceSpec, StreamKind, Style, TargetArmature, TargetCharacter,
-    TargetProportions, capability,
+    TargetProportions, TrackBody, capability,
 };
 use mocap_core::stream::{Frame, Subject};
 use mocap_core::wire;
@@ -2070,5 +2070,347 @@ fn the_solver_capability_is_advertised_exactly_when_built() {
     if let Ok(Reply::SessionCreated { session }) = created {
         assert_eq!(listed(&mut c, session).align, Some(AlignSimulator::Rapier));
     }
+    d.shutdown();
+}
+
+// --------------------------------------------------------------------------------------------
+// `ADD-2`: the Physical Body a session's alignment simulates, as a stream
+// --------------------------------------------------------------------------------------------
+
+/// `(the body alone, the `ServerMessage` that carries it)` in bytes of CBOR, for the canonical
+/// body at rest with no contacts: `encoding_cost_of_a_body_frame_is_recorded`.
+const BODY_FRAME_BYTES: (usize, usize) = (3218, 3246);
+
+/// The rest pose, standing where the rig stands, as frame `i` at 30 Hz.
+fn standing_frame(rig: &Rig, i: u64) -> Frame {
+    let mut f = Frame::new("push", i, i as f64 / 30.0);
+    let mut s = Subject::new(1);
+    s.body = Some(mocap_rig::canonical::observe(
+        rig,
+        &mocap_rig::rest_pose(rig),
+        true,
+    ));
+    f.subjects.push(s);
+    f
+}
+
+/// The lowest point of a body as the wire carries it: every shape and pad, in world space.
+fn lowest_point(body: &TrackBody) -> f32 {
+    let shapes = body.links.iter().map(|shape| match *shape {
+        BodyShape::Capsule { a, b, radius } => a[1].min(b[1]) - radius,
+        BodyShape::Sphere { centre, radius } => centre[1] - radius,
+        BodyShape::Box {
+            centre,
+            rotation,
+            half,
+        } => {
+            let mut low = f32::INFINITY;
+            for sx in [-1.0, 1.0f32] {
+                for sy in [-1.0, 1.0f32] {
+                    for sz in [-1.0, 1.0f32] {
+                        let corner = rotation.rotate([sx * half[0], sy * half[1], sz * half[2]]);
+                        low = low.min(centre[1] + corner[1]);
+                    }
+                }
+            }
+            low
+        }
+    });
+    let pads = body.pads.iter().map(|p| p.centre[1] - p.radius);
+    shapes.chain(pads).fold(f32::INFINITY, f32::min)
+}
+
+/// A session that aligns, subscribed to its poses and its body.
+fn body_session(c: &mut Client, simulator: AlignSimulator) -> SessionId {
+    let Reply::SessionCreated { session } = c
+        .request(Command::CreateSession(options_aligned(aligned(simulator))))
+        .unwrap()
+    else {
+        panic!()
+    };
+    c.request(Command::Subscribe {
+        session,
+        streams: vec![StreamKind::Poses, StreamKind::Body],
+    })
+    .unwrap();
+    c.request(Command::StartCapture { session }).unwrap();
+    session
+}
+
+/// Every body the session sends for `frames`, in arrival order, each after its frame's pose.
+fn bodies_of(c: &mut Client, session: SessionId, frames: u64) -> Vec<TrackBody> {
+    let (mut bodies, mut posed) = (vec![], vec![]);
+    wait_for(c, Duration::from_secs(5), |e| {
+        match e {
+            Event::Pose { frame, .. } => posed.push(frame.frame_index),
+            Event::Body { session: s, body } => {
+                assert_eq!(s, session);
+                assert!(
+                    posed.contains(&body.frame_index),
+                    "the body for frame {} came before its pose",
+                    body.frame_index
+                );
+                bodies.push(body);
+            }
+            _ => {}
+        }
+        (bodies.len() as u64 == frames).then_some(())
+    });
+    bodies
+}
+
+/// The criterion's first half, over a socket: the capability is advertised, and a subscriber of
+/// the body stream on a session that aligns receives the body the simulation holds — one per
+/// frame for its track, after the frame's pose, every link of `mocap-physics`' own body with
+/// that link's own dimensions, standing on the ground on the frame that starts it and
+/// following the reference up when the reference floats.
+#[test]
+fn a_subscriber_is_sent_the_body_alignment_simulates() {
+    let rig = Rig::canonical();
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    assert!(
+        c.capabilities.iter().any(|n| n == capability::BODY_STREAM),
+        "{:?}",
+        c.capabilities
+    );
+    let session = body_session(&mut c, AlignSimulator::Kinematic);
+    const N: u64 = 60;
+    for i in 0..N {
+        c.push_frame(session, floating_frame(&rig, i)).unwrap();
+    }
+    let bodies = bodies_of(&mut c, session, N);
+    let indices: Vec<u64> = bodies.iter().map(|b| b.frame_index).collect();
+    assert_eq!(
+        indices,
+        (0..N).collect::<Vec<_>>(),
+        "one per frame, in order"
+    );
+    assert!(bodies.iter().all(|b| b.track_id == 1));
+
+    // The links are the simulated body's own, shape for shape: nothing here is a drawing of the
+    // session's character.
+    let physical = mocap_physics::align::body_for(&rig).unwrap();
+    for b in &bodies {
+        assert_eq!(b.links.len(), physical.links.len());
+        for (sent, link) in b.links.iter().zip(&physical.links) {
+            match (*sent, link.shape) {
+                (
+                    BodyShape::Capsule { a, b, radius },
+                    mocap_physics::Shape::Capsule { radius: r, length },
+                ) => {
+                    assert_eq!(radius, r);
+                    let span = mocap_core::math::length(mocap_core::math::sub(b, a));
+                    assert!((span - length).abs() < 1e-4, "{span} against {length}");
+                }
+                (BodyShape::Box { half, .. }, mocap_physics::Shape::Box { half: h }) => {
+                    assert_eq!(half, h)
+                }
+                (BodyShape::Sphere { radius, .. }, mocap_physics::Shape::Sphere { radius: r }) => {
+                    assert_eq!(radius, r)
+                }
+                (sent, shape) => panic!("{sent:?} was sent for {shape:?}"),
+            }
+        }
+        let pads: usize = physical.links.iter().map(|l| l.pads.len()).sum();
+        assert_eq!(b.pads.len(), pads);
+        assert!(
+            b.pads
+                .iter()
+                .all(|p| !physical.links[p.link as usize].pads.is_empty())
+        );
+    }
+
+    // Where the body is: grounded when the track starts, because alignment grounds the first
+    // frame, and 0.3 m up once the reference floats there — with nothing touching the ground.
+    let (first, last) = (&bodies[0], &bodies[N as usize - 1]);
+    assert!(
+        lowest_point(first).abs() < 1e-4,
+        "the body starts {} m off the ground",
+        lowest_point(first)
+    );
+    assert!(first.contacts.is_empty(), "nothing has been stepped yet");
+    let lifted = lowest_point(last);
+    assert!((0.23..0.37).contains(&lifted), "lowest point at {lifted} m");
+    assert!(last.contacts.is_empty(), "{:?}", last.contacts);
+    d.shutdown();
+}
+
+/// A standing reference is in contact with the ground, and the stream says where: each contact
+/// names a link of the body it was sent with, at the height of the ground.
+#[test]
+fn a_standing_body_reports_its_ground_contacts() {
+    let rig = Rig::canonical();
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    let session = body_session(&mut c, AlignSimulator::Kinematic);
+    const N: u64 = 12;
+    for i in 0..N {
+        c.push_frame(session, standing_frame(&rig, i)).unwrap();
+    }
+    let bodies = bodies_of(&mut c, session, N);
+    let last = &bodies[N as usize - 1];
+    assert!(!last.contacts.is_empty(), "a standing body touches nothing");
+    for contact in &last.contacts {
+        assert!((contact.link as usize) < last.links.len(), "{contact:?}");
+        assert!(contact.position[1].abs() < 0.02, "{contact:?}");
+    }
+    d.shutdown();
+}
+
+/// The criterion's refusal: a session that does not align has no body, so subscribing to the
+/// stream there is refused naming the reason — and the subscription the connection already had
+/// is left alone, so the refusal does not cost the poses.
+#[test]
+fn a_session_that_does_not_align_refuses_the_body_stream_by_name() {
+    let rig = Rig::canonical();
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    let Reply::SessionCreated { session } = c
+        .request(Command::CreateSession(options_aligned(None)))
+        .unwrap()
+    else {
+        panic!()
+    };
+    c.request(Command::Subscribe {
+        session,
+        streams: vec![StreamKind::Poses],
+    })
+    .unwrap();
+    let refused = c
+        .request(Command::Subscribe {
+            session,
+            streams: vec![StreamKind::Poses, StreamKind::Body],
+        })
+        .expect_err("there is no body to stream")
+        .to_string();
+    assert!(
+        refused.contains("does not align") && refused.contains("Physical Body"),
+        "{refused}"
+    );
+    c.request(Command::StartCapture { session }).unwrap();
+    for i in 0..4 {
+        c.push_frame(session, floating_frame(&rig, i)).unwrap();
+    }
+    let mut poses = 0;
+    wait_for(&mut c, Duration::from_secs(5), |e| {
+        match e {
+            Event::Pose { .. } => poses += 1,
+            Event::Body { body, .. } => panic!("an unaligned session sent {body:?}"),
+            _ => {}
+        }
+        (poses == 4).then_some(())
+    });
+    d.shutdown();
+}
+
+/// A subscriber of the poses alone is sent no body, though the session aligns: the stream is
+/// opt-in, and nothing is posed for a client that did not ask.
+#[test]
+fn a_session_that_aligns_sends_no_body_to_a_client_that_did_not_ask() {
+    let rig = Rig::canonical();
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    let Reply::SessionCreated { session } = c
+        .request(Command::CreateSession(options_aligned(aligned(
+            AlignSimulator::Kinematic,
+        ))))
+        .unwrap()
+    else {
+        panic!()
+    };
+    c.request(Command::Subscribe {
+        session,
+        streams: vec![StreamKind::Poses],
+    })
+    .unwrap();
+    c.request(Command::StartCapture { session }).unwrap();
+    for i in 0..6 {
+        c.push_frame(session, floating_frame(&rig, i)).unwrap();
+    }
+    let mut poses = 0;
+    wait_for(&mut c, Duration::from_secs(5), |e| {
+        match e {
+            Event::Pose { .. } => poses += 1,
+            Event::Body { body, .. } => panic!("nobody asked for {body:?}"),
+            _ => {}
+        }
+        (poses == 6).then_some(())
+    });
+    d.shutdown();
+}
+
+/// What a body costs on the wire, recorded rather than bounded (`mocap-core`'s README): the
+/// whole canonical body goes out every frame to a subscriber, shapes included, and the figure
+/// to weigh it against is the 10 399-byte reference frame the Perception Stream sends at the
+/// same rate.
+#[test]
+fn encoding_cost_of_a_body_frame_is_recorded() {
+    let rig = Rig::canonical();
+    let physical = mocap_physics::align::body_for(&rig).unwrap();
+    let backend = mocap_physics::KinematicBackend::new(physical.clone(), 1);
+    let body = mocap_daemon::align::track_body(&backend, 1, 0, 0.0);
+    let (capsules, boxes, spheres) = body.links.iter().fold((0, 0, 0), |(c, b, s), l| match l {
+        BodyShape::Capsule { .. } => (c + 1, b, s),
+        BodyShape::Box { .. } => (c, b + 1, s),
+        BodyShape::Sphere { .. } => (c, b, s + 1),
+    });
+    let alone = wire::encode(&body).unwrap().len();
+    let event = wire::encode(&ServerMessage::Event(Event::Body { session: 1, body }))
+        .unwrap()
+        .len();
+    println!(
+        "body frame: {} links ({capsules} capsules, {boxes} boxes, {spheres} spheres), \
+         {} pads, {alone} bytes, as an event: {event} bytes",
+        physical.links.len(),
+        physical.links.iter().map(|l| l.pads.len()).sum::<usize>(),
+    );
+    assert_eq!(
+        (alone, event),
+        BODY_FRAME_BYTES,
+        "a body at rest, no contacts"
+    );
+}
+
+/// On the solver, where a contact is the solver's own: a standing body is held on its feet, and
+/// the contacts the stream carries are the ones the assist figure counted.
+#[cfg(feature = "rapier")]
+#[test]
+fn on_a_solver_the_body_stream_carries_the_solvers_contacts() {
+    let rig = Rig::canonical();
+    let d = start(|_| {});
+    let mut c = connect(&d);
+    let Reply::SessionCreated { session } = c
+        .request(Command::CreateSession(options_aligned(aligned(
+            AlignSimulator::Rapier,
+        ))))
+        .unwrap()
+    else {
+        panic!()
+    };
+    c.request(Command::Subscribe {
+        session,
+        streams: vec![StreamKind::Poses, StreamKind::Assist, StreamKind::Body],
+    })
+    .unwrap();
+    c.request(Command::StartCapture { session }).unwrap();
+    const N: u64 = 30;
+    for i in 0..N {
+        c.push_frame(session, standing_frame(&rig, i)).unwrap();
+    }
+    let (mut bodies, mut assists) = (vec![], vec![]);
+    wait_for(&mut c, Duration::from_secs(20), |e| {
+        match e {
+            Event::Body { body, .. } => bodies.push(body),
+            Event::Assist { assist, .. } => assists.push(assist),
+            _ => {}
+        }
+        (bodies.len() as u64 == N && assists.len() as u64 == N).then_some(())
+    });
+    let (body, assist) = (&bodies[N as usize - 1], &assists[N as usize - 1]);
+    assert_eq!(body.frame_index, assist.frame_index);
+    assert_eq!(body.contacts.len() as u32, assist.contacts);
+    assert!(!body.contacts.is_empty(), "a standing body on a solver");
+    assert!(body.contacts.iter().all(|k| k.force >= 0.0), "{body:?}");
     d.shutdown();
 }

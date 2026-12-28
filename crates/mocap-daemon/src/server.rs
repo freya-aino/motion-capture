@@ -45,7 +45,7 @@ pub const DEFAULT_TCP_PORT: u16 = 9510;
 /// implemented command may not be left unadvertised — a correctly written client would never
 /// send it. `the_additive_commands_are_advertised_exactly_when_they_are_implemented` holds both
 /// directions.
-pub const CAPABILITIES: [&str; 13] = [
+pub const CAPABILITIES: [&str; 14] = [
     "frames",
     "poses",
     "engine",
@@ -73,6 +73,10 @@ pub const CAPABILITIES: [&str; 13] = [
     // a session aligns on, and `StreamKind::Assist` carries the figures. Gates the stream: an
     // older daemon cannot decode a `Subscribe` that names it.
     mocap_core::protocol::capability::SESSION_ALIGN,
+    // `ADD-2`: `StreamKind::Body` carries the Physical Body a session's alignment simulates.
+    // Gates the stream, like the name above, and says only that this daemon can send it: a
+    // session that does not align has no body, and `Session::subscribe` refuses it by name.
+    mocap_core::protocol::capability::BODY_STREAM,
 ];
 
 /// Everything [`CAPABILITIES`] names, and what this build adds to it: `align_rapier` only when
@@ -611,7 +615,7 @@ fn handle(
             session: id,
             streams,
         } => {
-            session(inner, id)?.subscribe(conn, streams, outbox.clone());
+            session(inner, id)?.subscribe(conn, streams, outbox.clone())?;
             Ok(Reply::Ok)
         }
         Command::Unsubscribe { session: id } => {
@@ -1312,6 +1316,41 @@ mod tests {
             matches!(created, Ok(Reply::SessionCreated { .. })),
             "an advertised capability must be implemented: {created:?}"
         );
+        // `ADD-2`: the body stream, which exists for the session that aligns and is refused,
+        // naming the reason, for one that does not. The events themselves are asserted over a
+        // socket in `tests/protocol.rs`.
+        assert!(CAPABILITIES.contains(&capability::BODY_STREAM));
+        let Ok(Reply::SessionCreated { session: aligned }) = created else {
+            unreachable!("asserted above")
+        };
+        let body = |session| Command::Subscribe {
+            session,
+            streams: vec![
+                mocap_core::protocol::StreamKind::Poses,
+                mocap_core::protocol::StreamKind::Body,
+            ],
+        };
+        assert_eq!(handle(&inner, 4, &outbox, body(aligned)), Ok(Reply::Ok));
+        let Ok(Reply::SessionCreated { session: unaligned }) = handle(
+            &inner,
+            4,
+            &outbox,
+            Command::CreateSession(SessionOptions {
+                mode: Mode::Transfer,
+                tier: None,
+                source: SourceSpec::Push,
+                engine_rate_hz: None,
+                target: None,
+                align: None,
+            }),
+        ) else {
+            panic!("an unaligned session is still a session")
+        };
+        let refused = handle(&inner, 4, &outbox, body(unaligned)).unwrap_err();
+        assert!(
+            refused.contains("does not align") && refused.contains("Physical Body"),
+            "{refused}"
+        );
         // `align_rapier` is advertised by a build with the solver and only by one.
         assert_eq!(
             capabilities().contains(&capability::ALIGN_RAPIER),
@@ -1327,6 +1366,7 @@ mod tests {
                     capability::SESSION_ARMATURE,
                     capability::SESSION_ALIGN,
                     capability::ALIGN_RAPIER,
+                    capability::BODY_STREAM,
                 ]
                 .contains(additive),
                 "{additive} is additive and this test says nothing about it"
