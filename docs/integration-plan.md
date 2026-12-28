@@ -1,6 +1,6 @@
 # 11 Integration Plan
 
-Status: draft · Owner: freya · Last revised: 2026-12-16
+Status: draft · Owner: freya · Last revised: 2026-12-28
 
 How the workspace gets from *implemented* to *integrated*, under the assumption recorded below
 that none of the three blockers clears soon. It is the ordering document: [roadmap](roadmap.md)
@@ -90,7 +90,7 @@ asserted by a test and its owning SPEC has been updated.
 | `DATA-3` | P3 | Seven augmentations with the annotation rule declared **in code** (`Stage::transforms_annotations`), and keypoints carried through preprocessing into `Example` | Elastic carries keypoints *exactly* rather than refusing them: the displacement field is chosen **invertible** (random-phase sinusoids with a bounded Jacobian, `MAX_LIPSCHITZ = 0.5`), a configuration above it refused by name. Flip asserts the left wrist lands on the **right wrist's index** and that the left index no longer holds it — the assertion a mirror-only implementation fails. 152 → 179 tests |
 | `RIG-8` | P3 | **Settled D2 by measuring that neither option works**, and changed nothing: no bound moved, no concept entered `Limits` | The legs were never the worst case — the whole hard box reads **0.17220 m** on `upper_chest × thigh_r`, and a legal tuck with **no adduction** reads 0.11526 m with legs at zero (86 % of D2's figure). `PHY-2`'s ±3.5° narrowed the **wrong way** (symmetric, so it removed the abduction holding the legs apart). The inter-limb constraint was implemented and measured: same hole (69.70 mm over the box). 63 of 1326 pairs overlap **at rest** |
 | `CLI-3` | P2 | **The slice as one command**: `mocap bake <take> --target <rig.toml> --out <out.glb>` — import, canonical solve, style, kinematic alignment under the oracle action, post-processing, retarget-out, glTF | Two bakes **byte-identical**; `s = 0` byte-identical to an explicitly unstyled chain end to end (and differing at `s = 1`, which is how the command observes that the default session really styles); **Blender imported the result** on a Mixamo-named foreign rig, 52 of 53 bones driven. 53 → 73 tests. Prints a note on every run saying what it does not prove |
-| `NN-2` | P3 | A device smoke check (`cargo run -p mocap-nn --example gpu_smoke --features wgpu`) distinguishing four outcomes: feature absent, no device, constructed, constructed-and-failing | **Found the `wgpu` feature did not compile at all** (wrong `Device::wgpu()` arity against Burn 0.22) — so "the wgpu feature compiles" was stale and unbuilt. And corrected the blocker itself: the ICD manifests and Mesa libs are present; the **Vulkan loader** is what is missing. 66 → 69 tests |
+| `NN-2` | P3 | A device smoke check (`cargo run -p mocap-nn --example gpu_smoke --features wgpu`) distinguishing four outcomes: feature absent, no device, constructed, constructed-and-failing | **Found the `wgpu` feature did not compile at all** (wrong `Device::wgpu()` arity against Burn 0.22) — so "the wgpu feature compiles" was stale and unbuilt. And corrected the blocker itself: the ICD manifests and Mesa libs are present; the **Vulkan loader** is what was missing — which the flake's dev shell supplied on 2026-12-28, and the check now reports a constructed device. 66 → 69 tests |
 | `DMN-7` | P2 | `default_stages` now builds `StyledMapper`, so a session a client can create actually applies `s` | Option 2 rejected on evidence: `StyledMapper` needs only the rig, which the factory already has. Causality at tolerance zero across **nine** configurations (3 factories × 3 styles since `DMN-8` added the retargeting factory), all with non-zero comparison counts. The `s = 0` baseline was replaced with an explicitly unstyled mapper so the assertion could not become a self-comparison. Found `DMN-8` |
 | `CORE-9` | P3 | Flip maps moved to `mocap-core`, beside the name lists they derive from; `mocap-vision` keeps only `flip_map_for(OutputSet)` and re-exports the rest | 18 of 21 tests moved and all four properties re-asserted over 9 topologies, 184 sided names with the count floor intact; +1 test so the relocated cross-check cannot pass vacuously. core 47 → 66. **`DATA-3` is now unblocked.** Not a pure file move: `OutputSet` is a real coupling, and the cross-check needed new public surface |
 | `PHY-8` | P3 | Action mapping normalises against the **attainable** set (range box ∩ `MAX_SWING` disc) by radial rescale — a bijection, nothing clipped; the duplicate swing constant deleted | Worst round trip over a 21³ grid × 51 joints **0.06720 → 1.73e-6**; the shoulder corner's two formerly-identical actions now 7.8e-2 apart. **Found that `Body::desc_hash` did not cover the mapping** — a stale checkpoint would have loaded silently; it now hashes an `ACTION_SCHEMA` and every actuated joint's hard bounds |
@@ -136,7 +136,7 @@ Two corrections the work produced, recorded because they change what later items
 
 ## Planning assumptions
 
-1. **The three blockers stay blocked.** No corpus, the Vulkan **loader** is missing (`libvulkan.so.1` absent, and `libEGL.so.1` too, so the GL path fails identically) — the Intel ICD manifests and Mesa driver libs *are* present and a render node exists, so the earlier "no Vulkan ICD" wording was wrong; measured by `NN-2`'s smoke check, which reports 0 adapters over `Backends(VULKAN | GL)`, no `rapier3d`. Everything in
+1. **The three blockers stay blocked** — the assumption this plan was written under, and two of the three have since fallen: `rapier3d` landed (`PHY-4`), and since 2026-12-28 a `wgpu` device opens inside the flake's dev shell (`NN-2`'s smoke check, on the AMD Radeon RX 9070 over Vulkan). No corpus is the one that stands. Everything in
    phases P0–P3 is therefore work that needs no dataset, no GPU and no dynamics solver. Work that
    does need one is collected in P4, ordered, with the trigger that releases it.
 2. **The first deliverable is a thin vertical slice**, not a finished component. One honest
@@ -378,10 +378,12 @@ mis-ordered or mis-converted file is refused by name rather than trained on.*
 
 ### P4 — blocker-gated tracks (G8–G10)
 
-Nothing here can start today. Each track is ordered so that the first step is the one to take on
+Track GPU can start as of 2026-12-28; the others cannot. Each track is ordered so that the first step is the one to take on
 the day its blocker clears, and each names what it unblocks downstream.
 
 **Track GPU (trigger: a machine with a working Vulkan/Metal/DX12 driver).**
+**Triggered 2026-12-28:** inside `nix develop`, `NN-2` reports outcome 3/4 on the AMD Radeon RX 9070.
+No later step of the track has been run.
 `NN-2` (the device smoke test, which distinguishes *no ICD* from *failed* — write it in P3 so the
 trigger is one command) → cross-backend numeric agreement on every ported block → the M1
 throughput gate against the PyTorch baseline → the VRAM footprint report per tier → the

@@ -1,6 +1,6 @@
 # 09 Open Questions
 
-Status: draft · Owner: freya · Last revised: 2026-12-15
+Status: draft · Owner: freya · Last revised: 2026-12-28
 
 Consolidated list of questions **nobody has framed as a decision yet**; each item links to the
 spec that owns it. Move answers into the owning spec and delete from here — this file is a queue,
@@ -44,7 +44,7 @@ be.
 
 ## ML / extraction
 - Live backbone bake-off result (DINOv3 ViT-S/16 vs DINOv3 ConvNeXt vs DINOv2 vs controls); wgpu attention efficiency; licences of DINOv3, Sapiens, ViTPose and SMPL-X. (mocap-vision)
-- Can Burn wgpu cover needed ops (deformable attention etc.) at acceptable speed? (mocap-burn/data/train, roadmap) — unanswerable here: the Vulkan **loader** is missing (`libvulkan.so.1` absent, and `libEGL.so.1` too, so the GL path fails identically) — the Intel ICD manifests and Mesa driver libs *are* present and a render node exists, so the earlier "no Vulkan ICD" wording was wrong; measured by `NN-2`'s smoke check, which reports 0 adapters over `Backends(VULKAN | GL)`, so `wgpu` cannot be instantiated at all.
+- Can Burn wgpu cover needed ops (deformable attention etc.) at acceptable speed? (mocap-burn/data/train, roadmap) — **answerable since 2026-12-28, and not yet answered**: inside the flake's dev shell (`nix develop`) `NN-2`'s smoke check opens the AMD Radeon RX 9070 over Vulkan (radv), so the op spike and the throughput gate can be run, and neither has been. This entry used to say `wgpu` could not be instantiated here at all; [retracted](retracted.md) records what replaced that.
 - Whether the legacy recipe localised only because of its pretrained backbone and lr 0.1. (mocap-burn)
 
 ## Rig / retargeting

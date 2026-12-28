@@ -1,6 +1,6 @@
 # mocap-burn
 
-Status: implemented on CPU, unvalidated · Owner: freya · Last revised: 2026-12-07
+Status: implemented on CPU, unvalidated · Owner: freya · Last revised: 2026-12-28
 
 ## Stack
 - **Burn 0.22** as the tensor/autodiff/NN framework. Burn 0.22 uses a runtime-dispatched API: `Tensor<D>` and modules carry no backend type parameter, and the backend is chosen by the `Device` (`Device::flex()`, `Device::wgpu(..)`, `.autodiff()`).
@@ -31,9 +31,9 @@ Switching framework means writing one new crate that implements `TrainBackend` a
 
 
 ## Vendor-agnostic validation
-CI/test matrix: CPU `flex` (always), Vulkan (software or hardware runner), and manually run Metal/DX12. Each model has a numerical test comparing outputs to the CPU backend within a tolerance. Status (M1): **the `wgpu` feature did not compile at all** until `NN-2` found it — `backend::gpu_device` called `Device::wgpu()` with no argument against Burn 0.22's adapter-selector signature, so this sentence was stale and nobody had built it. Fixed in `mocap-nn`; no GPU run has still been done. M1 contains a **performance gate**: face detector training throughput on wgpu must be within an agreed factor of the PyTorch baseline, otherwise revisit the stack decision.
+CI/test matrix: CPU `flex` (always), Vulkan (software or hardware runner), and manually run Metal/DX12. Each model has a numerical test comparing outputs to the CPU backend within a tolerance. Status (M1): **the `wgpu` feature did not compile at all** until `NN-2` found it — `backend::gpu_device` called `Device::wgpu()` with no argument against Burn 0.22's adapter-selector signature, so this sentence was stale and nobody had built it. Fixed in `mocap-nn`; the only GPU run so far is `NN-2`'s smoke check (next paragraph). M1 contains a **performance gate**: face detector training throughput on wgpu must be within an agreed factor of the PyTorch baseline, otherwise revisit the stack decision.
 
-**Blocked, not skipped:** the development machine has Intel integrated graphics and the Vulkan **loader** is missing (`libvulkan.so.1` absent, and `libEGL.so.1` too, so the GL path fails identically) — the Intel ICD manifests and Mesa driver libs *are* present and a render node exists, so the earlier "no Vulkan ICD" wording was wrong; measured by `NN-2`'s smoke check, which reports 0 adapters over `Backends(VULKAN | GL)`, so the `wgpu` backend cannot be instantiated at all. The throughput gate, the cross-backend numeric agreement test and the VRAM footprint report therefore have no CPU-only stand-in and are waiting on a machine with a working driver — as is the deformable-attention op spike, which is a GPU question. Everything asserted today runs on `flex`.
+**Unblocked on 2026-12-28, and not yet run:** the flake's dev shell (`nix develop`) supplies the Vulkan loader the development machine lacked, and inside it `NN-2`'s smoke check constructs a `wgpu` device on the AMD Radeon RX 9070 (Vulkan, radv Mesa 26.3.2). The throughput gate, the cross-backend numeric agreement test and the VRAM footprint report have no CPU-only stand-in and have not been run on that device — nor has the deformable-attention op spike, which is a GPU question. Everything asserted today runs on `flex`.
 
 ## Backbones
 Strategy: reuse best-practice pretrained backbones rather than training from scratch.
@@ -544,4 +544,4 @@ criterion is asserted by a test, not when the code exists.
 
 ## Open questions
 - Is converting through safetensors enough for all chosen backbones, or will some need ONNX import?
-- Does Burn's wgpu backend support all ops needed (deformable attention is on the reading list)? Spike in M1, blocked on a machine with a Vulkan driver.
+- Does Burn's wgpu backend support all ops needed (deformable attention is on the reading list)? Spike in M1; a device opens since 2026-12-28 and the spike has not been run.

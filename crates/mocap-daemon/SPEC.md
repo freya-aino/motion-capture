@@ -1,6 +1,6 @@
 # mocap-daemon
 
-Status: implemented (CPU reference pipeline) · Owner: freya · Last revised: 2026-12-16
+Status: implemented (CPU reference pipeline) · Owner: freya · Last revised: 2026-12-28
 
 One Rust process owning GPU contexts, models and simulation, serving a local socket (Unix domain socket / named pipe, TCP loopback option).
 
@@ -145,10 +145,9 @@ within one evaluation see the same sample, as they would of a device.
 #### What this does not establish
 **No real device has ever been probed.** The seam, the null implementation and a scripted probe
 are what landed; no implementation has ever read a GPU. The 20 % GPU and VRAM caps have therefore
-never been measured against hardware — on this machine the Vulkan *loader* is missing
-(`libvulkan.so.1`, though the Intel ICD manifest, the Mesa driver libraries and
-`/dev/dri/renderD128` are all present), so `mocap-nn`'s smoke check enumerates zero adapters and
-there is nothing for a real probe to read. No reference machine is confirmed, and that is now a ruling rather than an omission ([DEC-11](../../docs/adr/dec-11-reference-machine.md),
+never been measured against hardware. A device does now open — since 2026-12-28 `mocap-nn`'s smoke
+check constructs one on this machine's AMD Radeon RX 9070, inside the flake's dev shell — but no
+`GpuProbe` implementation reads it, so there is still nothing behind the seam. No reference machine is confirmed, and that is now a ruling rather than an omission ([DEC-11](../../docs/adr/dec-11-reference-machine.md),
 [integration plan](../../docs/integration-plan.md): leave it unconfirmed and keep the verdict
 undecided; [modes](../../docs/modes.md) carries it as a proposal), so the caps do not even have a
 denominator. The Live verdict

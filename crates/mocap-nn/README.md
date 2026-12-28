@@ -1,6 +1,6 @@
 # mocap-nn
 
-Status: implemented (CPU only) · Owner: freya · Last revised: 2026-12-15
+Status: implemented (CPU; `wgpu` smoke-checked) · Owner: freya · Last revised: 2026-12-28
 
 The tensor-framework seam. Burn is reachable only through this crate, so that the extraction
 models ([mocap-burn](../mocap-burn/SPEC.md)) and the mapper's policy networks
@@ -210,7 +210,7 @@ error, not a panic.
 
 **Nothing has been distilled.** The teacher in every test here is this crate's own network fitted
 to synthetic targets, and the observations are drawn from a seed. No policy in this workspace has
-been trained on motion — no corpus, no GPU, no dynamics solver — so there is no Transfer policy
+been trained on motion — no corpus, no GPU run, no policy on the dynamics solver — so there is no Transfer policy
 worth distilling and no Live student that means anything yet. What landed is the step and its
 properties: a regression step exists, it takes slices, it descends, it reaches a same-architecture
 teacher to a measured residual, and it checkpoints. A distilled Live policy remains a shape rather
@@ -268,13 +268,36 @@ agreement with `flex`, not that any model runs. Outcome (3) means *a device exis
 multiply-add on it is right*; everything else still has to be measured. Cross-backend agreement
 is `mocap-burn`'s test, not this one.
 
-**This machine, 2026-12-07, verbatim.** Outcome (2): the `wgpu` feature compiles and no device
-constructs. Intel integrated graphics, with a render node (`/dev/dri/renderD128`) and Mesa's ICD
-manifests and driver libraries present under `/run/opengl-driver`, but neither loader installed —
-no `libvulkan.so.1` and no `libEGL.so.1` — so neither of the two APIs the build can try finds
-anything to enumerate. This is a more precise statement than the inherited one
-("no Vulkan ICD installed", which the specs carried until this crate measured it): the ICDs
-are here, the loader that would find them is not.
+**This machine, 2026-12-28, verbatim.** Outcome (3), from inside the flake's dev shell
+(`nix develop`), which puts `vulkan-loader` and `libglvnd` on `LD_LIBRARY_PATH`:
+
+```
+$ cargo run -p mocap-nn --example gpu_smoke --features wgpu
+mocap-nn GPU device smoke check (NN-2)
+outcome 3/4: a wgpu device constructed and the smoke operation is right.
+  adapter: AMD Radeon RX 9070 (RADV GFX1201)
+  backend: Vulkan
+  device type: DiscreteGpu
+  driver: radv Mesa 26.3.2
+  limit max_buffer_size: 2147483647
+  limit max_storage_buffer_binding_size: 2147483644
+  limit max_compute_invocations_per_workgroup: 1024
+  limit max_compute_workgroups_per_dimension: 65535
+  This proves only that a device exists and that one multiply-add on it is
+  right. It says nothing about throughput, nor about numeric agreement with the
+  CPU backend beyond that operation.
+```
+
+**The 2026-12-07 run, before the shell existed,** was outcome (2): the `wgpu` feature compiles and
+no device constructs. A render node (`/dev/dri/renderD128`) and Mesa's ICD manifests and driver
+libraries were present under `/run/opengl-driver`, but neither loader was on the library path —
+no `libvulkan.so.1` and no `libEGL.so.1` — so neither of the two APIs the build can try found
+anything to enumerate. That was a more precise statement than the inherited one
+("no Vulkan ICD installed", which the specs carried until this crate measured it), and the shell
+confirmed it: supplying the loader was the whole fix. The paragraph that stood here also named
+the card as Intel, which does not describe this machine — `lspci` lists an AMD Radeon RX 9070 and
+a Radeon 610M, and Mesa installs an ICD manifest for every vendor whether or not the hardware is
+there.
 
 ```
 $ cargo run -p mocap-nn --example gpu_smoke --features wgpu
@@ -335,10 +358,9 @@ asserted by a test — so the document stopped being a contract about work still
 a description of what is here. `tools/check_docs.py` enforces that a crate has one or the other
 and never both.
 
-What is *not* claimed by that: this crate is CPU-only as it ships, which is a fact about the
-machine and not an outstanding item. The `wgpu` path is implemented and unrun because there is
-no Vulkan loader here, and *The device smoke check* above is how that is reported rather than
-assumed. Items in other crates that wait on a GPU stay filed in their own registries.
+What is *not* claimed by that: the default build is CPU-only, and the `wgpu` path has run exactly
+one operation — *The device smoke check* above, inside the flake's dev shell — which is how that
+is reported rather than assumed. Items in other crates that wait on a GPU stay filed in their own registries.
 
 ## Open questions
 One design question is open, and it is a question rather than missing work — nothing is blocked

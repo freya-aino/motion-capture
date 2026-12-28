@@ -2,7 +2,7 @@
 
 Living specifications for the Rust rewrite of the homemade motion capture system. Everything here is **draft** and expected to change; when code and spec disagree, fix one of them in the same change.
 
-A great deal of this workspace is implemented, tested and **not validated against reality**: there are no datasets, no usable GPU and no dynamics solver here. Read [status](status.md) before reading a green test suite as a working motion-capture system.
+A great deal of this workspace is implemented, tested and **not validated against reality**: there are no datasets here, nothing but a smoke check has run on a GPU, and no policy has been trained on the dynamics solver. Read [status](status.md) before reading a green test suite as a working motion-capture system.
 
 ## Conventions
 - Every spec (docs, and a crate's `SPEC.md` or `README.md`) starts with a header block: `Status` (draft / agreed / implemented), `Owner`, `Last revised`.

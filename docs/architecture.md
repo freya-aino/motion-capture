@@ -1,6 +1,6 @@
 # 01 Architecture
 
-Status: draft · Owner: freya · Last revised: 2026-12-15
+Status: draft · Owner: freya · Last revised: 2026-12-28
 
 ## Overview
 ```
@@ -81,7 +81,7 @@ All frames carry a monotonic capture timestamp in seconds (f64) from a single cl
 ## Cross-cutting concerns
 - **Config**: typed config structs loaded from TOML; no hardcoded dataset or model paths (replaces the legacy hardcoded network share).
 - **Errors/logging**: `thiserror` in libraries, `tracing` everywhere.
-- **Testing**: unit tests on the CPU backend; golden-file tests using recorded takes; GPU tests gated behind a feature/CI label. No GPU test has ever run (the Vulkan **loader** is missing (`libvulkan.so.1` absent, and `libEGL.so.1` too, so the GL path fails identically) — the Intel ICD manifests and Mesa driver libs *are* present and a render node exists, so the earlier "no Vulkan ICD" wording was wrong; measured by `NN-2`'s smoke check, which reports 0 adapters over `Backends(VULKAN | GL)` on the development machine), so every number in this workspace is a CPU number.
+- **Testing**: unit tests on the CPU backend; golden-file tests using recorded takes; GPU tests gated behind a feature/CI label. No GPU test has run beyond `NN-2`'s smoke check, which since 2026-12-28 opens the development machine's AMD Radeon RX 9070 over Vulkan from inside the flake's dev shell (`nix develop`, which supplies the Vulkan loader that was missing) and proves one multiply-add — so every other number in this workspace is a CPU number.
 - **Licensing**: the repo is GPL-3.0; ported third-party code must be compatibility-checked (see open-questions.md).
 
 ## Open questions
