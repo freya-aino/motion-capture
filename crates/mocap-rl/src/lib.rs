@@ -40,6 +40,8 @@ pub mod obs;
 pub mod prior;
 pub mod reward;
 pub mod rollout;
+#[cfg(all(test, feature = "rapier"))]
+mod solver;
 pub mod train;
 
 pub use action::ActionLayout;

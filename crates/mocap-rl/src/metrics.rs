@@ -454,7 +454,7 @@ pub fn evaluate_exported<B: PhysicsBackend>(
                             &references[e],
                             env.clip().contacts_at(reference_frames[e]).support(),
                         ),
-                        &actions[e * action_dim..(e + 1) * action_dim],
+                        env.applied_action(e),
                     );
                     if wants_frames {
                         poses.push((e, env.backend().state(e).to_pose(env.backend().body())));
@@ -559,12 +559,20 @@ pub fn replay_exported(
                 && now[k]
                 && before[k]
             {
-                contacts.extend(mocap_physics::metrics::ground_contacts(
-                    body,
-                    &state,
-                    l,
-                    body.total_mass * 9.81,
-                ));
+                // Only the points of the link that are on the floor. For a foot that is every
+                // one it has; for a crawl's thigh it is one of two (`RL-12`): a capsule has a
+                // sphere at each end, the one at the hip is half a metre up and moving at the
+                // body's own speed, and counting it would report the crawl's speed as skate.
+                contacts.extend(
+                    mocap_physics::metrics::ground_contacts(
+                        body,
+                        &state,
+                        l,
+                        body.total_mass * 9.81,
+                    )
+                    .into_iter()
+                    .filter(|c| c.position[1] <= fall.ground_y + crate::clips::PLANTED_TOLERANCE),
+                );
             }
         }
         let measured = eval.observe(
@@ -673,6 +681,47 @@ mod tests {
         // Skate: f32 rounding in the local-to-world round trip, not motion.
         assert!(e.foot_skate < 1e-5, "{}", e.foot_skate);
         assert!(e.is_finite());
+    }
+
+    /// A replay of a `crawl` measures the knee the thigh rests on and not the hip above it
+    /// (`RL-12`).
+    ///
+    /// A planted thigh is the first planted link here with a collision sphere that is not on
+    /// the floor: a capsule has one at each end, and the hip's travels with the body. Read
+    /// over both, a perfect replay of `crawl(body, 2, 0.3)` would report **8.4 mm** of skate a
+    /// frame — which is most of the 10 mm a frame the clip crawls at, and nothing to do with a
+    /// contact. Read over the points that are on the floor it reports the f32 round trip, as a
+    /// walk does. The fall rate is a measured zero for the reason `RL-9` gave: every frame's
+    /// reference is itself on the ground, at a root tilt of 1.5629 rad.
+    #[test]
+    fn a_replay_of_a_crawl_measures_the_knee_on_the_floor_and_not_the_hip_above_it() {
+        let body = Body::canonical();
+        let clip = crate::clips::crawl(&body, 2, 0.3);
+        let e = replay(&body, &clip);
+        assert_eq!(e.frames, clip.len() - 1);
+        assert_eq!(e.tracking_error, 0.0);
+        assert_eq!(e.root_drift, 0.0);
+        assert_eq!(e.fall_rate, FallRate::Measured(0.0));
+        assert!(e.foot_skate < 1e-5, "{}", e.foot_skate);
+        assert!(e.penetration < 1e-6, "{}", e.penetration);
+
+        // What the hip's sphere would have added, on one planted frame.
+        let thigh = crate::obs::CONTACT_BONES
+            .iter()
+            .position(|b| *b == "thigh_l")
+            .expect("a contact slot");
+        let link = crate::obs::contact_links(&body)[thigh].expect("thigh_l is a link");
+        let flags = |i: usize| clip.contacts_at(i).stated().expect("a generated clip");
+        assert!(flags(4)[thigh] && flags(5)[thigh]);
+        let before = BodyState::from_pose(&body, clip.pose(4));
+        let now = BodyState::from_pose(&body, clip.pose(5));
+        let both = mocap_physics::metrics::ground_contacts(&body, &now, link, 1.0);
+        assert_eq!(both.len(), 2, "a capsule has a sphere at each end");
+        let with_the_hip = foot_skate(&body, &before, &now, &both);
+        assert!(
+            (with_the_hip - 8.4e-3).abs() < 5e-4,
+            "the hip's sphere reads {with_the_hip} m"
+        );
     }
 
     #[test]

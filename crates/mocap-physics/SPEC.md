@@ -514,7 +514,12 @@ backend and returns what the body did. It is the one implementation of the stage
 `AlignedMapper` (`DMN-20`) and `mocap bake` both run it.
 
 - **The joints get the oracle action**: every PD target is the reference's own local rotation
-  (`Action::from_pose`). A trained policy replaces it there and nowhere else (`RL-11`).
+  (`Action::from_pose`). A trained policy replaces it there and nowhere else (`RL-11`) — and
+  one now has, in `mocap-rl`'s tracking environment, as an offset *on* this oracle rather than
+  instead of it ([mocap-rl](../mocap-rl/SPEC.md), "Training on a solver"). The pull itself is
+  `align::RootPull`, the aligner's four lines of PD law lifted out so that the environment
+  applies the same wrench by the same gains and the assist the two report is one quantity;
+  `Aligner` computes exactly what it did.
 - **The root gets a residual wrench**, `RootWrench`, a critically damped PD pull of the pelvis
   toward the reference's position and orientation at `root_hz` (2 Hz), with the reference's own
   velocity fed forward. It is a new, declared seam on `PhysicsBackend`: `supports_root_wrench`

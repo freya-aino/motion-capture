@@ -131,6 +131,72 @@ pub struct AlignReport {
     pub diverged: bool,
 }
 
+/// The residual root wrench's law: a PD pull of the free base toward a target position and
+/// orientation, with the target's own velocity fed forward, scaled by the body's mass and its
+/// mean moment so the same rate means the same thing on any body.
+///
+/// It is one law with two callers, which is why it is a type: [`Aligner`] drives it with the
+/// oracle action on the joints, and `mocap-rl`'s tracking environment drives it with a policy
+/// on the joints (`RL-11`). A second copy of these four lines in the other crate would be a
+/// second definition of how much help the body is given, and the assist a refiner reports is
+/// only comparable across the two if it is the same pull.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RootPull {
+    /// Body mass, kg: the force's gain is per unit of it.
+    pub mass: f32,
+    /// Mean principal moment of the body at rest about its centre of mass, kg m^2: the
+    /// torque's gain is scaled by it the way the force's is scaled by the mass.
+    pub inertia: f32,
+    /// Stiffness, s^-2: the square of the pull's natural angular frequency.
+    pub kp: f32,
+    /// Damping, s^-1.
+    pub kd: f32,
+}
+
+impl RootPull {
+    /// The pull for `body` at a natural frequency of `root_hz` and a damping ratio of
+    /// `damping` (1 is critical).
+    pub fn new(body: &Body, root_hz: f32, damping: f32) -> RootPull {
+        let mp = body.mass_properties(&BodyState::rest(body).world(body));
+        let inertia = ((mp.inertia[0] + mp.inertia[1] + mp.inertia[2]) / 3.0).max(1e-6);
+        let omega = std::f32::consts::TAU * root_hz;
+        RootPull {
+            mass: body.total_mass,
+            inertia,
+            kp: omega * omega,
+            kd: 2.0 * damping * omega,
+        }
+    }
+
+    /// The wrench that pulls `state`'s root toward `position` and `rotation` (world), given the
+    /// target's own linear and angular velocity.
+    pub fn wrench(
+        &self,
+        state: &BodyState,
+        position: Vec3,
+        rotation: Quat,
+        velocity: Vec3,
+        angular: Vec3,
+    ) -> RootWrench {
+        let force = add(
+            scale(sub(position, state.root.translation), self.kp * self.mass),
+            scale(sub(velocity, state.root_velocity), self.kd * self.mass),
+        );
+        let error = (rotation * state.root.rotation.inverse())
+            .normalized()
+            .canonical()
+            .to_rotation_vector();
+        let torque = scale(
+            add(
+                scale(error, self.kp),
+                scale(sub(angular, state.root_angular), self.kd),
+            ),
+            self.inertia,
+        );
+        RootWrench { force, torque }
+    }
+}
+
 /// The reference as of the previous frame.
 #[derive(Clone, Copy, Debug)]
 struct Previous {
@@ -143,10 +209,7 @@ struct Previous {
 pub struct Aligner<B: PhysicsBackend> {
     backend: B,
     opts: AlignOptions,
-    mass: f32,
-    /// Mean principal moment of the body at rest about its centre of mass, kg m^2: the root
-    /// torque's gain is scaled by it the way the force's is scaled by the mass.
-    inertia: f32,
+    pull: RootPull,
     root_rest: Quat,
     actuated: Vec<usize>,
     offset: f32,
@@ -180,12 +243,8 @@ impl<B: PhysicsBackend> Aligner<B> {
             });
         }
         let body = backend.body();
-        let mp = body.mass_properties(&BodyState::rest(body).world(body));
-        let inertia = ((mp.inertia[0] + mp.inertia[1] + mp.inertia[2]) / 3.0).max(1e-6);
         Ok(Aligner {
-            mass: body.total_mass,
-            inertia,
-
+            pull: RootPull::new(body, opts.root_hz, opts.root_damping),
             root_rest: body.rig.joints[0].rest_local,
             actuated: body.joints.iter().map(|j| j.joint).collect(),
             backend,
@@ -256,8 +315,6 @@ impl<B: PhysicsBackend> Aligner<B> {
             let substeps = ((dt * self.opts.sim_hz).ceil() as u32).max(1);
             let h = dt / substeps as f32;
             let v_ref = scale(sub(r.root_position, prev.root), 1.0 / dt);
-            let omega = std::f32::consts::TAU * self.opts.root_hz;
-            let (kp, kd) = (omega * omega, 2.0 * self.opts.root_damping * omega);
             let w_ref = scale(
                 (rotation * prev.rotation.inverse())
                     .normalized()
@@ -271,23 +328,12 @@ impl<B: PhysicsBackend> Aligner<B> {
                 let t = k as f32 / substeps as f32;
                 let p_target = lerp(prev.root, r.root_position, t);
                 let q_target = prev.rotation.slerp(rotation, t);
-                let s = self.backend.state(0);
-                let force = add(
-                    scale(sub(p_target, s.root.translation), kp * self.mass),
-                    scale(sub(v_ref, s.root_velocity), kd * self.mass),
-                );
-                let error = (q_target * s.root.rotation.inverse())
-                    .normalized()
-                    .canonical()
-                    .to_rotation_vector();
-                let torque = scale(
-                    add(scale(error, kp), scale(sub(w_ref, s.root_angular), kd)),
-                    self.inertia,
-                );
-                force_sum += length(force);
-                torque_sum += length(torque);
-                self.backend
-                    .set_root_wrench(0, RootWrench { force, torque });
+                let wrench =
+                    self.pull
+                        .wrench(self.backend.state(0), p_target, q_target, v_ref, w_ref);
+                force_sum += length(wrench.force);
+                torque_sum += length(wrench.torque);
+                self.backend.set_root_wrench(0, wrench);
                 taken = k;
                 // Checked every substep, not once a frame: a body that is blowing up does it
                 // within a frame (the stress run's Rapier body went from 63 to 287 rad/s in two
@@ -302,7 +348,7 @@ impl<B: PhysicsBackend> Aligner<B> {
                 }
             }
             report.substeps = taken;
-            let weight = self.mass * 9.81;
+            let weight = self.pull.mass * 9.81;
             report.assist_force = force_sum / taken as f32 / weight;
             report.assist_torque = torque_sum / taken as f32;
         }

@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Training and evaluation on the Rapier solver (`RL-11`, `RL-3`). Off by default, like the
+# `mocap-physics` feature it forwards to: the default build and CI run on `KinematicBackend`.
+rapier = ["mocap-physics/rapier"]
+
 [dependencies]
 mocap-core.workspace = true
 mocap-data.workspace = true
