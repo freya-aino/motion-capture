@@ -4,22 +4,21 @@
 //! The planned dataset source is an S3-compatible bucket. This module owns everything about
 //! that which is *decidable without a bucket*: the key-to-URL mapping under both addressing
 //! styles, URI encoding of keys and query strings, `ListObjectsV2` with continuation tokens,
-//! and the mapping from HTTP status plus the S3 XML error document onto [`DataError`]. What it
-//! deliberately does not own is the two pieces that cannot be written honestly here:
+//! and the mapping from HTTP status plus the S3 XML error document onto [`DataError`]. The two
+//! things it does not own sit behind one-method seams, and both now have an implementation:
 //!
 //! * **The transport.** [`Transport`] is one method: take a [`Request`], return a [`Response`].
-//!   This crate ships only [`UnimplementedTransport`], which names the gap when called. An
-//!   in-process mock bucket lives in this module's test code, and that mock is what the
-//!   conformance suite runs against.
-//! * **The signing.** AWS Signature V4 needs SHA-256 and HMAC-SHA256. This crate has no
-//!   dependency that provides either, and hand-rolled unvalidated crypto would be worse than
-//!   an admitted gap, so [`Signer`] is injected and the only implementation shipped here is
-//!   [`UnimplementedSigV4`], which fails naming what it needs. `S3Store` routes every request
-//!   through the signer, so the seam is exercised rather than assumed.
+//!   The real one is `HttpTransport` in `s3_http`, behind the non-default `s3-http` cargo
+//!   feature; without the feature the crate ships only [`UnimplementedTransport`], which names
+//!   the gap when called. An in-process mock bucket lives in this module's test code.
+//! * **The signing.** [`Signer`] is implemented by [`crate::sigv4::SigV4`], AWS Signature V4
+//!   over SHA-256 and HMAC-SHA256 from the RustCrypto crates, checked against AWS's published
+//!   examples.
 //!
-//! **A mock is not a bucket.** No S3 service has ever been contacted from this repository.
-//! Passing the conformance transcript says this module's *semantics* match `LocalStore` and
-//! `MemoryStore`; it says nothing about any server.
+//! **A mock is not a bucket, and neither is a local server.** No S3 service has ever been
+//! contacted from this repository. The conformance transcript says this module's *semantics*
+//! match `LocalStore` and `MemoryStore`, and the published vectors say the signature
+//! arithmetic is AWS's; neither says anything about a particular service.
 
 use crate::DataError;
 use crate::store::{ObjectStore, validate_key, validate_prefix};
@@ -37,11 +36,28 @@ pub enum Addressing {
 }
 
 /// Resolved access keys. Only a [`Signer`] has any use for these.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` is written by hand so that the secret and the session token never reach a log, a
+/// panic message or a test failure: it prints the access key id (which is not secret, and is
+/// sent in the clear in every `Authorization` header) and `<redacted>` for the rest.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SecretKeys {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: Option<String>,
+}
+
+impl std::fmt::Debug for SecretKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretKeys")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Where the credentials come from. The service's mechanism is unknown, so this is a
@@ -113,7 +129,73 @@ impl Default for S3Config {
     }
 }
 
+/// The environment variables [`S3Config::from_env`] reads. The access keys are not among them:
+/// those are [`Credentials::Environment`]'s `AWS_*` variables, read when a request is signed.
+pub const ENV_ENDPOINT: &str = "MOCAP_S3_ENDPOINT";
+pub const ENV_BUCKET: &str = "MOCAP_S3_BUCKET";
+pub const ENV_REGION: &str = "MOCAP_S3_REGION";
+pub const ENV_ADDRESSING: &str = "MOCAP_S3_ADDRESSING";
+pub const ENV_CREDENTIALS: &str = "MOCAP_S3_CREDENTIALS";
+pub const ENV_MAX_KEYS: &str = "MOCAP_S3_MAX_KEYS";
+
 impl S3Config {
+    /// The bucket described by the process environment.
+    ///
+    /// `MOCAP_S3_ENDPOINT`, `MOCAP_S3_BUCKET`, `MOCAP_S3_REGION` and `MOCAP_S3_ADDRESSING`
+    /// (`path` or `virtual-host`) are all required: none has an honest default, and a guessed
+    /// region or addressing style fails later as a signature mismatch that names neither.
+    /// `MOCAP_S3_CREDENTIALS` is `environment` (the default: the `AWS_*` variables, read when a
+    /// request is signed) or `anonymous`; `MOCAP_S3_MAX_KEYS` defaults to 1000. No secret is
+    /// read here, and a static secret cannot be configured this way at all.
+    pub fn from_env() -> Result<S3Config, DataError> {
+        S3Config::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// [`S3Config::from_env`] over any name-to-value source, so a caller holding a parsed
+    /// config file (or a test) can use the same keys without touching the environment.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<S3Config, DataError> {
+        let bad = |why: String| DataError::Store(format!("invalid S3 config: {why}"));
+        let required = |name: &str| {
+            lookup(name)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| bad(format!("{name} is not set")))
+        };
+        let addressing = match required(ENV_ADDRESSING)?.as_str() {
+            "path" => Addressing::Path,
+            "virtual-host" => Addressing::VirtualHost,
+            other => {
+                return Err(bad(format!(
+                    "{ENV_ADDRESSING} must be `path` or `virtual-host`, not `{other}`"
+                )));
+            }
+        };
+        let credentials = match lookup(ENV_CREDENTIALS).as_deref() {
+            None | Some("") | Some("environment") => Credentials::Environment,
+            Some("anonymous") => Credentials::Anonymous,
+            Some(other) => {
+                return Err(bad(format!(
+                    "{ENV_CREDENTIALS} must be `environment` or `anonymous`, not `{other}`"
+                )));
+            }
+        };
+        let max_keys = match lookup(ENV_MAX_KEYS).filter(|v| !v.is_empty()) {
+            None => 1000,
+            Some(v) => v
+                .parse()
+                .map_err(|_| bad(format!("{ENV_MAX_KEYS} must be an integer, not `{v}`")))?,
+        };
+        let config = S3Config {
+            endpoint: required(ENV_ENDPOINT)?,
+            bucket: required(ENV_BUCKET)?,
+            region: required(ENV_REGION)?,
+            addressing,
+            credentials,
+            max_keys,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Split the endpoint into `(scheme, authority)`, rejecting anything this module cannot
     /// address.
     fn parts(&self) -> Result<(&str, &str), DataError> {
@@ -160,6 +242,7 @@ impl S3Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
+    Head,
     Put,
     Delete,
 }
@@ -168,6 +251,7 @@ impl Method {
     pub fn as_str(self) -> &'static str {
         match self {
             Method::Get => "GET",
+            Method::Head => "HEAD",
             Method::Put => "PUT",
             Method::Delete => "DELETE",
         }
@@ -190,7 +274,7 @@ pub struct Request {
 
 impl Request {
     /// The query string, percent-encoded and sorted by key — SigV4's canonical form, so one
-    /// function serves both the URL and (eventually) the signature.
+    /// function serves both the URL and the signature.
     pub fn canonical_query(&self) -> String {
         let mut pairs: Vec<(String, String)> = self
             .query
@@ -240,20 +324,21 @@ impl Response {
 
 /// The transport seam: everything S3 needs from the network, in one method.
 ///
-/// Implementing this against a real HTTP client is the whole remaining task for talking to a
-/// bucket (that, and a [`Signer`]). `S3Store` needs nothing else.
+/// The real implementation is `HttpTransport`, compiled only with the `s3-http` feature.
+/// A transport must send the request's headers as given (the signature covers them) and must
+/// not follow redirects, which would replay signed headers at another host.
 pub trait Transport: Send + Sync {
     fn send(&self, request: &Request) -> Result<Response, DataError>;
 }
 
-/// The transport this crate ships: none. It names the gap instead of pretending.
+/// The transport a default build ships: none. It names the gap instead of pretending.
 pub struct UnimplementedTransport;
 
 impl Transport for UnimplementedTransport {
     fn send(&self, request: &Request) -> Result<Response, DataError> {
         Err(DataError::Store(format!(
-            "no S3 transport is implemented: {} {} would need an HTTP client, which this crate \
-             has no dependency for",
+            "no S3 transport is compiled in: {} {} needs the HTTP client, which is behind \
+             mocap-data's non-default `s3-http` feature",
             request.method.as_str(),
             request.url()
         )))
@@ -261,26 +346,9 @@ impl Transport for UnimplementedTransport {
 }
 
 /// The signing seam. A signer mutates the request in place, adding `authorization`,
-/// `x-amz-date` and `x-amz-content-sha256`.
+/// `x-amz-date` and `x-amz-content-sha256`. The implementation is [`crate::sigv4::SigV4`].
 pub trait Signer: Send + Sync {
     fn sign(&self, request: &mut Request) -> Result<(), DataError>;
-}
-
-/// The signer this crate ships: none.
-///
-/// SigV4 is HMAC-SHA256 over a canonical request whose payload hash is SHA-256. Neither
-/// primitive is available here and neither will be hand-rolled without a reference vector to
-/// validate against, so this fails and says so. **This is what a real transport needs most.**
-pub struct UnimplementedSigV4;
-
-impl Signer for UnimplementedSigV4 {
-    fn sign(&self, _request: &mut Request) -> Result<(), DataError> {
-        Err(DataError::Store(
-            "AWS Signature V4 signing is not implemented: it needs SHA-256 and HMAC-SHA256, and \
-             this crate adds no dependency for them. Inject a `Signer` that provides it."
-                .into(),
-        ))
-    }
 }
 
 /// Percent-encode per RFC 3986 with S3's unreserved set (`A-Za-z0-9-._~`), uppercase hex.
@@ -373,8 +441,9 @@ fn xml_text(body: &str, tag: &str) -> Option<String> {
 /// Keyed blob storage over an S3-compatible bucket.
 ///
 /// Construction is config plus the two seams; nothing here reads the environment or a file by
-/// itself. The day a bucket exists, a caller builds an [`S3Config`] from its config file,
-/// supplies a transport and a signer, and every consumer of [`ObjectStore`] is unchanged.
+/// itself ([`S3Config::from_env`] and [`Credentials::Environment`] are the two places that do,
+/// and both are opt-in). The day a bucket exists, a caller builds an [`S3Config`], calls
+/// [`S3Store::from_config`], and every consumer of [`ObjectStore`] is unchanged.
 pub struct S3Store {
     config: S3Config,
     scheme: String,
@@ -406,14 +475,19 @@ impl S3Store {
         })
     }
 
-    /// The store a config file alone describes: valid, and unusable until a transport and a
-    /// signer exist. Calling it fails with the message [`UnimplementedTransport`] carries.
+    /// The store a config alone describes: SigV4 signing with the config's region and
+    /// credentials, over the HTTP transport when the `s3-http` feature is compiled in. Without
+    /// the feature the store is valid and every call fails with the message
+    /// [`UnimplementedTransport`] carries.
     pub fn from_config(config: S3Config) -> Result<S3Store, DataError> {
-        S3Store::new(
-            config,
-            Arc::new(UnimplementedTransport),
-            Arc::new(UnimplementedSigV4),
-        )
+        let signer = Arc::new(crate::sigv4::SigV4::new(&config));
+        #[cfg(feature = "s3-http")]
+        let transport: Arc<dyn Transport> = Arc::new(crate::s3_http::HttpTransport::new(
+            crate::s3_http::HttpOptions::default(),
+        ));
+        #[cfg(not(feature = "s3-http"))]
+        let transport: Arc<dyn Transport> = Arc::new(UnimplementedTransport);
+        S3Store::new(config, transport, signer)
     }
 
     pub fn config(&self) -> &S3Config {
@@ -441,18 +515,21 @@ impl S3Store {
         method: Method,
         path: String,
         query: Vec<(String, String)>,
+        extra_headers: Vec<(String, String)>,
         body: Vec<u8>,
     ) -> Result<Response, DataError> {
+        let mut headers = vec![
+            ("host".into(), self.host.clone()),
+            ("content-length".into(), body.len().to_string()),
+        ];
+        headers.extend(extra_headers);
         let mut request = Request {
             method,
             scheme: self.scheme.clone(),
             host: self.host.clone(),
             path,
             query,
-            headers: vec![
-                ("host".into(), self.host.clone()),
-                ("content-length".into(), body.len().to_string()),
-            ],
+            headers,
             body,
         };
         self.signer.sign(&mut request)?;
@@ -485,9 +562,65 @@ impl S3Store {
             self.object_path(key),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         )?;
         match response.status {
             200..=299 => Ok(()),
+            _ => Err(self.error(key, &response)),
+        }
+    }
+
+    /// The size of an object in bytes, from a `HEAD`. Not part of [`ObjectStore`]. A `HEAD`
+    /// response has no body, so a failure other than 404 carries the status and no `Code`.
+    pub fn head(&self, key: &str) -> Result<u64, DataError> {
+        validate_key(key)?;
+        let response = self.send(
+            Method::Head,
+            self.object_path(key),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )?;
+        if !(200..=299).contains(&response.status) {
+            return Err(self.error(key, &response));
+        }
+        response
+            .header("content-length")
+            .and_then(|v| v.trim().parse().ok())
+            .ok_or_else(|| {
+                DataError::Store(format!(
+                    "S3 HEAD on `{key}` carried no readable content-length"
+                ))
+            })
+    }
+
+    /// `len` bytes of an object starting at `offset`, by a `Range` request. Not part of
+    /// [`ObjectStore`]. A range running past the end returns the bytes that exist, as S3
+    /// does; one starting at or past the end is the service's `416 InvalidRange`. Anything
+    /// but `206` is an error, including a `200`: a service that ignored the header would
+    /// otherwise hand back the whole object as though it were the slice.
+    pub fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, DataError> {
+        validate_key(key)?;
+        let last = len
+            .checked_sub(1)
+            .and_then(|l| offset.checked_add(l))
+            .ok_or_else(|| {
+                DataError::Store(format!(
+                    "byte range {offset}+{len} on `{key}` is empty or overflows"
+                ))
+            })?;
+        let response = self.send(
+            Method::Get,
+            self.object_path(key),
+            Vec::new(),
+            vec![("range".into(), format!("bytes={offset}-{last}"))],
+            Vec::new(),
+        )?;
+        match response.status {
+            206 => Ok(response.body),
+            200 => Err(DataError::Store(format!(
+                "S3 answered a range request on `{key}` with 200: the Range header was ignored"
+            ))),
             _ => Err(self.error(key, &response)),
         }
     }
@@ -496,7 +629,13 @@ impl S3Store {
 impl ObjectStore for S3Store {
     fn get(&self, key: &str) -> Result<Vec<u8>, DataError> {
         validate_key(key)?;
-        let response = self.send(Method::Get, self.object_path(key), Vec::new(), Vec::new())?;
+        let response = self.send(
+            Method::Get,
+            self.object_path(key),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )?;
         match response.status {
             200..=299 => Ok(response.body),
             _ => Err(self.error(key, &response)),
@@ -508,6 +647,7 @@ impl ObjectStore for S3Store {
         let response = self.send(
             Method::Put,
             self.object_path(key),
+            Vec::new(),
             Vec::new(),
             bytes.to_vec(),
         )?;
@@ -537,7 +677,13 @@ impl ObjectStore for S3Store {
             if let Some(t) = &token {
                 query.push(("continuation-token".to_string(), t.clone()));
             }
-            let response = self.send(Method::Get, self.bucket_path(), query, Vec::new())?;
+            let response = self.send(
+                Method::Get,
+                self.bucket_path(),
+                query,
+                Vec::new(),
+                Vec::new(),
+            )?;
             if !(200..=299).contains(&response.status) {
                 return Err(self.error(prefix, &response));
             }
@@ -565,11 +711,13 @@ impl ObjectStore for S3Store {
 /// The in-process bucket the tests and the conformance suite run against.
 ///
 /// It is a plain `BTreeMap` behind an S3-shaped HTTP surface: it decodes the URI-encoded key
-/// out of the path, answers `GET`/`PUT`/`DELETE`/`ListObjectsV2`, returns `404 NoSuchKey` for a
-/// key that was never written, pages a listing with continuation tokens, and refuses an
-/// unsigned request with `403 AccessDenied`. **It is not a bucket**: it does not authenticate
-/// (it only checks that an `authorization` header is present), it has no ACLs, no versioning,
-/// no multipart upload, no `delimiter`/`CommonPrefixes` support and no network.
+/// out of the path, answers `GET` (whole or one byte range)/`HEAD`/`PUT`/`DELETE`/
+/// `ListObjectsV2`, returns `404 NoSuchKey` for a key that was never written, pages a listing
+/// with continuation tokens, and refuses an unsigned request with `403 AccessDenied`. **It is
+/// not a bucket**: it does not authenticate (it only checks that an `authorization` header is
+/// present — the local HTTP server in `s3_http`'s tests wraps it and verifies the signature),
+/// it has no ACLs, no versioning, no multipart upload, no `delimiter`/`CommonPrefixes` support
+/// and no network.
 #[cfg(test)]
 pub(crate) mod mock {
     use super::*;
@@ -603,6 +751,37 @@ pub(crate) mod mock {
                  <Message>{message}</Message></Error>"
             )
             .into_bytes(),
+        }
+    }
+
+    /// `Range: bytes=first-last` over one object: `206` with the bytes that exist, or `416`
+    /// when the range starts at or past the end. Only that one form of the header is read.
+    fn ranged(range: &str, bytes: &[u8]) -> Response {
+        let parsed = range
+            .strip_prefix("bytes=")
+            .and_then(|r| r.split_once('-'))
+            .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)));
+        match parsed {
+            Some((first, last)) if first <= last && first < bytes.len() => {
+                let end = last.min(bytes.len() - 1);
+                Response {
+                    status: 206,
+                    headers: vec![
+                        ("content-length".into(), (end - first + 1).to_string()),
+                        (
+                            "content-range".into(),
+                            format!("bytes {first}-{end}/{}", bytes.len()),
+                        ),
+                    ],
+                    body: bytes[first..=end].to_vec(),
+                }
+            }
+            Some(_) => fail(
+                416,
+                "InvalidRange",
+                "the requested range is not satisfiable",
+            ),
+            None => fail(400, "InvalidArgument", "unreadable Range header"),
         }
     }
 
@@ -766,12 +945,29 @@ pub(crate) mod mock {
             Ok(match (request.method, key.as_str()) {
                 (Method::Get, "") => self.list(request, &bucket),
                 (Method::Get, key) => match self.objects.lock().unwrap().get(key) {
+                    Some(bytes) => match request.header("range") {
+                        None => Response {
+                            status: 200,
+                            headers: vec![("content-length".into(), bytes.len().to_string())],
+                            body: bytes.clone(),
+                        },
+                        Some(range) => ranged(range, bytes),
+                    },
+                    None => fail(404, "NoSuchKey", "the specified key does not exist"),
+                },
+                (Method::Head, "") => fail(400, "BadRequest", "HEAD needs a key"),
+                // A HEAD response carries the object's length and never a body, error or not.
+                (Method::Head, key) => match self.objects.lock().unwrap().get(key) {
                     Some(bytes) => Response {
                         status: 200,
                         headers: vec![("content-length".into(), bytes.len().to_string())],
-                        body: bytes.clone(),
+                        body: Vec::new(),
                     },
-                    None => fail(404, "NoSuchKey", "the specified key does not exist"),
+                    None => Response {
+                        status: 404,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    },
                 },
                 (Method::Put, "") => fail(400, "BadRequest", "PUT needs a key"),
                 (Method::Put, key) => {
@@ -945,14 +1141,19 @@ mod tests {
     }
 
     #[test]
-    fn signing_is_unimplemented_and_says_what_it_needs() {
+    fn a_signer_that_fails_stops_the_request_before_the_transport_sees_it() {
+        struct Refusing;
+        impl Signer for Refusing {
+            fn sign(&self, _: &mut Request) -> Result<(), DataError> {
+                Err(DataError::Store("no keys".into()))
+            }
+        }
         let cfg = config(Addressing::Path);
         let bucket = Arc::new(MockBucket::new(&cfg, 1000));
         let transport: Arc<dyn Transport> = bucket.clone();
-        let s3 = S3Store::new(cfg, transport, Arc::new(UnimplementedSigV4)).unwrap();
+        let s3 = S3Store::new(cfg, transport, Arc::new(Refusing)).unwrap();
         let err = s3.put("k", b"v").unwrap_err().to_string();
-        assert!(err.contains("Signature V4"), "{err}");
-        assert!(err.contains("HMAC-SHA256"), "{err}");
+        assert!(err.contains("no keys"), "{err}");
         // It fails before the request, so the bucket never saw one.
         assert!(bucket.requests().is_empty());
     }
@@ -979,11 +1180,15 @@ mod tests {
     }
 
     #[test]
-    fn no_transport_is_shipped_and_the_error_names_the_url_it_would_have_opened() {
-        // Signing runs first, so `from_config` fails there and not at the transport.
-        let from_config = S3Store::from_config(config(Addressing::Path)).unwrap();
-        let err = from_config.get("k").unwrap_err().to_string();
-        assert!(err.contains("Signature V4"), "{err}");
+    fn without_the_http_feature_no_transport_is_shipped_and_the_error_names_the_url() {
+        // Only a default build has no transport behind `from_config`; with `s3-http` this
+        // would open a connection, and no test may do that to anything but a local listener.
+        #[cfg(not(feature = "s3-http"))]
+        {
+            let from_config = S3Store::from_config(config(Addressing::Path)).unwrap();
+            let err = from_config.get("k").unwrap_err().to_string();
+            assert!(err.contains("`s3-http` feature"), "{err}");
+        }
 
         let s3 = S3Store::new(
             config(Addressing::Path),
@@ -992,7 +1197,7 @@ mod tests {
         )
         .unwrap();
         let err = s3.get("k").unwrap_err().to_string();
-        assert!(err.contains("no S3 transport is implemented"), "{err}");
+        assert!(err.contains("no S3 transport is compiled in"), "{err}");
         assert!(err.contains("GET http://s3.invalid:3900/mocap/k"), "{err}");
     }
 
@@ -1166,6 +1371,131 @@ mod tests {
                 assert!(matches!(&got, Ok(Some(k)) if k.access_key_id == id) || got.is_err());
             }
         }
+    }
+
+    #[test]
+    fn the_secret_and_the_session_token_never_appear_in_debug_output() {
+        let config = S3Config {
+            credentials: Credentials::Static(SecretKeys {
+                access_key_id: "AKIDVISIBLE".into(),
+                secret_access_key: "hunter2-secret".into(),
+                session_token: Some("hunter2-token".into()),
+            }),
+            ..config(Addressing::Path)
+        };
+        let shown = format!("{config:?} {:#?}", config.credentials);
+        assert!(shown.contains("AKIDVISIBLE"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    #[test]
+    fn a_config_is_read_from_named_variables_and_refuses_a_missing_or_unknown_one() {
+        let full = |name: &str| {
+            Some(
+                match name {
+                    ENV_ENDPOINT => "https://s3.example.net:3900",
+                    ENV_BUCKET => "mocap",
+                    ENV_REGION => "garage",
+                    ENV_ADDRESSING => "virtual-host",
+                    ENV_CREDENTIALS => "anonymous",
+                    ENV_MAX_KEYS => "250",
+                    _ => return None,
+                }
+                .to_string(),
+            )
+        };
+        assert_eq!(
+            S3Config::from_lookup(full).unwrap(),
+            S3Config {
+                endpoint: "https://s3.example.net:3900".into(),
+                bucket: "mocap".into(),
+                region: "garage".into(),
+                addressing: Addressing::VirtualHost,
+                credentials: Credentials::Anonymous,
+                max_keys: 250,
+            }
+        );
+        // The two optional ones default; the credentials default is the environment source.
+        let minimal = |name: &str| match name {
+            ENV_CREDENTIALS | ENV_MAX_KEYS => None,
+            ENV_ADDRESSING => Some("path".to_string()),
+            other => full(other),
+        };
+        let config = S3Config::from_lookup(minimal).unwrap();
+        assert_eq!(config.credentials, Credentials::Environment);
+        assert_eq!(config.max_keys, 1000);
+        assert_eq!(config.addressing, Addressing::Path);
+        // Each required variable is named when it is missing, and nothing is guessed for it.
+        for missing in [ENV_ENDPOINT, ENV_BUCKET, ENV_REGION, ENV_ADDRESSING] {
+            let e = S3Config::from_lookup(|name| if name == missing { None } else { full(name) })
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(missing), "{missing}: {e}");
+        }
+        for (name, value) in [
+            (ENV_ADDRESSING, "vhost"),
+            (ENV_CREDENTIALS, "static"),
+            (ENV_MAX_KEYS, "many"),
+            (ENV_MAX_KEYS, "0"),
+            (ENV_ENDPOINT, "s3.example.net"),
+        ] {
+            let e = S3Config::from_lookup(|n| {
+                if n == name {
+                    Some(value.to_string())
+                } else {
+                    full(n)
+                }
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("invalid S3 config"), "{name}={value}: {e}");
+        }
+    }
+
+    #[test]
+    fn head_reports_the_size_and_a_range_returns_the_bytes_that_exist() {
+        let (_bucket, s3) = store(Addressing::Path, 1000);
+        s3.put("d/blob", b"0123456789").unwrap();
+        assert_eq!(s3.head("d/blob").unwrap(), 10);
+        assert!(matches!(s3.head("d/absent"), Err(DataError::NotFound(_))));
+        assert_eq!(s3.get_range("d/blob", 2, 3).unwrap(), b"234");
+        assert_eq!(s3.get_range("d/blob", 0, 10).unwrap(), b"0123456789");
+        // Past the end is clipped, as S3 clips it; starting past the end is S3's 416.
+        assert_eq!(s3.get_range("d/blob", 8, 100).unwrap(), b"89");
+        let err = s3.get_range("d/blob", 10, 1).unwrap_err().to_string();
+        assert!(err.contains("S3 416"), "{err}");
+        assert!(err.contains("InvalidRange"), "{err}");
+        assert!(s3.get_range("d/blob", 0, 0).is_err(), "an empty range");
+        assert!(s3.get_range("d/blob", u64::MAX, 2).is_err(), "overflow");
+        assert!(matches!(
+            s3.get_range("d/absent", 0, 1),
+            Err(DataError::NotFound(_))
+        ));
+    }
+
+    /// A service that ignores `Range` answers 200 with the whole object; returning that as
+    /// the slice would be silent corruption.
+    #[test]
+    fn a_range_request_answered_with_the_whole_object_is_an_error() {
+        struct Whole;
+        impl Transport for Whole {
+            fn send(&self, _: &Request) -> Result<Response, DataError> {
+                Ok(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"0123456789".to_vec(),
+                })
+            }
+        }
+        let s3 = S3Store::new(
+            config(Addressing::Path),
+            Arc::new(Whole),
+            Arc::new(StubSigner),
+        )
+        .unwrap();
+        let err = s3.get_range("k", 2, 3).unwrap_err().to_string();
+        assert!(err.contains("Range header was ignored"), "{err}");
     }
 
     #[test]

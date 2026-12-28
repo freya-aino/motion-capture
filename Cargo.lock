@@ -4053,11 +4053,14 @@ dependencies = [
 name = "mocap-data"
 version = "0.1.0"
 dependencies = [
+ "hmac",
  "image",
  "mocap-core",
  "safetensors 0.8.0",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
+ "ureq 3.5.0",
 ]
 
 [[package]]

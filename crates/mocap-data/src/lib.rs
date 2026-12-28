@@ -18,7 +18,10 @@ pub mod mpii;
 pub mod prefetch;
 pub mod rng;
 pub mod s3;
+#[cfg(feature = "s3-http")]
+pub mod s3_http;
 pub mod sample;
+pub mod sigv4;
 pub mod split;
 pub mod store;
 pub mod tensor;

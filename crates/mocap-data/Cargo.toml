@@ -5,9 +5,23 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The real HTTP transport for `S3Store` (SPEC.md, "Object storage"; DEC-26 approved the
+# dependency, DEC-23 is why no permission was needed). Not a default feature, as `rapier` is not
+# in mocap-physics: it brings a TLS stack whose `ring` backend compiles C and assembly, and it
+# has never spoken to a real service, so the default build and CI are unchanged by it.
+s3-http = ["dep:ureq"]
+
 [dependencies]
 mocap-core.workspace = true
 thiserror.workspace = true
 image.workspace = true
 safetensors.workspace = true
 serde_json = "1"
+# SigV4's two primitives (DEC-26: from a crate, never hand-rolled). Pure Rust, always built.
+sha2 = "0.10"
+hmac = "0.12"
+# Blocking, no async runtime (DEC-9). `default-features = false` drops `gzip`: an object's
+# bytes must arrive as stored, and nothing here should advertise an encoding it would undo.
+# `rustls` is rustls + ring + the bundled webpki roots, so no system OpenSSL is needed.
+ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
