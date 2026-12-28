@@ -1,6 +1,7 @@
 use crate::backbone::YoloBackbone;
 use crate::convnext::{ConvNextConfig, ConvNextV2};
 use crate::head::PyramidTransformerHead;
+use crate::vit::{Vit, VitBackbone, VitConfig};
 use burn::prelude::*;
 use mocap_data::WeightMap;
 use mocap_vision::config::HeadConfig;
@@ -43,6 +44,12 @@ pub enum BackboneSpec {
         cfg: ConvNextConfig,
         pretrained: Option<WeightMap>,
     },
+    /// A plain ViT (DINOv2 / DINOv3) under this crate's pyramid adapter, randomly initialised
+    /// or loaded from timm weights. The adapter is never pretrained.
+    Vit {
+        cfg: VitConfig,
+        pretrained: Option<WeightMap>,
+    },
 }
 
 #[derive(Module, Debug)]
@@ -50,13 +57,19 @@ pub enum BackboneSpec {
 enum Backbone {
     Yolo(YoloBackbone),
     ConvNext(ConvNextV2),
+    Vit(VitBackbone),
 }
 
 impl Backbone {
-    fn forward(&self, x: Tensor<4>) -> [Tensor<4>; 3] {
+    /// `frozen` stops the gradient at the pretrained part's output. For the two convolutional
+    /// backbones that is the three maps; for a ViT it is the encoder's tokens, so the pyramid
+    /// adapter above them — which no checkpoint supplies — still trains.
+    fn forward(&self, x: Tensor<4>, frozen: bool) -> [Tensor<4>; 3] {
+        let detach = |f: [Tensor<4>; 3]| if frozen { f.map(|t| t.detach()) } else { f };
         match self {
-            Backbone::Yolo(b) => b.forward(x),
-            Backbone::ConvNext(b) => b.forward(x),
+            Backbone::Yolo(b) => detach(b.forward(x)),
+            Backbone::ConvNext(b) => detach(b.forward(x)),
+            Backbone::Vit(b) => b.forward(x, frozen),
         }
     }
 }
@@ -97,6 +110,22 @@ impl Detector {
                     None => ConvNextV2::new(cfg, device),
                 })
             }
+            BackboneSpec::Vit { cfg, pretrained } => {
+                cfg.validate()?;
+                if !head.input_dims.is_multiple_of(4) {
+                    return Err(format!(
+                        "head input_dims {} must be a multiple of 4 to carry a pyramid",
+                        head.input_dims
+                    ));
+                }
+                let vit = match pretrained {
+                    Some(w) => Vit::from_weights(cfg, w, device)?,
+                    None => Vit::new(cfg, device),
+                };
+                // The widths the head expects, as the other two backbones produce them.
+                let dims = [head.input_dims / 4, head.input_dims / 2, head.input_dims];
+                Backbone::Vit(VitBackbone::new(vit, dims, device))
+            }
         };
         Ok(Detector {
             backbone,
@@ -120,10 +149,9 @@ impl Detector {
         // The input image is an activation-quantisation site (`input`): an engine running this
         // model in int8 quantises what it is handed. Outside a quantisation context this is the
         // identity (`mocap_nn::quant`).
-        let mut features = self.backbone.forward(mocap_nn::quant::act("input", images));
-        if self.frozen {
-            features = features.map(|f| f.detach());
-        }
+        let features = self
+            .backbone
+            .forward(mocap_nn::quant::act("input", images), self.frozen);
         let preds = self.head.forward(features.clone()).map(|o| p.apply(o));
         (preds, features)
     }
