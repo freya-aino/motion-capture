@@ -25,6 +25,10 @@ mocap-rig.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[dev-dependencies]
+# Writes the images of the synthetic corpus the end-to-end export test trains on.
+image.workspace = true
+
 [features]
 default = ["flex"]
 flex = ["mocap-burn/flex"]

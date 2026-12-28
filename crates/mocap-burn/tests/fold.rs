@@ -32,7 +32,7 @@ use mocap_data::rng::Rng;
 use mocap_data::{Batch, TensorF32};
 use mocap_nn::checkpoint::pack;
 use mocap_train::backend::TrainBackend;
-use mocap_train::export::{Export, ExportMeta, Precision, Tier};
+use mocap_train::export::{Calibrated, Export, ExportMeta, Precision, Tier};
 use mocap_vision::config::HeadConfig;
 
 /// Burn's RNG seed is global to the device, so seeded tests must not interleave.
@@ -592,7 +592,7 @@ fn the_live_export_envelope_accepts_the_folded_payload() {
     // half of it that lives here: a payload folding produced, with metadata that says so.
     // Carrying it is `mocap-train`'s `TRAIN-3` and emitting it is `mocap-cli`'s `CLI-1`.
     let w = FoldedWeights::fold(&detector(&cpu()));
-    let meta = |precision| ExportMeta {
+    let meta = |precision, calibrated| ExportMeta {
         model: "face-detector".into(),
         backbone: "yolo".into(),
         tier: Tier::Live,
@@ -603,17 +603,26 @@ fn the_live_export_envelope_accepts_the_folded_payload() {
         box_param: "center_size".into(),
         fused: true,
         lookahead: 0,
+        calibrated,
     };
     for (precision, dtype) in [
         (Precision::F32, WeightDtype::F32),
         (Precision::F16, WeightDtype::F16),
-        (Precision::Int8, WeightDtype::Int8),
     ] {
         let bytes = w.quantise(dtype).into_bytes();
-        Export::new(meta(precision), bytes).expect("a valid Live artefact");
+        Export::new(meta(precision, None), bytes).expect("a valid Live artefact");
     }
-    // And an int8 payload carrying calibrated activation ranges, which is the same envelope
-    // with a longer manifest: the payload is opaque to `Export`, ranges and all.
+    // A weight-only int8 payload is no longer a Live artefact (`BURN-8`): the envelope refuses
+    // an int8 Live export that names no calibration, whatever the payload is.
+    Export::new(
+        meta(Precision::Int8, None),
+        w.quantise(WeightDtype::Int8).into_bytes(),
+    )
+    .expect_err("an int8 Live artefact with f32 activations");
+    // What it accepts is an int8 payload carrying calibrated activation ranges, with a header
+    // that says how many and from what batch. The payload stays opaque to `Export`: that the
+    // count in the header is the count in the manifest is asserted here, by the side that can
+    // read both.
     let device = cpu();
     let m = w
         .apply(detector(&device))
@@ -626,7 +635,17 @@ fn the_live_export_envelope_accepts_the_folded_payload() {
         .with_activations(&cal.ranges(ActStat::Peak))
         .expect("an int8 artefact takes activation ranges")
         .into_bytes();
-    Export::new(meta(Precision::Int8), bytes).expect("a valid Live artefact");
+    let sites = FoldedWeights::from_bytes(&bytes)
+        .expect("the payload reads back")
+        .activations()
+        .len();
+    assert_eq!(sites, cal.sites());
+    let calibrated = Calibrated {
+        sites,
+        split: "train".into(),
+        size: 2,
+    };
+    Export::new(meta(Precision::Int8, Some(calibrated)), bytes).expect("a valid Live artefact");
 }
 
 /// `BURN-9`: `dtype()` answers for the whole artefact, not for its first tensor.

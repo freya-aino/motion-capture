@@ -174,9 +174,10 @@ enum Command {
         /// Frames of lookahead a Live model needs; a Transfer model has none.
         #[arg(long, default_value_t = 0)]
         lookahead: usize,
-        /// Numeric format of the exported weights. `f16` and `int8` are weight-only
-        /// quantisation of a Live artefact and move its output (mocap-burn's measurements);
-        /// the default is the lossless fold.
+        /// Numeric format of a Live artefact. `f16` quantises the weights; `int8` quantises
+        /// the weights and the activations, calibrating the activation scales on the batch
+        /// the run spec's `[calibration]` table names, and is refused without one. Both move
+        /// the output (mocap-burn's measurements); the default is the lossless fold.
         #[arg(long, value_enum, default_value_t = PrecisionArg::F32)]
         precision: PrecisionArg,
     },
