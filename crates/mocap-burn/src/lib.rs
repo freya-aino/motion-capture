@@ -12,6 +12,7 @@ pub mod head;
 pub mod iou;
 pub mod layers;
 pub mod model;
+pub mod sampling;
 pub mod trainer;
 
 /// The framework seam, re-exported: these moved to `mocap-nn` so the mapper side can
