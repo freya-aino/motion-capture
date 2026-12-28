@@ -9,11 +9,11 @@
 //! them has learned these curves and nothing else.
 //!
 //! The clips double as the curriculum of the SPEC: [`stand`], [`sway`], [`step_in_place`],
-//! [`walk`], [`run`], [`turn`], [`jump`], [`crouch`] and [`sit`]. A crawl is the one stage
-//! that is still missing: it can be *placed* — `mocap_rig::solver::WholeBody` puts both hands
-//! and both knees on the floor to 1.7e-7 m — but not *stated*, because the contact slots for
-//! those two contacts name the shin and the palm while the links that rest on the floor are
-//! the thigh and the fingers. `RL-12` says what that costs, in figures.
+//! [`walk`], [`run`], [`turn`], [`jump`], [`crouch`], [`sit`] and [`crawl`]. The crawl was
+//! the last to land (`RL-12`), and for a reason that was never its generator: it could be
+//! *placed* — `mocap_rig::solver::WholeBody` puts both hands and both knees on the floor to
+//! 1.7e-7 m — but not *stated* until the contact slots named the links that rest on the floor,
+//! the thigh and the fingertip, rather than the shin and the palm.
 
 use mocap_core::math::{Quat, Vec3, add, cross, scale, sub};
 use mocap_core::pose::Pose;
@@ -869,14 +869,11 @@ pub fn turn(body: &Body, cycles: usize, yaw: f32) -> Clip {
 /// *pitched* about 1.571 rad, and [`Gait::yaw`] is the only rotation the builder has: it turns
 /// about the vertical.
 ///
-/// A crawl is still not a clip here, and `RL-12`'s row in the SPEC says why. It is no longer
-/// the placement — four-target whole-body IK puts both hands and both knees on the floor to
-/// 1.7e-7 m, and the pose is legal and grounded — but the two bone names
-/// [`crate::obs::CONTACT_BONES`] has for those contacts: `shin_l/r` for a knee the **thigh**
-/// capsule rests on, and `hand_l/r` for a palm the **fingers** rest on, 0.0340 m and 0.0801 m
-/// above the floor respectively. `a_crawl_is_placeable_and_blocked_by_the_contact_layout`
-/// measures it. So `crouch`'s contact set being the feet throughout is still what makes it the
-/// one ground-contact skill this builder writes.
+/// So [`crawl`] is written without a [`Builder`] too, around the one thing this builder
+/// assumes and a crawl cannot have: a root the trajectory owns. A planted knee is one bone
+/// from the hip and leaves the root no freedom, so there the stance thigh's pitch is the
+/// trajectory and the root is derived from it. `crouch`'s contact set being the feet
+/// throughout is what makes it the one ground-contact skill this builder writes.
 ///
 /// The depth is **clamped** to [`MAX_CROUCH_DROP`], which is the ankle's limit rather than
 /// the knee's; see that constant for why this one bound is clamped and not merely recorded.
@@ -1147,6 +1144,549 @@ pub fn sit(body: &Body, frames: usize, flexion: f32) -> Clip {
     }
 }
 
+/// Which way a hip flexes on this rig, as a sign on the thigh's local x: `-1`, since the
+/// thigh's x range is [-125°, 30°] and the long end is flexion. The sign is asserted
+/// rather than assumed by `a_sit_rests_on_its_pelvis_and_shins_rather_than_on_nothing`,
+/// which checks that the flexion puts the ankle *in front of* the hip.
+const FLEX: f32 = -1.0;
+
+/// Knee fold a crawl's seed pose uses, radians: a right angle is not enough.
+///
+/// A right angle lays the shin along the floor behind the knee and leaves the **toe box**
+/// 0.0181 m through it. The solve does not fix that, and is not asked to: the four
+/// contacts are its only tasks and a foot is not one of them, so the ankle stays where the
+/// prior put it. At 1.8 rad the shin rises behind the knee instead and the toe box clears
+/// by 0.0870 m; the knee's own hinge allows 150°, so this costs nothing.
+const KNEE_FOLD: f32 = 1.8;
+
+/// Radius of `bone`'s collision capsule, metres.
+///
+/// Panics on a bone the body does not model as a capsule, which is the point: the two
+/// figures `RL-12` turns on are the thigh's and the shin's radii, and a box there would
+/// mean a different measurement rather than a tolerable approximation.
+pub(crate) fn capsule_radius(body: &Body, bone: &str) -> f32 {
+    let link = link_of(body, bone);
+    match body.links[link].shape {
+        mocap_physics::Shape::Capsule { radius, .. } => radius,
+        ref other => panic!("{bone} is {other:?}, not a capsule"),
+    }
+}
+
+fn link_of(body: &Body, bone: &str) -> usize {
+    let joint = body.rig.idx(bone);
+    body.links
+        .iter()
+        .position(|l| l.joint == joint)
+        .expect("a simulated bone")
+}
+
+/// Whether `joint` is `bone` or hangs below it on the rig.
+fn under(rig: &Rig, mut joint: usize, bone: usize) -> bool {
+    loop {
+        if joint == bone {
+            return true;
+        }
+        match rig.joints[joint].parent {
+            Some(p) => joint = p,
+            None => return false,
+        }
+    }
+}
+
+/// Lowest point of `bone`'s link **and of every link below it**, metres above the floor,
+/// with the name of the link it belongs to.
+///
+/// The distinction a crawl's hand turns on. [`clearance`] reads one link; a hand is a palm
+/// capsule with fifteen finger links hanging off it, every one of them simulated, so the
+/// height at which a hand rests on the floor is a fact about the assembly and the height
+/// the contact slot speaks for is a fact about the palm. They differ by 0.0801 m.
+pub(crate) fn assembly_clearance(body: &Body, pose: &Pose, bone: &str) -> (f32, String) {
+    let bone = body.rig.idx(bone);
+    let state = mocap_physics::BodyState::from_pose(body, pose);
+    let mut lowest = (f32::INFINITY, String::new());
+    for (l, link) in body.links.iter().enumerate() {
+        if under(&body.rig, link.joint, bone) {
+            let c = clearance(body, &state, l);
+            if c < lowest.0 {
+                lowest = (c, body.rig.joints[link.joint].name.clone());
+            }
+        }
+    }
+    lowest
+}
+
+/// Height a crawl's knee target has to sit at for the leg to rest on the floor without
+/// going through it, metres: the **thigh's** capsule radius.
+///
+/// Not the shin's, which is what `RL-9` reasoned with. The knee is the shin's head as a
+/// *joint*, but a capsule's contact spheres sit at its bone's head and tail
+/// (`mocap_physics::Shape::contact_spheres`), so the sphere a kneeling body rests on is
+/// the thigh's **distal** one — centred on that same joint and 0.0340 m fatter. The
+/// thigh's radius is therefore the floor's distance from the knee joint whatever the shin
+/// does, and `a_crawl_states_its_contacts_on_the_slots_rl_12_corrected` is what that costs.
+pub(crate) fn knee_contact_height(body: &Body) -> f32 {
+    capsule_radius(body, "thigh_l")
+}
+
+/// A crawl placed by **four-target whole-body IK**: both hand heads at `hand` metres and
+/// both shin heads (the knees) at `knee` metres above the floor, as strict contact tasks.
+///
+/// Returns the pose and the worst of the four target errors. The solver is
+/// [`mocap_rig::solver::WholeBody`], the one the clips already use for their hands, and
+/// four simultaneous targets is not a new capability: [`WholeBody::solve`] takes a slice
+/// of tasks and [`Task::contact`] puts them on priority level 1, which is solved before
+/// everything weighted. Measured: it reaches all four to 1.7e-7 m in five iterations from
+/// the seed below, with no joint outside its hard limits — which is why `RL-12`'s row no
+/// longer says the generator is what blocks a crawl.
+///
+/// The seed is the hand-posed crawl this fixture used to be: the root pitched a right
+/// angle about the lateral axis, the hips folded a right angle under it, the knees folded
+/// [`KNEE_FOLD`] and the shoulders carrying the front half. Nothing in it is on the floor.
+pub(crate) fn crawl_placed(body: &Body, knee: f32, hand: f32) -> (Pose, f32) {
+    let rig = &body.rig;
+    let base = grounded_rest(body);
+    let w0 = mocap_rig::fk(rig, &base);
+    let forward = mocap_rig::kinematics::heading(rig, &w0);
+    let lateral = cross([0.0, 1.0, 0.0], forward);
+    let quarter = std::f32::consts::FRAC_PI_2;
+
+    let mut p = base.clone();
+    for side in ["_l", "_r"] {
+        let thigh = rig.idx(&format!("thigh{side}"));
+        let shin = rig.idx(&format!("shin{side}"));
+        let arm = rig.idx(&format!("upper_arm{side}"));
+        p.rotations[thigh] = (Quat::from_rotation_vector([FLEX * quarter, 0.0, 0.0])
+            * p.rotations[thigh])
+            .normalized();
+        p.rotations[shin] =
+            (Quat::from_rotation_vector([KNEE_FOLD, 0.0, 0.0]) * p.rotations[shin]).normalized();
+        p.rotations[arm] =
+            (Quat::from_rotation_vector([quarter, 0.0, 0.0]) * p.rotations[arm]).normalized();
+    }
+    // The root is the pelvis, and a crawl's pelvis is horizontal: a quarter turn about the
+    // lateral axis, which is the rotation `Gait` has no parameter for.
+    let world = Quat::from_axis_angle(lateral, quarter) * w0.rotations[0];
+    p.rotations[0] = mocap_rig::kinematics::local_rotation(rig, 0, Quat::IDENTITY, world);
+    legalise(body, &mut p);
+
+    // The four targets: each knee under its own hip, each hand on its own shoulder's
+    // lateral offset, all of them at the heights the caller asked for. The hands sit
+    // 0.55 m downrange of the rest root, a little ahead of where the pitched torso puts
+    // the shoulders (0.461 m) so the arms slope forward rather than hanging vertically.
+    let mut targets = Vec::with_capacity(4);
+    for side in ["_l", "_r"] {
+        let hip = w0.heads[rig.idx(&format!("thigh{side}"))];
+        targets.push((rig.idx(&format!("shin{side}")), [hip[0], knee, 0.0]));
+        let shoulder = w0.heads[rig.idx(&format!("upper_arm{side}"))];
+        targets.push((
+            rig.idx(&format!("hand{side}")),
+            add([shoulder[0], hand, 0.0], scale(forward, 0.55)),
+        ));
+    }
+    let tasks: Vec<Task> = targets
+        .iter()
+        .map(|(j, t)| Task::contact(*j, Point::Head, *t))
+        .collect();
+
+    let prior_pose = p.clone();
+    let prior = Prior {
+        pose: &prior_pose,
+        confidence: &[],
+    };
+    // The root is an unknown here, unlike in `Builder`: a crawl's root height is whatever
+    // puts the four contacts on the floor, and that is the half of the problem `Gait`'s
+    // two pelvis scalars cannot express. Iterations to convergence rather than `live()`'s
+    // four, since this is a fixture and not a frame of a clip.
+    let opts = SolveOptions {
+        smoothness: 0.0,
+        ..SolveOptions::transfer()
+    };
+    WholeBody::new(rig).solve(rig, &mut p, &tasks, Some(&prior), &opts);
+    legalise(body, &mut p);
+
+    let w = mocap_rig::fk(rig, &p);
+    let worst = targets
+        .iter()
+        .map(|(j, t)| mocap_core::math::distance(w.heads[*j], *t))
+        .fold(0.0f32, f32::max);
+    (p, worst)
+}
+
+/// Height a crawl's hand targets have to sit at for the hand **assembly** to rest on the
+/// floor, metres: not a fact about the palm, which is the link the contact slot speaks for.
+///
+/// Found by placing and correcting by what the placement measures, which converges in
+/// three placements: from a target on the floor the first correction overshoots by
+/// 0.00276 m, and the second is inside a tenth of a millimetre. There is no closed form
+/// for it, because what rests on the floor is a fingertip of a chain whose world
+/// orientation the solve chooses.
+pub(crate) fn crawl_hand_height(body: &Body) -> f32 {
+    let knee = knee_contact_height(body);
+    let mut hand = 0.0;
+    for _ in 0..4 {
+        let (p, _) = crawl_placed(body, knee, hand);
+        let (low, _) = assembly_clearance(body, &p, "hand_l");
+        if low.abs() < 1e-4 {
+            break;
+        }
+        hand -= low;
+    }
+    hand
+}
+
+/// Clamps every joint into its hard limits, as [`Builder::pose`] does, and returns the
+/// worst correction so a fixture can assert that it asked for nothing illegal.
+pub(crate) fn legalise(body: &Body, p: &mut Pose) -> f32 {
+    let mut worst = 0.0f32;
+    for (j, q) in p.rotations.iter_mut().enumerate() {
+        let clamped = body.rig.joints[j].hard.clamp(*q);
+        worst = worst.max(crate::reward::rotation_error(*q, clamped));
+        *q = clamped;
+    }
+    worst
+}
+
+/// Fastest crawl [`crawl`] resolves with its planted hand held where it was put, m/s.
+///
+/// This is [`crawl`]'s [`MAX_CROUCH_DROP`], and like it the bound is **clamped** rather than
+/// only recorded, because past it the clip is not unfaithful but illegal.
+///
+/// Not the arm's reach, which is what a nearly straight arm suggests, and not the hip: the
+/// **wrist**, whose z swing is ±30° on the canonical rig. A planted hand keeps its whole bone
+/// frame for the stance — that is what holds the fingertip it rests on still — so the wrist
+/// has to absorb everything the forearm does as the shoulder passes over it, and the forearm
+/// leans further the longer the stride. At this speed the planted wrist is pinned at
+/// **30.00°**; past it the hand can no longer be held, it turns with the forearm, and the
+/// fingertips leave the floor one way and go through it the other — 0.11 mm of error a
+/// thousandth of a metre per second past the bound and 2.9 mm of penetration at half again
+/// the bound. Measured by bisection in this module's tests against a micrometre: 0.526211 m/s,
+/// a stride of 0.631 m per [`CYCLE_FRAMES`], recorded rounded down. The arm is at 0.4718 m of
+/// its 0.4890 m there, the stance hip at 101.3° of its 125° of flexion, and the stance thigh
+/// pitches ±16.1° about the knee it rolls on.
+pub const MAX_CRAWL_SPEED: f32 = 0.526;
+
+/// How far a swinging knee is rolled outward at mid-swing, radians.
+///
+/// A knee is one bone from the root, so the only way to lift it without lifting the hip is to
+/// swing the thigh out of the vertical plane it stands in. At this angle the thigh's distal
+/// sphere clears the floor by `L (1 - cos)` at mid-swing — **0.0376 m** on the canonical body,
+/// above `mocap_core::pose::CONTACT_ENTER_HEIGHT`, so a swinging knee is clear by the contact
+/// band's standard as well as by [`PLANTED_TOLERANCE`]'s — and the hip's own z range of ±45°
+/// is not approached.
+const KNEE_SWING_OUT: f32 = 0.4;
+
+/// Half the angle a crawl's stance thigh pitches through for a body advance of `stride` metres
+/// per cycle, radians.
+///
+/// The stance knee **rolls**: the thigh's distal sphere, radius `r`, turns on the floor as the
+/// hip passes over it, so a pitch from `-a` to `+a` carries the hip `2 L sin a` relative to the
+/// knee and the knee `2 r a` along the floor. A cycle is two stances, so
+/// `stride = 4 (L sin a + r a)`, which is monotonic on `[0, π/2]` and inverted here by
+/// bisection.
+fn crawl_half_pitch(stride: f32, thigh: f32, radius: f32) -> f32 {
+    let quarter = 0.25 * stride.max(0.0);
+    let (mut lo, mut hi) = (0.0f32, std::f32::consts::FRAC_PI_2);
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if thigh * mid.sin() + radius * mid < quarter {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// The parts of a crawl that do not change frame to frame, and the function that resolves one
+/// frame of it: [`Builder`]'s counterpart for a body on four limbs.
+///
+/// A crawl shares nothing with [`Gait`]. That builder owns the root — a height, a sway and a
+/// yaw, with the legs solved underneath by `two_bone` — and a crawl's root is the one thing it
+/// cannot own: a planted knee is a single bone from the hip, so it pins the hip to a sphere of
+/// the thigh's length about itself and the root's height is whatever the stance thigh's pitch
+/// makes it. So the roles are reversed here. The **stance thigh's pitch** is the trajectory,
+/// the root is derived from it, and the arms are solved underneath by `two_bone`, which has
+/// the second bone a knee lacks.
+struct Crawler<'a> {
+    body: &'a Body,
+    /// The placed crawl ([`crawl_placed`]): its root rotation, its spine and its fingers are
+    /// kept for the whole clip, and only the four limbs move.
+    template: Pose,
+    w0: WorldPose,
+    forward: Vec3,
+    lateral: Vec3,
+    thigh: [usize; 2],
+    shin: [usize; 2],
+    upper_arm: [usize; 2],
+    forearm: [usize; 2],
+    hand: [usize; 2],
+    /// Each thigh's world rotation hanging straight down from its hip, and the shin's with it.
+    thigh_down: [Quat; 2],
+    shin_world: [Quat; 2],
+    /// `+1` or `-1`: which way along `lateral` is away from the body for each leg.
+    outward: [f32; 2],
+    /// The world rotation each hand keeps for the whole clip.
+    hand_world: [Quat; 2],
+    /// Where each wrist is when its hand rests under its shoulder, before any travel.
+    hand_home: [Vec3; 2],
+    knee_slot: [usize; 2],
+    hand_slot: [usize; 2],
+    /// The thigh's distal sphere: the height of a planted knee, and the radius it rolls on.
+    knee_radius: f32,
+    thigh_length: f32,
+    w: WorldPose,
+}
+
+impl<'a> Crawler<'a> {
+    fn new(body: &'a Body) -> Crawler<'a> {
+        let rig = &body.rig;
+        let knee_radius = knee_contact_height(body);
+        let (template, _) = crawl_placed(body, knee_radius, crawl_hand_height(body));
+        let w0 = mocap_rig::fk(rig, &template);
+        let rest = mocap_rig::fk(rig, &grounded_rest(body));
+        let forward = mocap_rig::kinematics::heading(rig, &rest);
+        let lateral = cross([0.0, 1.0, 0.0], forward);
+        let along = |p: Vec3| mocap_core::math::dot(p, forward);
+
+        let sides = ["_l", "_r"];
+        let joints = |name: &str| -> [usize; 2] {
+            std::array::from_fn(|k| rig.idx(&format!("{name}{}", sides[k])))
+        };
+        let (thigh, shin) = (joints("thigh"), joints("shin"));
+        let (upper_arm, forearm, hand) = (joints("upper_arm"), joints("forearm"), joints("hand"));
+
+        // Each leg's neutral: the thigh hanging straight down from its hip and the shin
+        // carried with it, so the knee is under the hip at a pitch of zero.
+        let upright: [Quat; 2] = std::array::from_fn(|k| {
+            Quat::between(
+                mocap_core::math::normalize(sub(w0.heads[shin[k]], w0.heads[thigh[k]])),
+                [0.0, -1.0, 0.0],
+            )
+        });
+        // The hand's whole frame is held for the clip, so the fingertip it rests on is a
+        // fixed offset below the wrist and the wrist's height is that offset exactly.
+        let hand_home: [Vec3; 2] = std::array::from_fn(|k| {
+            let (low, _) = assembly_clearance(body, &template, &format!("hand{}", sides[k]));
+            let mut h = w0.heads[hand[k]];
+            h[1] -= low;
+            // Under the shoulder at the middle of its stance, not ahead of it where the
+            // placed pose holds it: the arm is nearly straight there (0.4766 m of 0.4890 m),
+            // and a hand planted ahead of the shoulder is out of reach as soon as the
+            // shoulder has anywhere to come from.
+            add(
+                h,
+                scale(
+                    forward,
+                    along(w0.heads[upper_arm[k]]) - along(w0.heads[hand[k]]),
+                ),
+            )
+        });
+        let slot = |name: &str| {
+            crate::obs::CONTACT_BONES
+                .iter()
+                .position(|b| *b == name)
+                .expect("a contact slot")
+        };
+        Crawler {
+            thigh_down: std::array::from_fn(|k| upright[k] * w0.rotations[thigh[k]]),
+            shin_world: std::array::from_fn(|k| upright[k] * w0.rotations[shin[k]]),
+            outward: std::array::from_fn(|k| {
+                mocap_core::math::dot(sub(w0.heads[thigh[k]], w0.heads[0]), lateral).signum()
+            }),
+            hand_world: [w0.rotations[hand[0]], w0.rotations[hand[1]]],
+            hand_home,
+            knee_slot: [slot("thigh_l"), slot("thigh_r")],
+            hand_slot: [slot("middle_3_l"), slot("middle_3_r")],
+            thigh_length: rig.joints[thigh[0]].length,
+            knee_radius,
+            w: WorldPose::new(rig.len()),
+            thigh,
+            shin,
+            upper_arm,
+            forearm,
+            hand,
+            forward,
+            lateral,
+            w0,
+            template,
+            body,
+        }
+    }
+
+    /// The stance thigh's half pitch for `stride` metres of advance per cycle.
+    fn half_pitch(&self, stride: f32) -> f32 {
+        crawl_half_pitch(stride, self.thigh_length, self.knee_radius)
+    }
+
+    /// `cycles` cycles advancing `stride` metres each, **without** the clamp on the
+    /// parameter: [`crawl`] is this inside [`MAX_CRAWL_SPEED`], and the tests cross the bound
+    /// through here.
+    fn clip(&mut self, cycles: usize, stride: f32) -> Clip {
+        let rig = &self.body.rig;
+        let (forward, lateral) = (self.forward, self.lateral);
+        let along = |p: Vec3| mocap_core::math::dot(p, forward);
+        let half_pitch = self.half_pitch(stride);
+        let half = CYCLE_FRAMES / 2;
+        let frames = cycles.max(1) * CYCLE_FRAMES;
+        let mut poses = Vec::with_capacity(frames);
+        let mut contacts = Vec::with_capacity(frames);
+
+        for i in 0..frames {
+            // A stance is half a cycle and the knees alternate: stance `n` is the left
+            // knee's when `n` is even. There is no double support to overlap them with — two
+            // planted knees pin two hips, and a pelvis that neither rolls nor yaws can only
+            // satisfy both at the instant they swap — so the duty is exactly a half. The hand
+            // planted with a knee is the opposite one: a diagonal couplet.
+            let n = i / half;
+            let u = (i % half) as f32 / half as f32;
+            let stance = n % 2;
+            let travelled = n as f32 * 0.5 * stride;
+            let pitch = half_pitch * (2.0 * u - 1.0);
+            let swing_pitch = half_pitch * (1.0 - 2.0 * smoothstep(u));
+            let roll = KNEE_SWING_OUT * (std::f32::consts::PI * u).sin();
+
+            let mut p = self.template.clone();
+            fk_into(rig, &p, &mut self.w);
+            for k in 0..2 {
+                // A positive pitch about the lateral axis swings the knee back under the
+                // hip, which is the hip passing forward over a planted knee.
+                let world = if k == stance {
+                    Quat::from_axis_angle(lateral, pitch) * self.thigh_down[k]
+                } else {
+                    Quat::from_axis_angle(forward, self.outward[k] * roll)
+                        * Quat::from_axis_angle(lateral, swing_pitch)
+                        * self.thigh_down[k]
+                };
+                set_world_rotation(rig, &mut p, &mut self.w, self.thigh[k], world, 1.0);
+            }
+            // The root is derived, not prescribed: it is wherever puts the stance knee on the
+            // floor at the point its roll has carried it to. The knee is under the template's
+            // hip at the middle of the first stance, and from there it advances by the arc
+            // its sphere has turned through, which is what makes the contact a roll and its
+            // skate zero rather than the slide of a sphere spun in place.
+            let knee = self.w.heads[self.shin[stance]];
+            let knee_along =
+                along(self.w0.heads[self.thigh[stance]]) + travelled + self.knee_radius * pitch;
+            p.root_position = add(
+                p.root_position,
+                add(
+                    scale(forward, knee_along - along(knee)),
+                    [0.0, self.knee_radius - knee[1], 0.0],
+                ),
+            );
+            fk_into(rig, &p, &mut self.w);
+            for k in 0..2 {
+                // The shins keep their world orientation, rising behind the knee, so the
+                // feet stay where the placed pose cleared them whatever the thigh does; a
+                // swinging shin rolls out with its thigh, which keeps the knee a hinge.
+                let world = if k == stance {
+                    self.shin_world[k]
+                } else {
+                    Quat::from_axis_angle(forward, self.outward[k] * roll) * self.shin_world[k]
+                };
+                set_world_rotation(rig, &mut p, &mut self.w, self.shin[k], world, 1.0);
+            }
+
+            let mut planted = [false; crate::obs::CONTACTS];
+            planted[self.knee_slot[stance]] = true;
+            for k in 0..2 {
+                // Where this wrist rests for the stance its hand is planted through: under
+                // its shoulder at the middle of that stance.
+                let home = add(self.hand_home[k], scale(forward, travelled));
+                let target = if k != stance {
+                    planted[self.hand_slot[k]] = true;
+                    home
+                } else {
+                    // Swinging from where it rested for the stance before to where it will
+                    // rest for the stance after, a whole stride on.
+                    let mut t = add(home, scale(forward, stride * (smoothstep(u) - 0.5)));
+                    t[1] += SWING_LIFT * (std::f32::consts::PI * u).sin();
+                    t
+                };
+                // No pole: every frame starts from the template's arm, and the elbow keeps
+                // the side the placed pose bent it to.
+                two_bone(
+                    rig,
+                    &mut p,
+                    &mut self.w,
+                    self.upper_arm[k],
+                    self.forearm[k],
+                    target,
+                    None,
+                    1.0,
+                );
+                // The hand's bone frame — wrist position and orientation — is the same on
+                // every planted frame, so the fingertip under it does not move at all.
+                // `set_world_rotation` clamps into the wrist's hard limits, and that clamp is
+                // what `MAX_CRAWL_SPEED` measures.
+                set_world_rotation(
+                    rig,
+                    &mut p,
+                    &mut self.w,
+                    self.hand[k],
+                    self.hand_world[k],
+                    1.0,
+                );
+            }
+            for (j, q) in p.rotations.iter_mut().enumerate() {
+                *q = rig.joints[j].hard.clamp(*q);
+            }
+            poses.push(p);
+            contacts.push(planted);
+        }
+        Clip {
+            name: "crawl".into(),
+            fps: FPS,
+            frames: poses,
+            contacts,
+            // A crawl's last frame is a stride downrange.
+            periodic: false,
+        }
+    }
+}
+
+/// Crawling forward on hands and knees at `speed` metres per second: the last of the
+/// ground-contact curriculum stage's three skills (`RL-12`).
+///
+/// A diagonal gait at [`CYCLE_FRAMES`]: the left knee and the right hand are planted for half
+/// a cycle while the right knee and the left hand swing, then the other pair. The contact set
+/// is stated on every frame and it is never a foot — a stance thigh (`thigh_l/r`, the link
+/// whose distal sphere a kneeling leg rests on) and the opposite fingertip (`middle_3_l/r`,
+/// the link a resting hand rests on), which reads as
+/// [`Support::Grounded`](crate::obs::Support::Grounded) throughout.
+///
+/// **Three things here are consequences of the knee being one bone from the root**, which is
+/// the note `RL-12`'s row left for whoever wrote this:
+///
+/// * **The root's height is derived.** A planted knee pins its hip to a sphere of the thigh's
+///   length, so the trajectory parameter is the stance thigh's pitch and the root is wherever
+///   that puts it: the hip rides over the knee on an arc and the root bobs by
+///   `L (1 - cos a)` — 6.0 mm at 0.3 m/s.
+/// * **A planted knee rolls.** The thigh pitches about the knee for the whole stance, and a
+///   sphere spun in place on a floor is a sliding contact — `foot_skate` would read
+///   `r sin(Δθ)`, 1.6 mm a frame at 0.3 m/s. So the knee advances by the arc its sphere turns
+///   through, `r Δθ`, which is rolling without slipping: the contact point's skate is then
+///   third order in the per-frame pitch and measures under a micrometre. A stance carries the
+///   knee `2 r a` and the hip `2 L sin a` beyond it.
+/// * **A swinging knee is lifted sideways.** With the hip's height spoken for, the only lift
+///   a one-bone leg has is out of its own plane ([`KNEE_SWING_OUT`]).
+///
+/// A planted hand is the opposite case and is solved the way a planted foot is: `two_bone`
+/// puts the wrist on its target and the hand keeps one world rotation for the whole clip, so
+/// its bone frame, and the fingertip under it, are identical from one planted frame to the
+/// next.
+///
+/// `speed` is **clamped** to [`MAX_CRAWL_SPEED`], which is the wrist's limit; see that
+/// constant for why this bound is clamped and not merely recorded.
+pub fn crawl(body: &Body, cycles: usize, speed: f32) -> Clip {
+    let speed = if speed.is_finite() {
+        speed.clamp(0.0, MAX_CRAWL_SPEED)
+    } else {
+        0.0
+    };
+    Crawler::new(body).clip(cycles, stride_of(speed, CYCLE_FRAMES))
+}
+
 /// Every generator in this module, on one body, each at a parameter inside its own
 /// faithfulness bound.
 ///
@@ -1157,8 +1697,9 @@ pub fn sit(body: &Body, frames: usize, flexion: f32) -> Clip {
 /// calling it is the same check without depending on how the source is formatted.
 ///
 /// The parameters are the ones the tests need and not defaults for anybody else: `mocap-cli`
-/// carries its own, and `crouch` and `sit` have bounds that *clamp*, so a caller choosing its
-/// own value needs [`MAX_CROUCH_DROP`] and [`MIN_SIT_FLEXION`] rather than these.
+/// carries its own, and `crouch`, `sit` and `crawl` have bounds that *clamp*, so a caller
+/// choosing its own value needs [`MAX_CROUCH_DROP`], [`MIN_SIT_FLEXION`] and
+/// [`MAX_CRAWL_SPEED`] rather than these.
 pub fn all(body: &Body) -> Vec<Clip> {
     vec![
         stand(body, CYCLE_FRAMES),
@@ -1170,6 +1711,7 @@ pub fn all(body: &Body) -> Vec<Clip> {
         crouch(body, 1, 0.12),
         jump(body, 1.5, 0.12),
         sit(body, CYCLE_FRAMES, MIN_SIT_FLEXION),
+        crawl(body, 1, 0.3),
     ]
 }
 
@@ -2192,6 +2734,374 @@ mod tests {
         }
     }
 
+    /// What a crawl clip measures, by the functions the rest of this module is measured with:
+    /// the deepest penetration over its frames, the furthest a stated contact sits from the
+    /// floor, and the worst skate of a contact stated on two consecutive frames.
+    ///
+    /// The skate is `mocap_physics::foot_skate` over the planted link's contact points **that
+    /// are on the floor**, which matters for a thigh as it does not for a foot: a capsule has a
+    /// sphere at each end, and the one at the hip is 0.48 m up and travelling at the body's own
+    /// speed. It is not a contact, and counting it would measure the crawl's speed.
+    fn crawl_errors(body: &Body, c: &Clip) -> (f32, f32, f32) {
+        let links = crate::obs::contact_links(body);
+        let (mut deepest, mut off_floor, mut skate) = (f32::NEG_INFINITY, 0.0f32, 0.0f32);
+        let mut before: Option<mocap_physics::BodyState> = None;
+        for i in 0..c.len() {
+            deepest = deepest.max(mocap_physics::grounding::ground_offset(
+                body,
+                c.pose(i),
+                0.0,
+            ));
+            let now = mocap_physics::BodyState::from_pose(body, c.pose(i));
+            for (k, link) in links.iter().enumerate() {
+                if !flags(c, i)[k] {
+                    continue;
+                }
+                let link = link.expect("every contact bone is a link");
+                off_floor = off_floor.max(clearance(body, &now, link).abs());
+                let Some(before) = before.as_ref().filter(|_| flags(c, i - 1)[k]) else {
+                    continue;
+                };
+                let on_floor: Vec<_> =
+                    mocap_physics::metrics::ground_contacts(body, &now, link, 400.0)
+                        .into_iter()
+                        .filter(|p| p.position[1] <= PLANTED_TOLERANCE)
+                        .collect();
+                skate = skate.max(mocap_physics::foot_skate(body, before, &now, &on_floor));
+            }
+            before = Some(now);
+        }
+        (deepest, off_floor, skate)
+    }
+
+    fn slot(name: &str) -> usize {
+        crate::obs::CONTACT_BONES
+            .iter()
+            .position(|b| *b == name)
+            .expect("a contact slot")
+    }
+
+    fn link(body: &Body, name: &str) -> usize {
+        body.links
+            .iter()
+            .position(|l| l.joint == body.rig.idx(name))
+            .expect("a link")
+    }
+
+    /// A crawl is a diagonal gait on hands and knees, it says so on every frame, and it goes
+    /// where it was asked to (`RL-12`).
+    ///
+    /// Measured for `crawl(body, 2, 0.3)`: every frame states exactly one thigh and the
+    /// opposite fingertip and nothing else, so every frame is `Support::Grounded` and none is
+    /// a flight phase; each of the four is planted for 18 of the 36 frames; the root advances
+    /// **0.3600 m** a cycle; and the root stays tilted 1.5629 rad for the whole clip, which is
+    /// the placed pose's own tilt — the pitch `Gait` has no parameter for.
+    #[test]
+    fn a_crawl_is_a_diagonal_gait_on_its_knees_and_fingertips() {
+        let body = Body::canonical();
+        let speed = 0.3f32;
+        let c = crawl(&body, 2, speed);
+        assert_eq!(c.len(), 2 * CYCLE_FRAMES);
+        assert!(!c.periodic, "a crawl's last frame is a stride downrange");
+        assert!(c.states_contacts());
+        let (knee, hand) = (
+            [slot("thigh_l"), slot("thigh_r")],
+            [slot("middle_3_l"), slot("middle_3_r")],
+        );
+        for i in 0..c.len() {
+            let f = flags(&c, i);
+            assert_ne!(f[knee[0]], f[knee[1]], "frame {i}: one knee at a time");
+            assert_eq!(f[knee[0]], f[hand[1]], "frame {i}: the left knee's hand");
+            assert_eq!(f[knee[1]], f[hand[0]], "frame {i}: the right knee's hand");
+            assert_eq!(f.iter().filter(|p| **p).count(), 2, "frame {i}: {f:?}");
+            assert_eq!(
+                c.contacts_at(i).support(),
+                Some(crate::obs::Support::Grounded)
+            );
+            let state = mocap_physics::BodyState::from_pose(&body, c.pose(i));
+            let tilt = mocap_physics::metrics::root_tilt(&body, &state);
+            assert!((tilt - 1.5629).abs() < 5e-4, "frame {i}: tilted {tilt} rad");
+        }
+        for s in knee.iter().chain(&hand) {
+            let planted = (0..CYCLE_FRAMES).filter(|i| flags(&c, *i)[*s]).count();
+            assert_eq!(planted, CYCLE_FRAMES / 2);
+        }
+        for i in 0..c.len() - CYCLE_FRAMES {
+            assert_eq!(c.contacts_at(i), c.contacts_at(i + CYCLE_FRAMES));
+        }
+        let stride = speed * CYCLE_FRAMES as f32 / FPS;
+        let travelled =
+            mocap_core::math::distance(c.pose(0).root_position, c.pose(CYCLE_FRAMES).root_position);
+        assert!((travelled - stride).abs() < 1e-4, "{travelled} vs {stride}");
+        // Straight down the heading: nothing sideways, and the same height a cycle on.
+        let w = mocap_rig::fk(&body.rig, &grounded_rest(&body));
+        let heading = mocap_rig::kinematics::heading(&body.rig, &w);
+        let gone = sub(c.pose(CYCLE_FRAMES).root_position, c.pose(0).root_position);
+        assert!((mocap_core::math::dot(gone, heading) - stride).abs() < 1e-4);
+    }
+
+    /// The acceptance criterion's own sentence: every frame legal and grounded, a planted
+    /// contact's skate at zero, and a stated contact that is on the floor.
+    ///
+    /// Measured for `crawl(body, 2, 0.3)`: nothing deeper than **2.4e-7 m** in the floor, every
+    /// stated contact within **2.4e-7 m** of it, and a worst planted-contact skate of
+    /// **3.2e-7 m** a frame — all three the f32 round trip through FK. The hand's is zero
+    /// because its bone frame is held; the knee's is zero because it **rolls**, and the second
+    /// half of the test is what that buys: the same planted knee read as a sphere spun in
+    /// place — the contact point followed back without the knee's own advance — slides
+    /// **1.60 mm** a frame, and over one stance the knee joint travels **0.0288 m** along the
+    /// floor, which is `2 r a` for the 0.1595 rad the stance thigh pitches either side of
+    /// vertical.
+    #[test]
+    fn a_planted_knee_rolls_and_a_planted_hand_holds_so_neither_skates() {
+        let body = Body::canonical();
+        let speed = 0.3f32;
+        let c = crawl(&body, 2, speed);
+        let (deepest, off_floor, skate) = crawl_errors(&body, &c);
+        // Printed as well as bounded: the figures in this test's documentation and in the
+        // SPEC are read from here.
+        println!(
+            "crawl at {speed} m/s: {deepest:e} m deep, stated contacts within {off_floor:e} m, \
+             planted skate {skate:e} m"
+        );
+        assert!(deepest < 1e-6, "{deepest} m inside the floor");
+        assert!(off_floor < 1e-6, "a stated contact is {off_floor} m off");
+        assert!(skate < 1e-5, "worst planted-contact skate {skate} m");
+
+        // The roll, read off the clip: over the left knee's first stance the knee joint
+        // advances by the arc the thigh's sphere turned through.
+        let rig = &body.rig;
+        let radius = fixtures::capsule_radius(&body, "thigh_l");
+        let half_pitch = Crawler::new(&body).half_pitch(stride_of(speed, CYCLE_FRAMES));
+        assert!((half_pitch - 0.1595).abs() < 5e-4, "{half_pitch} rad");
+        let half = CYCLE_FRAMES / 2;
+        let knee = |i: usize| mocap_rig::fk(rig, c.pose(i)).heads[rig.idx("shin_l")];
+        let (first, last) = (knee(0), knee(half - 1));
+        assert!((first[1] - radius).abs() < 1e-6 && (last[1] - radius).abs() < 1e-6);
+        // Seventeen of the stance's eighteen frame intervals are inside it.
+        let rolled = mocap_core::math::distance(first, last);
+        let want = radius * 2.0 * half_pitch * (half - 1) as f32 / half as f32;
+        assert!((rolled - want).abs() < 1e-5, "rolled {rolled} m, {want} m");
+        let whole = radius * 2.0 * half_pitch;
+        assert!((whole - 0.0288).abs() < 5e-4, "a stance rolls {whole} m");
+        // And what a knee that pivoted instead would have read as: `r sin(dtheta)` a frame.
+        let per_frame = 2.0 * half_pitch / half as f32;
+        let pivoting = radius * per_frame.sin();
+        assert!((pivoting - 1.60e-3).abs() < 5e-5, "{pivoting} m a frame");
+        assert!(pivoting > 100.0 * skate);
+    }
+
+    /// The root's height is not a parameter of a crawl: it is what the planted knee leaves it.
+    ///
+    /// On every frame the stance hip is the thigh's length from the stance knee, which is on
+    /// the floor at the thigh's own radius — so the hip, and the root with it, rides an arc
+    /// over the knee. Measured at 0.3 m/s: the root is highest with the hip over the knee, at
+    /// **0.6036 m**, and **6.04 mm** lower at each end of a stance, which is `L (1 - cos a)`
+    /// for the thigh's 0.4757 m and the stance's 0.1595 rad.
+    #[test]
+    fn a_crawls_root_height_is_what_its_planted_knee_leaves_it() {
+        let body = Body::canonical();
+        let rig = &body.rig;
+        let speed = 0.3f32;
+        let c = crawl(&body, 1, speed);
+        let length = rig.joints[rig.idx("thigh_l")].length;
+        let radius = fixtures::capsule_radius(&body, "thigh_l");
+        let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+        for i in 0..c.len() {
+            let w = mocap_rig::fk(rig, c.pose(i));
+            let side = if flags(&c, i)[slot("thigh_l")] {
+                "_l"
+            } else {
+                "_r"
+            };
+            let hip = w.heads[rig.idx(&format!("thigh{side}"))];
+            let knee = w.heads[rig.idx(&format!("shin{side}"))];
+            assert!(
+                (knee[1] - radius).abs() < 1e-6,
+                "frame {i}: knee at {}",
+                knee[1]
+            );
+            let span = mocap_core::math::distance(hip, knee);
+            assert!((span - length).abs() < 1e-6, "frame {i}: {span}");
+            low = low.min(c.pose(i).root_position[1]);
+            high = high.max(c.pose(i).root_position[1]);
+        }
+        let half_pitch = Crawler::new(&body).half_pitch(stride_of(speed, CYCLE_FRAMES));
+        let bob = length * (1.0 - half_pitch.cos());
+        assert!((high - 0.6036).abs() < 5e-4, "the root peaks at {high} m");
+        assert!((high - low - bob).abs() < 1e-5, "{} vs {bob}", high - low);
+        assert!((bob - 6.04e-3).abs() < 5e-5, "a bob of {bob} m");
+        // Standing still it does not bob at all, and nothing about the clip is undefined.
+        let still = crawl(&body, 1, 0.0);
+        assert!(
+            still
+                .frames
+                .iter()
+                .all(|f| f.root_position == still.frames[0].root_position)
+        );
+        assert_eq!(crawl(&body, 1, f32::NAN), still);
+    }
+
+    /// A limb that is not stated as planted is off the floor once its swing is under way, by
+    /// either tolerance, and nothing else ever touches.
+    ///
+    /// Measured at 0.3 m/s, at mid-swing: the swinging knee's sphere **0.0376 m** clear — the
+    /// thigh rolled [`KNEE_SWING_OUT`] out of its plane, since a one-bone leg has no other
+    /// lift — and the swinging fingertip 0.0600 m, so the contact set measured from the pose
+    /// equals the stated one at [`PLANTED_TOLERANCE`] and at the contact band alike. Over the
+    /// whole clip the toe boxes stay **0.108 m** up, the heels 0.162 m, the pelvis 0.46 m, and
+    /// the shin heads — a *sit's* slots — the same **0.0340 m** the placed pose leaves them.
+    #[test]
+    fn a_swinging_knee_and_hand_clear_the_floor_and_nothing_else_touches() {
+        let body = Body::canonical();
+        let c = crawl(&body, 1, 0.3);
+        let band = mocap_core::pose::CONTACT_ENTER_HEIGHT;
+        let half = CYCLE_FRAMES / 2;
+        for mid in [half / 2, half + half / 2] {
+            let stated = flags(&c, mid);
+            for tolerance in [PLANTED_TOLERANCE, band] {
+                assert_eq!(
+                    planted_on_floor(&body, c.pose(mid), tolerance),
+                    stated,
+                    "frame {mid} at {tolerance} m"
+                );
+            }
+            let state = mocap_physics::BodyState::from_pose(&body, c.pose(mid));
+            let (knee, tip) = if stated[slot("thigh_l")] {
+                ("thigh_r", "middle_3_l")
+            } else {
+                ("thigh_l", "middle_3_r")
+            };
+            let lifted = clearance(&body, &state, link(&body, knee));
+            assert!((lifted - 0.0376).abs() < 5e-4, "{knee} is {lifted} m up");
+            assert!(lifted > band);
+            let raised = clearance(&body, &state, link(&body, tip));
+            assert!((raised - SWING_LIFT).abs() < 5e-4, "{tip} is {raised} m up");
+        }
+        // Every frame: a stated contact is measured, and the links no crawl plants stay up.
+        let mut lowest = [f32::INFINITY; 4];
+        for i in 0..c.len() {
+            let measured = planted_on_floor(&body, c.pose(i), PLANTED_TOLERANCE);
+            let stated = flags(&c, i);
+            for k in 0..crate::obs::CONTACTS {
+                assert!(!stated[k] || measured[k], "frame {i} slot {k}");
+            }
+            let state = mocap_physics::BodyState::from_pose(&body, c.pose(i));
+            for (n, name) in ["toe", "foot", "shin"].iter().enumerate() {
+                for side in ["_l", "_r"] {
+                    let up = clearance(&body, &state, link(&body, &format!("{name}{side}")));
+                    lowest[n] = lowest[n].min(up);
+                }
+            }
+            lowest[3] = lowest[3].min(clearance(&body, &state, link(&body, "pelvis")));
+        }
+        for (got, want) in lowest.iter().zip([0.108f32, 0.162, 0.0340, 0.46]) {
+            assert!((got - want).abs() < 2e-3, "{lowest:?}");
+        }
+    }
+
+    /// [`crawl`]'s own bound, measured the way every other bound here is: by bisection
+    /// against a micrometre, over the errors of `crawl_errors`.
+    ///
+    /// Measured on the canonical body: the fastest crawl whose planted contacts stay where
+    /// they were put is **0.526211 m/s**, recorded rounded down as [`MAX_CRAWL_SPEED`]. What
+    /// saturates is the **wrist**: at the bound a planted hand's z swing reads **30.00°** of
+    /// the ±30° the rig allows, while the arm is at 0.4718 m of its 0.4890 m and the stance
+    /// hip at 101.3° of 125°. A thousandth of a metre per second past it the error is
+    /// **0.11 mm**; a tenth past it, 4.9 mm. Because that error includes fingers through the
+    /// floor, the bound is clamped: a faster ask comes back as the bound.
+    #[test]
+    fn a_crawl_faster_than_max_crawl_speed_turns_a_planted_hand_on_its_wrist() {
+        let body = Body::canonical();
+        let mut crawler = Crawler::new(&body);
+        let mut error = |speed: f32| {
+            let c = crawler.clip(1, stride_of(speed, CYCLE_FRAMES));
+            let (deepest, off_floor, skate) = crawl_errors(&body, &c);
+            deepest.max(off_floor).max(skate)
+        };
+        let (mut lo, mut hi) = (0.4f32, 0.65f32);
+        for _ in 0..18 {
+            let mid = 0.5 * (lo + hi);
+            if error(mid) > 1e-6 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        assert!((lo - 0.526211).abs() < 2e-4, "the bound moved: {lo} m/s");
+        assert!(MAX_CRAWL_SPEED <= lo, "{MAX_CRAWL_SPEED} is above {lo}");
+        let just_over = error(lo + 1e-3);
+        assert!(
+            (just_over - 1.1e-4).abs() < 3e-5,
+            "a millimetre a second over reads {just_over} m"
+        );
+        let over = error(1.1 * lo);
+        assert!(over > 1e-3, "a tenth over reads {over} m");
+        let half_again = crawler.clip(1, stride_of(1.5 * lo, CYCLE_FRAMES));
+        let sunk = crawl_errors(&body, &half_again).0;
+        assert!(
+            sunk > 1e-3,
+            "half again the bound is {sunk} m inside the floor"
+        );
+        println!(
+            "crawl bound {lo} m/s: {just_over:e} m at +0.001 m/s, {over:e} m at 1.1x, \
+             {sunk:e} m of penetration at 1.5x"
+        );
+
+        // What saturates: the planted hand's wrist, on its z swing.
+        let rig = &body.rig;
+        let at_bound = crawler.clip(1, stride_of(MAX_CRAWL_SPEED, CYCLE_FRAMES));
+        let (mut wrist, mut reach, mut hip) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 0..at_bound.len() {
+            let w = mocap_rig::fk(rig, at_bound.pose(i));
+            for side in ["_l", "_r"] {
+                let planted_hand = flags(&at_bound, i)[slot(&format!("middle_3{side}"))];
+                let hand = rig.idx(&format!("hand{side}"));
+                if planted_hand {
+                    let z = mocap_rig::limits::decompose(at_bound.pose(i).rotations[hand])[1];
+                    wrist = wrist.max(z.abs());
+                    let shoulder = rig.idx(&format!("upper_arm{side}"));
+                    reach = reach.max(mocap_core::math::distance(w.heads[shoulder], w.heads[hand]));
+                }
+                let thigh = rig.idx(&format!("thigh{side}"));
+                let x = mocap_rig::limits::decompose(at_bound.pose(i).rotations[thigh])[0];
+                hip = hip.max(-x);
+            }
+        }
+        println!(
+            "at {MAX_CRAWL_SPEED} m/s: planted wrist z {} deg, reach {reach} m, hip flexion {} \
+             deg, stance half pitch {} deg",
+            wrist.to_degrees(),
+            hip.to_degrees(),
+            crawler
+                .half_pitch(stride_of(MAX_CRAWL_SPEED, CYCLE_FRAMES))
+                .to_degrees()
+        );
+        let limit = rig.joints[rig.idx("hand_l")].hard.z[1];
+        assert!((limit.to_degrees() - 30.0).abs() < 1e-3);
+        assert!(
+            (wrist - limit).abs() < 2e-3,
+            "the planted wrist reads {} deg",
+            wrist.to_degrees()
+        );
+        let arm =
+            rig.joints[rig.idx("upper_arm_l")].length + rig.joints[rig.idx("forearm_l")].length;
+        assert!(
+            (reach - 0.4718).abs() < 1e-3 && (arm - 0.4890).abs() < 1e-3,
+            "{reach} of {arm}"
+        );
+        assert!(
+            (hip.to_degrees() - 101.3).abs() < 0.5,
+            "{} deg",
+            hip.to_degrees()
+        );
+
+        // And `crawl` itself never produces the illegal clip.
+        assert_eq!(crawl(&body, 1, 2.0), crawl(&body, 1, MAX_CRAWL_SPEED));
+        let (deepest, off_floor, skate) = crawl_errors(&body, &crawl(&body, 1, 2.0));
+        assert!(deepest.max(off_floor).max(skate) < 1e-5);
+    }
+
     /// The raw sit pose at any flexion, clamp included but without the clamp on the
     /// *parameter*: what the bound tests cross the bound with.
     fn raw_sit_pose(body: &Body, flexion: f32) -> Pose {
@@ -2216,226 +3126,28 @@ mod tests {
     }
 }
 
-/// The pose the curriculum's one unwritten ground-contact skill would have to hold — a crawl —
-/// as a test fixture rather than as a clip.
+/// The placed crawl pose as a test fixture: the one [`crawl`] is built around.
 ///
-/// `RL-12`'s row in the SPEC says why a crawl is not a clip in this module, and the
-/// measurement behind that row is taken here; so are the reward's and the termination's
-/// readings of a grounded pose, in [`crate::reward`] and [`crate::episode`]. A sit used to
-/// have a fixture here too and does not need one any more: it is [`sit`].
+/// The placement itself ([`crawl_placed`]) is the generator's now and lives with it; what is
+/// left here is the single pose the measurements of `RL-12`'s contact slots are taken on, and
+/// the reward's and the termination's readings of a grounded pose, in [`crate::reward`] and
+/// [`crate::episode`]. A sit used to have a fixture here too and does not need one any more:
+/// it is [`sit`].
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
-    use mocap_physics::BodyState;
 
-    /// Which way a hip flexes on this rig, as a sign on the thigh's local x: `-1`, since the
-    /// thigh's x range is [-125°, 30°] and the long end is flexion. The sign is asserted
-    /// rather than assumed by `a_sit_rests_on_its_pelvis_and_shins_rather_than_on_nothing`,
-    /// which checks that the flexion puts the ankle *in front of* the hip.
-    pub(crate) const FLEX: f32 = -1.0;
-
-    /// Knee fold a crawl's seed pose uses, radians: a right angle is not enough.
-    ///
-    /// A right angle lays the shin along the floor behind the knee and leaves the **toe box**
-    /// 0.0181 m through it. The solve does not fix that, and is not asked to: the four
-    /// contacts are its only tasks and a foot is not one of them, so the ankle stays where the
-    /// prior put it. At 1.8 rad the shin rises behind the knee instead and the toe box clears
-    /// by 0.0870 m; the knee's own hinge allows 150°, so this costs nothing.
-    const KNEE_FOLD: f32 = 1.8;
-
-    /// Radius of `bone`'s collision capsule, metres.
-    ///
-    /// Panics on a bone the body does not model as a capsule, which is the point: the two
-    /// figures `RL-12` turns on are the thigh's and the shin's radii, and a box there would
-    /// mean a different measurement rather than a tolerable approximation.
-    pub(crate) fn capsule_radius(body: &Body, bone: &str) -> f32 {
-        let link = link_of(body, bone);
-        match body.links[link].shape {
-            mocap_physics::Shape::Capsule { radius, .. } => radius,
-            ref other => panic!("{bone} is {other:?}, not a capsule"),
-        }
-    }
-
-    fn link_of(body: &Body, bone: &str) -> usize {
-        let joint = body.rig.idx(bone);
-        body.links
-            .iter()
-            .position(|l| l.joint == joint)
-            .expect("a simulated bone")
-    }
-
-    /// Whether `joint` is `bone` or hangs below it on the rig.
-    fn under(rig: &Rig, mut joint: usize, bone: usize) -> bool {
-        loop {
-            if joint == bone {
-                return true;
-            }
-            match rig.joints[joint].parent {
-                Some(p) => joint = p,
-                None => return false,
-            }
-        }
-    }
-
-    /// Lowest point of `bone`'s link **and of every link below it**, metres above the floor,
-    /// with the name of the link it belongs to.
-    ///
-    /// The distinction a crawl's hand turns on. [`clearance`] reads one link; a hand is a palm
-    /// capsule with fifteen finger links hanging off it, every one of them simulated, so the
-    /// height at which a hand rests on the floor is a fact about the assembly and the height
-    /// the contact slot speaks for is a fact about the palm. They differ by 0.0801 m.
-    pub(crate) fn assembly_clearance(body: &Body, pose: &Pose, bone: &str) -> (f32, String) {
-        let bone = body.rig.idx(bone);
-        let state = BodyState::from_pose(body, pose);
-        let mut lowest = (f32::INFINITY, String::new());
-        for (l, link) in body.links.iter().enumerate() {
-            if under(&body.rig, link.joint, bone) {
-                let c = super::clearance(body, &state, l);
-                if c < lowest.0 {
-                    lowest = (c, body.rig.joints[link.joint].name.clone());
-                }
-            }
-        }
-        lowest
-    }
-
-    /// Height a crawl's knee target has to sit at for the leg to rest on the floor without
-    /// going through it, metres: the **thigh's** capsule radius.
-    ///
-    /// Not the shin's, which is what `RL-9` reasoned with. The knee is the shin's head as a
-    /// *joint*, but a capsule's contact spheres sit at its bone's head and tail
-    /// (`mocap_physics::Shape::contact_spheres`), so the sphere a kneeling body rests on is
-    /// the thigh's **distal** one — centred on that same joint and 0.0340 m fatter. The
-    /// thigh's radius is therefore the floor's distance from the knee joint whatever the shin
-    /// does, and `a_crawl_is_placeable_and_blocked_by_the_contact_layout` is what that costs.
-    pub(crate) fn knee_contact_height(body: &Body) -> f32 {
-        capsule_radius(body, "thigh_l")
-    }
-
-    /// A crawl placed by **four-target whole-body IK**: both hand heads at `hand` metres and
-    /// both shin heads (the knees) at `knee` metres above the floor, as strict contact tasks.
-    ///
-    /// Returns the pose and the worst of the four target errors. The solver is
-    /// [`mocap_rig::solver::WholeBody`], the one the clips already use for their hands, and
-    /// four simultaneous targets is not a new capability: [`WholeBody::solve`] takes a slice
-    /// of tasks and [`Task::contact`] puts them on priority level 1, which is solved before
-    /// everything weighted. Measured: it reaches all four to 1.7e-7 m in five iterations from
-    /// the seed below, with no joint outside its hard limits — which is why `RL-12`'s row no
-    /// longer says the generator is what blocks a crawl.
-    ///
-    /// The seed is the hand-posed crawl this fixture used to be: the root pitched a right
-    /// angle about the lateral axis, the hips folded a right angle under it, the knees folded
-    /// [`KNEE_FOLD`] and the shoulders carrying the front half. Nothing in it is on the floor.
-    pub(crate) fn crawl_placed(body: &Body, knee: f32, hand: f32) -> (Pose, f32) {
-        let rig = &body.rig;
-        let base = grounded_rest(body);
-        let w0 = mocap_rig::fk(rig, &base);
-        let forward = mocap_rig::kinematics::heading(rig, &w0);
-        let lateral = cross([0.0, 1.0, 0.0], forward);
-        let quarter = std::f32::consts::FRAC_PI_2;
-
-        let mut p = base.clone();
-        for side in ["_l", "_r"] {
-            let thigh = rig.idx(&format!("thigh{side}"));
-            let shin = rig.idx(&format!("shin{side}"));
-            let arm = rig.idx(&format!("upper_arm{side}"));
-            p.rotations[thigh] = (Quat::from_rotation_vector([FLEX * quarter, 0.0, 0.0])
-                * p.rotations[thigh])
-                .normalized();
-            p.rotations[shin] = (Quat::from_rotation_vector([KNEE_FOLD, 0.0, 0.0])
-                * p.rotations[shin])
-                .normalized();
-            p.rotations[arm] =
-                (Quat::from_rotation_vector([quarter, 0.0, 0.0]) * p.rotations[arm]).normalized();
-        }
-        // The root is the pelvis, and a crawl's pelvis is horizontal: a quarter turn about the
-        // lateral axis, which is the rotation `Gait` has no parameter for.
-        let world = Quat::from_axis_angle(lateral, quarter) * w0.rotations[0];
-        p.rotations[0] = mocap_rig::kinematics::local_rotation(rig, 0, Quat::IDENTITY, world);
-        legalise(body, &mut p);
-
-        // The four targets: each knee under its own hip, each hand on its own shoulder's
-        // lateral offset, all of them at the heights the caller asked for. The hands sit
-        // 0.55 m downrange of the rest root, a little ahead of where the pitched torso puts
-        // the shoulders (0.461 m) so the arms slope forward rather than hanging vertically.
-        let mut targets = Vec::with_capacity(4);
-        for side in ["_l", "_r"] {
-            let hip = w0.heads[rig.idx(&format!("thigh{side}"))];
-            targets.push((rig.idx(&format!("shin{side}")), [hip[0], knee, 0.0]));
-            let shoulder = w0.heads[rig.idx(&format!("upper_arm{side}"))];
-            targets.push((
-                rig.idx(&format!("hand{side}")),
-                add([shoulder[0], hand, 0.0], scale(forward, 0.55)),
-            ));
-        }
-        let tasks: Vec<Task> = targets
-            .iter()
-            .map(|(j, t)| Task::contact(*j, Point::Head, *t))
-            .collect();
-
-        let prior_pose = p.clone();
-        let prior = Prior {
-            pose: &prior_pose,
-            confidence: &[],
-        };
-        // The root is an unknown here, unlike in `Builder`: a crawl's root height is whatever
-        // puts the four contacts on the floor, and that is the half of the problem `Gait`'s
-        // two pelvis scalars cannot express. Iterations to convergence rather than `live()`'s
-        // four, since this is a fixture and not a frame of a clip.
-        let opts = SolveOptions {
-            smoothness: 0.0,
-            ..SolveOptions::transfer()
-        };
-        WholeBody::new(rig).solve(rig, &mut p, &tasks, Some(&prior), &opts);
-        legalise(body, &mut p);
-
-        let w = mocap_rig::fk(rig, &p);
-        let worst = targets
-            .iter()
-            .map(|(j, t)| mocap_core::math::distance(w.heads[*j], *t))
-            .fold(0.0f32, f32::max);
-        (p, worst)
-    }
-
-    /// Height a crawl's hand targets have to sit at for the hand **assembly** to rest on the
-    /// floor, metres: not a fact about the palm, which is the link the contact slot speaks for.
-    ///
-    /// Found by placing and correcting by what the placement measures, which converges in
-    /// three placements: from a target on the floor the first correction overshoots by
-    /// 0.00276 m, and the second is inside a tenth of a millimetre. There is no closed form
-    /// for it, because what rests on the floor is a fingertip of a chain whose world
-    /// orientation the solve chooses.
-    pub(crate) fn crawl_hand_height(body: &Body) -> f32 {
-        let knee = knee_contact_height(body);
-        let mut hand = 0.0;
-        for _ in 0..4 {
-            let (p, _) = crawl_placed(body, knee, hand);
-            let (low, _) = assembly_clearance(body, &p, "hand_l");
-            if low.abs() < 1e-4 {
-                break;
-            }
-            hand -= low;
-        }
-        hand
-    }
+    pub(crate) use super::{
+        assembly_clearance, capsule_radius, crawl_hand_height, crawl_placed, knee_contact_height,
+        legalise,
+    };
 
     /// The legal crawl: on hands and knees, nothing through the floor.
     ///
     /// Exactly [`crawl_placed`] at [`knee_contact_height`] and [`crawl_hand_height`], which is
-    /// how `a_crawl_is_placeable_and_blocked_by_the_contact_layout` builds it as well.
+    /// how `a_crawl_states_its_contacts_on_the_slots_rl_12_corrected` builds it as well and
+    /// the template [`crawl`] moves the four limbs of.
     pub(crate) fn crawling(body: &Body) -> Pose {
         crawl_placed(body, knee_contact_height(body), crawl_hand_height(body)).0
-    }
-
-    /// Clamps every joint into its hard limits, as [`Builder::pose`] does, and returns the
-    /// worst correction so a fixture can assert that it asked for nothing illegal.
-    pub(crate) fn legalise(body: &Body, p: &mut Pose) -> f32 {
-        let mut worst = 0.0f32;
-        for (j, q) in p.rotations.iter_mut().enumerate() {
-            let clamped = body.rig.joints[j].hard.clamp(*q);
-            worst = worst.max(crate::reward::rotation_error(*q, clamped));
-            *q = clamped;
-        }
-        worst
     }
 }

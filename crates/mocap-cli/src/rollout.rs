@@ -31,8 +31,8 @@
 //!
 //! # Which clips it reaches
 //!
-//! All nine `mocap_rl::clips` generates (`CLI-8`): `stand`, `sway`, `step_in_place`, `walk`,
-//! `run`, `turn`, `crouch`, `jump` and `sit`. [`ClipKind::name`] is the generator's own name, so
+//! All ten `mocap_rl::clips` generates (`CLI-8`; `crawl` since `RL-12`): `stand`, `sway`,
+//! `step_in_place`, `walk`, `run`, `turn`, `crouch`, `jump`, `sit` and `crawl`. [`ClipKind::name`] is the generator's own name, so
 //! the value `--clip` takes, the Take's name and the function that made it are one string, and
 //! `every_clip_mocap_rl_generates_is_namable` asserts the three sets agree against the source of
 //! `mocap_rl::clips` itself.
@@ -77,6 +77,9 @@ pub enum ClipKind {
     Jump,
     /// Sitting on the floor, 60 frames, at a hip `--flexion` in radians (default 1.4985).
     Sit,
+    /// Two cycles of a crawl on hands and knees at 0.3 m/s, inside `MAX_CRAWL_SPEED`
+    /// (0.526 m/s).
+    Crawl,
 }
 
 /// A clip-specific parameter this command exposes, and the clips that take one.
@@ -123,10 +126,14 @@ const RUN_SPEED: f32 = 0.6;
 const TURN_YAW: f32 = 0.9;
 /// Take-off speed of `jump`, inside `max_takeoff_speed(DEFAULT_DEPTH)` = 2.17 m/s.
 const JUMP_SPEED: f32 = 1.5;
+/// Crawl speed, inside `MAX_CRAWL_SPEED` = 0.526 m/s, which `mocap_rl::clips::crawl` clamps
+/// to: past it a planted hand turns on its wrist. Fixed here, like the walk's, so the default
+/// clip is one the generator does not clamp.
+const CRAWL_SPEED: f32 = 0.3;
 
 impl ClipKind {
     /// Every clip, in the order `mocap_rl::clips` generates them.
-    pub const ALL: [ClipKind; 9] = [
+    pub const ALL: [ClipKind; 10] = [
         ClipKind::Stand,
         ClipKind::Sway,
         ClipKind::StepInPlace,
@@ -136,6 +143,7 @@ impl ClipKind {
         ClipKind::Crouch,
         ClipKind::Jump,
         ClipKind::Sit,
+        ClipKind::Crawl,
     ];
 
     /// The name of the `mocap_rl::clips` generator this clip is, which is also the value
@@ -151,6 +159,7 @@ impl ClipKind {
             ClipKind::Crouch => "crouch",
             ClipKind::Jump => "jump",
             ClipKind::Sit => "sit",
+            ClipKind::Crawl => "crawl",
         }
     }
 
@@ -175,6 +184,7 @@ impl ClipKind {
             ClipKind::Crouch => c::crouch(body, CYCLES, p.depth),
             ClipKind::Jump => c::jump(body, JUMP_SPEED, p.depth),
             ClipKind::Sit => c::sit(body, STATIC_FRAMES, p.flexion),
+            ClipKind::Crawl => c::crawl(body, CYCLES, CRAWL_SPEED),
         }
     }
 }
