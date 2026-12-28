@@ -11,6 +11,13 @@ default = ["flex"]
 flex = ["burn/flex"]
 # Vendor-agnostic GPU backend (Vulkan / Metal / DX12) via CubeCL.
 wgpu = ["burn/wgpu"]
+# The two things Burn's own default `wgpu` build switches on and the workspace's `burn` entry
+# (`default-features = false`) leaves off. `fusion` batches consecutive tensor operations into
+# one generated kernel instead of launching each; `autotune` times the candidate kernels for
+# an operation on first use and keeps the fastest. Opt-in, and meaningful only beside `wgpu`:
+# what each does to throughput and to agreement with `flex` is measured in mocap-burn's SPEC.
+fusion = ["burn/fusion"]
+autotune = ["burn/autotune"]
 
 [dependencies]
 mocap-core.workspace = true

@@ -22,8 +22,15 @@ use mocap_vision::smplx::SMPLX_JOINTS;
 use mocap_vision::stages::RefineConfig;
 
 /// Bilinear x2 upsampling with `align_corners = true` (`nn.UpsamplingBilinear2d`).
+///
+/// On an autodiff device that is not `flex` this is the matmul form: Burn 0.22.1's CubeCL
+/// backends have no bilinear interpolate backward (`crate::sampling::needs_matmul_resize`).
 fn upsample2(x: Tensor<4>) -> Tensor<4> {
     use burn::nn::interpolate::{Interpolate2dConfig, InterpolateMode};
+    if crate::sampling::needs_matmul_resize(&x) {
+        let [_, _, h, w] = x.dims();
+        return crate::sampling::resize_bilinear_by_matmul(x, 2 * h, 2 * w);
+    }
     Interpolate2dConfig::new()
         .with_scale_factor(Some([2.0, 2.0]))
         .with_mode(InterpolateMode::Linear)
@@ -401,6 +408,9 @@ impl SegmentationHead {
 /// Bilinear resize to an explicit output size, `align_corners = true` like [`upsample2`].
 fn resize_to(x: Tensor<4>, height: usize, width: usize) -> Tensor<4> {
     use burn::nn::interpolate::{Interpolate2dConfig, InterpolateMode};
+    if crate::sampling::needs_matmul_resize(&x) {
+        return crate::sampling::resize_bilinear_by_matmul(x, height, width);
+    }
     Interpolate2dConfig::new()
         .with_output_size(Some([height, width]))
         .with_mode(InterpolateMode::Linear)
