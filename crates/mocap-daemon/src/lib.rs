@@ -10,6 +10,7 @@ pub mod causality;
 pub mod client;
 pub mod clip;
 pub mod governor;
+pub mod gpu;
 pub mod jobs;
 pub mod pipeline;
 pub mod queue;

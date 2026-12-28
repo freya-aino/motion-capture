@@ -111,7 +111,7 @@ either way, and so does a used figure with no total, because the cap is a fracti
 the probe seam's rule is unchanged, and VRAM does not become a cap by being unknown.
 
 ### The GPU probe
-`governor::GpuProbe` is the seam the governor reads a device through: **GPU utilisation, VRAM used
+`governor::GpuProbe` is the seam the governor reads a device through: **this process's GPU utilisation, the VRAM used
 by this process, and the device's total VRAM**, and nothing else — because nothing else is decided
 on. `Governor::evaluate` compares utilisation against `LiveBudget::gpu_util` and the used VRAM
 against `LiveBudget::vram_bytes(total)`, which is a *fraction*, so the cap exists only once the
@@ -130,12 +130,54 @@ rather than because a cap was met, and no tier can be refused for not fitting a 
 an unknown total.
 
 **A real probe is one implementation of this**, swapped in at `DaemonConfig::gpu` with nothing
-else changing. Utilisation and per-process VRAM need a vendor or platform API (NVML, sysfs,
-Metal), none of which is in this workspace. The *total* cannot be taken from `mocap-nn`'s
-`smoke::DeviceFacts` either ([mocap-nn](../mocap-nn/README.md), `NN-2`): its limits are the
-adapter's advertised maxima — `max_buffer_size` is not a device's memory — and it says so itself.
-So the total also waits for a device API; a probe must report `None` rather than the closest
-number to hand.
+else changing, and since `CLI-2` one exists: `gpu::LinuxGpu`, which reads Linux DRM counters from
+sysfs and procfs and has no dependency. The *total* cannot be taken from `mocap-nn`'s
+`smoke::DeviceFacts` ([mocap-nn](../mocap-nn/README.md), `NN-2`): its limits are the adapter's
+advertised maxima — `max_buffer_size` is not a device's memory — and it says so itself. Where no
+API answers, a probe must report `None` rather than the closest number to hand.
+
+**The kernel publishes two things, and they are measurements of two different things.**
+`LinuxGpu` keeps them apart, and only one of them is on the seam.
+
+| Figure | Read from | What it is a measurement of | On the seam |
+| --- | --- | --- | --- |
+| utilisation | `/proc/self/fdinfo/*`, `drm-engine-*` (cumulative ns) | **this process**: the busiest engine's time on this process's DRM clients between two readings, over the wall time between them | `utilisation()` |
+| VRAM used | `/proc/self/fdinfo/*`, `drm-resident-vram` (`drm-memory-vram` on an older amdgpu) | **this process**: VRAM resident for this process's DRM clients, each client once however many fds hold it. A buffer shared between two of its own clients is counted in both, so an upper bound | `vram_used()` |
+| VRAM total | `<card>/device/mem_info_vram_total` | **the device**: a fact about the card, nobody's share of it | `vram_total()` |
+| device busy, device VRAM used | `<card>/device/gpu_busy_percent`, `mem_info_vram_used` | **the device, every process on it** — the compositor, a browser, a game | **no**: `LinuxGpu::device_load()`, a `DeviceLoad` |
+
+The whole-device figures are off the seam on purpose. The caps are on what the daemon costs, and
+a governor fed `gpu_busy_percent` would walk a session down the ladder — and, with the ratchet,
+keep it at the floor — because another program is using the card, which is the situation Live
+exists for. They are reported by `mocap bench` as context ([mocap-cli](../mocap-cli/SPEC.md)) and
+decided on by nothing. The two sysfs counters named are **amdgpu's**; a card whose driver does not
+publish one reads unmeasured for that figure and is still read for the others.
+
+**A process with no DRM client reads unmeasured, not zero.** There is no fdinfo entry to read, so
+`utilisation()` and `vram_used()` answer `None`. That is this daemon today — its stages are
+CPU-side and open no device — so on the shipped pipeline the real probe measures the device's
+total and nothing about the process, and the governor still has no GPU opinion. The alternative,
+answering zero because a process with no client uses none of the card, is a true statement about
+a pipeline with no GPU stage and would read as a satisfied GPU cap; it is refused for the reason
+the seam exists. The only zero this probe answers is one the kernel reported for a client that
+exists. The first `utilisation()` is a baseline and answers `None`, as `CpuProbe`'s first sample
+does; and a client that has never run anything has no `drm-engine-*` line at all — observed on
+this machine, where a freshly opened render node reads one client, 12288 bytes resident and no
+engine — so its utilisation is unmeasured until it has one, and its first work is then counted
+from zero. A file that is absent, unreadable or not a number is unmeasured; so is a `gpu_busy_percent`
+above 100, and so is a **total of zero**, which no device has and which would make the cap a cap
+of nothing.
+
+**Which card.** `LinuxGpu::discover` reads the card this process already holds a DRM client on,
+because that is where its work runs; with no client anywhere, the card with the most VRAM — the
+discrete card rather than the integrated one — and `describe()` says which rule chose it. The
+second rule is a guess about where work *would* run, labelled as one; `LinuxGpu::at` names a card
+outright. The choice is made when the probe is built, and the daemon builds one per session.
+
+**Where it is wired.** `DaemonConfig::new` still defaults to `NoGpu`, deliberately: the library's
+behaviour, and every test of it, then does not depend on the machine. The two commands that run a
+daemon for somebody set the real probe — `mocap serve` and `mocap bench`
+([mocap-cli](../mocap-cli/SPEC.md)).
 
 `governor::ScriptedGpu` is the probe's test counterpart, and a handle as much as a probe: one
 clone goes to the governor and the other writes the next `GpuSample`, so a session's worth of load
@@ -143,11 +185,20 @@ is a profile the test walks rather than a governor rebuilt per sample. Both of t
 within one evaluation see the same sample, as they would of a device.
 
 #### What this does not establish
-**No real device has ever been probed.** The seam, the null implementation and a scripted probe
-are what landed; no implementation has ever read a GPU. The 20 % GPU and VRAM caps have therefore
-never been measured against hardware. A device does now open — since 2026-12-28 `mocap-nn`'s smoke
-check constructs one on this machine's AMD Radeon RX 9070, inside the flake's dev shell — but no
-`GpuProbe` implementation reads it, so there is still nothing behind the seam. No reference machine is confirmed, and that is now a ruling rather than an omission ([DEC-11](../../docs/adr/dec-11-reference-machine.md),
+**No GPU workload of this daemon has ever been measured.** A real probe now reads a real card:
+on this development machine (2026-12-28) `LinuxGpu` reads the AMD Radeon RX 9070's total VRAM
+and its whole-device counters, and a test opens the card's render node and reads this process's
+own DRM client back out of fdinfo. What it has **not** read is a share that is anything but idle,
+because nothing in this daemon runs on a GPU — the stages are CPU-side, and `mocap-nn`'s smoke
+check, which does open a device, is a different process. So the 20 % GPU and VRAM caps have still
+never been held against a workload, and three things about the probe are stated and not
+established: that the busiest engine's time is the right reading of "utilisation" for a compute
+workload (it is asserted on a written fdinfo tree, not against a load); that `drm-resident-vram`
+is what a `wgpu` device's allocations appear under; and that the most-VRAM rule picks the card
+`wgpu` would open — it does on this machine, which has one discrete and one integrated card, and
+that is one machine. Only amdgpu's counters have been read; another driver's card has been
+exercised as a written tree with the files missing, which shows the degradation and nothing about
+that driver. No reference machine is confirmed, and that is now a ruling rather than an omission ([DEC-11](../../docs/adr/dec-11-reference-machine.md),
 [integration plan](../../docs/integration-plan.md): leave it unconfirmed and keep the verdict
 undecided; [modes](../../docs/modes.md) carries it as a proposal), so the caps do not even have a
 denominator. The Live verdict

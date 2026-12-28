@@ -12,7 +12,10 @@
 //! [`mocap_daemon::DEFAULT_TCP_PORT`], non-loopback addresses are refused because remote daemons
 //! are out of scope, and the stages a session runs are [`DaemonConfig::stages`]' — the shipped
 //! factory, which styles (`DMN-7`). This module chooses none of them; it picks the listeners from
-//! the command line and blocks.
+//! the command line and blocks. The one thing it sets that the library leaves unset is the GPU
+//! probe (`CLI-2`): [`DaemonConfig::new`] defaults to no probe so that the library does not
+//! depend on the machine, and a daemon run for somebody reads the real card through
+//! [`mocap_daemon::gpu::LinuxGpu`], which is the daemon's own type and the daemon's own rules.
 //!
 //! **Shutdown.** [`mocap_daemon::Daemon::wait`] returns when a client sends the protocol's
 //! `Shutdown`, closes the sessions and removes the socket file, so the socket does not outlive
@@ -21,6 +24,7 @@
 //! the next daemon's bind clears a stale socket itself ([`mocap_daemon::Daemon::start`]), and the
 //! command says so rather than leaving a reader to find out.
 
+use mocap_daemon::gpu::LinuxGpu;
 use mocap_daemon::{Client, DEFAULT_TCP_PORT, Daemon, DaemonConfig};
 use mocap_rig::Rig;
 use std::net::SocketAddr;
@@ -96,6 +100,10 @@ pub fn start(opts: &ServeOptions) -> Fallible<Daemon> {
     let mut config = DaemonConfig::new(Rig::canonical());
     config.socket = socket;
     config.tcp = tcp;
+    // The one thing that is not the library's default: the library's probe is `NoGpu`, so that
+    // nothing it does depends on the machine, and a daemon somebody runs reads the real card.
+    // Each session's governor gets this process's own share and the device's total (`CLI-2`).
+    config.gpu = std::sync::Arc::new(|| Box::new(LinuxGpu::discover()));
     if let Some(simulator) = opts.align {
         // Refused here, before anything is bound, if this build cannot honour it — rather than
         // on the first session a client creates.
@@ -127,6 +135,7 @@ pub fn serve(opts: &ServeOptions) -> Fallible<()> {
              root is held on it by a residual wrench"
         ),
     }
+    println!("{}", gpu_line(&LinuxGpu::discover()));
     // Said on every run, because a daemon that is listening is not a motion capture system:
     // nothing here pushes frames, and nothing here extracts anything from a camera.
     println!(
@@ -145,6 +154,26 @@ pub fn serve(opts: &ServeOptions) -> Fallible<()> {
     daemon.wait();
     println!("daemon shut down");
     Ok(())
+}
+
+/// What the Live governor's GPU probe reads on this machine, in one line.
+///
+/// The caps are held against this process's own share, and the shipped stages are CPU-side, so
+/// today the share is unmeasured and the governor has no GPU opinion; what it does get is the
+/// device's total, which is what a tier's VRAM reservation is refused against.
+fn gpu_line(gpu: &LinuxGpu) -> String {
+    let total = match gpu.device_load().vram_total {
+        Some(t) => format!("{:.0} MiB of VRAM in total", t as f64 / 1048576.0),
+        None => "VRAM total not measured".to_string(),
+    };
+    let share = match gpu.why_no_process_share() {
+        Some(why) => format!("this daemon's own GPU share is not measured ({why})"),
+        None => "this daemon's own GPU share is read from its DRM clients".to_string(),
+    };
+    format!(
+        "gpu     the Live governor reads {}: {total}; {share}",
+        gpu.describe()
+    )
 }
 
 /// Stop a running daemon by sending the protocol's `Shutdown` (`CLI-7`,
@@ -178,6 +207,19 @@ pub fn shutdown(socket: Option<&Path>) -> Fallible<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line `serve` prints about the probe never offers a figure it does not have.
+    #[test]
+    fn the_gpu_line_names_what_is_read_and_what_is_not() {
+        let nowhere = Path::new("/nonexistent-mocap-test");
+        let line = gpu_line(&LinuxGpu::discover_in(nowhere, nowhere));
+        assert!(line.contains("no DRM card found"), "{line}");
+        assert!(line.contains("VRAM total not measured"), "{line}");
+        assert!(line.contains("GPU share is not measured"), "{line}");
+        assert!(!line.contains(" 0 MiB"), "{line}");
+        // And on this machine, whatever it has.
+        eprintln!("{}", gpu_line(&LinuxGpu::discover()));
+    }
     use mocap_core::protocol::{Command, Reply};
     use mocap_daemon::Client;
 
