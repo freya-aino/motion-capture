@@ -667,9 +667,64 @@ runs over the path a client gets. In `mocap-core`, the request and the answer ar
 older peer, an unused request costs no bytes, and an older daemon cannot decode a `Subscribe`
 naming the stream.
 
-**What this does not establish.** No client in this repository asks yet: the Blender addon
-mirrors the names and the stream kind but has no control for alignment and never subscribes to
-`Assist`. And the per-frame figures on `Kinematic` are a stand-in's (D9).
+**What this does not establish.** The Blender addon now asks for alignment — its Mode panel
+has the control, since `ADD-2` — but no client in this repository subscribes to `Assist`. And
+the per-frame figures on `Kinematic` are a stand-in's (D9).
+
+## The Physical Body, as a stream (`ADD-2`)
+
+**A subscriber of `StreamKind::Body` on a session that aligns is sent the body the simulation
+holds.** After each frame, each aligned track's body goes out as `Event::Body`: every link of
+`mocap-physics`' body as the shape it is, posed in world space, with its contact pads and the
+contacts the simulator reported for that frame. `align::track_body` builds it from the
+aligner's own backend — `state(0)` posed through `BodyState::world`, a capsule from the
+joint's head along its bone, a box or a sphere at the link's centre of mass, `contacts(0)` —
+so a client draws what was simulated and holds no copy of the body. `AlignedMapper` captures
+one only when asked: `Mapper::capture_bodies` is set from whether the session has a subscriber
+of the stream, each frame, so a session nobody watches builds nothing, and
+`Mapper::drain_bodies` hands them to the session. A body follows its frame's pose and its
+assist. `stages::PostMapper` forwards both methods.
+
+**A session that does not align refuses the subscription, by name.** The body exists only
+while alignment refines a reference (`DEC-41`), so there is nothing to stream, and
+`Session::subscribe` — which now returns a `Result` — answers a `Subscribe` naming `Body` with
+`session N does not align, so it has no Physical Body to stream: …` and leaves the
+connection's previous subscription as it was, so the refusal does not cost the poses. `Assist`
+on such a session stays what it was, a subscription that never fires: changing that would
+break clients that subscribe to everything.
+
+**The refusal is an `Err` on the request, not a `RefusalKind`.** `ServerMessage::Refused` and
+its `RefusalKind` are the connection's refusals — a handshake that failed, a message that
+would not decode — and carry no request id; a command the daemon understood and declined has
+always been answered `Response { result: Err(String) }` against its id, which is what lets a
+client tell *which* request was refused. A `Subscribe` naming `Body` is such a command. A
+client that needs to recognise this refusal recognises it by the request it answers.
+
+**The gate.** `body_stream` is advertised (`server::CAPABILITIES`), unconditionally: every
+build has the kinematic stand-in, so every build can have a session with a body. An older
+daemon cannot decode the stream's name and an older client is never sent the event.
+
+**What is asserted.** Over a socket: a subscriber receives one body per frame for its track,
+after the frame's pose, with every link of the canonical body at that link's own dimensions,
+standing on the ground on the frame that starts it and following the reference up when the
+reference floats (`a_subscriber_is_sent_the_body_alignment_simulates`); a body standing still
+reports contacts, each on a link it has and at the ground
+(`a_standing_body_reports_its_ground_contacts`); a session that does not align refuses the
+stream naming the reason and keeps the subscription it had
+(`a_session_that_does_not_align_refuses_the_body_stream_by_name`); a session that aligns
+sends no body to a client that did not ask
+(`a_session_that_aligns_sends_no_body_to_a_client_that_did_not_ask`); and, with the `rapier`
+feature, the contacts the stream carries on the solver are the ones the assist figure counted
+(`on_a_solver_the_body_stream_carries_the_solvers_contacts`). One body is **3,218 bytes** of
+CBOR, **3,246** as its `ServerMessage`, for the canonical body at rest with no contacts
+(`encoding_cost_of_a_body_frame_is_recorded`).
+
+**What this does not establish.** That the body is *right*: on `Kinematic` it is the reference
+re-posed, which cannot fall, and what a solver's body shows is `mocap-physics`' to measure.
+The cost is recorded, not bounded — a contact adds to it and nothing caps how many a frame
+has. And the body is the canonical one in the session's world frame; it is not retargeted onto
+the session's character, so a client drawing it over a character of other proportions sees
+the two differ.
 
 ## Driving an output character
 `stages::stages_retargeting_onto(target)` is a `StageFactory`: `default_stages` with
@@ -922,8 +977,9 @@ advertised while the command behind it is unimplemented, and an implemented comm
 unadvertised, since a correctly written client would never send it — and
 `the_additive_commands_are_advertised_exactly_when_they_are_implemented` holds both. Since
 `ADD-3`, `bake_reduce` is advertised too, since `CORE-13` so is `session_armature` — the
-first to gate a *payload* rather than a command — and since `DMN-21` `session_align`, with
-`align_rapier` in a build with the solver; the same test holds each of them to the same
+first to gate a *payload* rather than a command — since `DMN-21` `session_align`, with
+`align_rapier` in a build with the solver, and since `ADD-2` `body_stream`; the same test
+holds each of them to the same
 contract (*Reduced keys on a bake* and *A session drives an inline armature*
 below).
 

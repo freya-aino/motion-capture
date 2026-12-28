@@ -472,6 +472,15 @@ def map_bones(names, overrides=None, rig=None) -> BoneMap:
     when the session's rig has been described, and `None` -- the canonical fallback -- when
     nothing has been asked, which is Character setup's own case (`ADD-9`).
 
+    **A bone spelled exactly as this rig spells a joint is that joint**, before anything else
+    is asked of its name (`ADD-10`). It matters for the session that drives the armature's own
+    bones (`ADD-12`): the described rig's joints then *are* the armature's bone names, and the
+    tolerant match alone gets that case wrong twice -- a bone the rig has under a helper's name
+    (`DEF-spine`, a `..._End`) would be set aside as never driven although the daemon drives
+    it, and two bones whose names reduce to one stem (`thumb.01.L`, `f_thumb.01.L`) would both
+    claim whichever joint came first and be left ambiguous. The exact spelling settles both,
+    and a tolerant match never takes a joint an exact one already has.
+
     `overrides` is the `{joint: bone name}` mapping the user edited in the UI. It wins over the
     name match, including over an ambiguity, and a bone named there is not reported as unused.
     An override naming a bone the armature does not have is ignored, so a stale mapping degrades
@@ -490,15 +499,22 @@ def map_bones(names, overrides=None, rig=None) -> BoneMap:
     claims: dict[str, list[str]] = {}
     unmatched: list[str] = []
     helpers: list[str] = []
+    # Exact spellings first: the joint's own name is not a guess, so it is neither a helper
+    # nor one candidate among several.
+    exact = {name for name in names if name in joints.index}
     for name in names:
+        if name in exact:
+            continue
         if is_helper(name):
             helpers.append(name)
             continue
         joint = joints.match(name)
-        if joint is None:
+        if joint is None or joint in exact:
             unmatched.append(name)
         else:
             claims.setdefault(joint, []).append(name)
+    for name in exact:
+        claims[name] = [name]
     ambiguous: dict[str, list[str]] = {}
     for joint, candidates in claims.items():
         if joint in overrides:

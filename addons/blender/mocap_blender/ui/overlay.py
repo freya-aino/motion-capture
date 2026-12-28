@@ -1,7 +1,6 @@
 """The debug overlays: what the Debug panel's toggles draw in the viewport (`ADD-2`).
 
-Two of the three toggles draw, one cannot, and the difference is a measurement rather than an
-opinion:
+All three toggles draw, and each from a stream of its own:
 
 * **Fused skeleton** -- the Perception Stream's own fused joints, `Event::Frame`'s
   `subjects[].body.joints`, as points in the session's world frame. `runtime.frame` holds the
@@ -10,21 +9,27 @@ opinion:
 * **Confidence** -- the last pose frame's per-joint `confidence`, as a colour on the head of
   each driven bone. The bones come from `properties.bone_names`, the same answer the applier
   and the bake writer use, so the overlay cannot disagree with them about which bone a joint is.
-* **Physical Body** -- *nothing*. No protocol stream carries the simulated body: `StreamKind`
-  is `Frames`, `Poses`, `Engine` and `Governor`, and `BodyState` appears nowhere in
-  `crates/mocap-core/src/protocol.rs`. The toggle stays, because the SPEC's feature table has
-  it, and the Debug panel says the reason instead of leaving a control that quietly does
-  nothing. Drawing the solved character and calling it the Physical Body would be the invention
-  this refuses.
+* **Physical Body** -- the body the session's physics alignment simulates, as a wireframe of
+  its collision shapes: `Event::Body` on `StreamKind::Body`, which the daemon sends since the
+  stream exists (`body_stream`). It used to draw nothing, because nothing carried a body; what
+  it draws now is the daemon's own body and not the solved character relabelled, which is the
+  invention the empty overlay was refusing. **The body exists only while alignment refines a
+  reference** (`DEC-41`), so a session that does not align has none: the daemon refuses the
+  subscription and the Debug panel shows its words.
 
-Why points and not lines
-------------------------
+Why points for two and lines for the third
+------------------------------------------
 A skeleton is drawn as segments only if something says which joint is whose parent, and nothing
 the addon receives does: `RigDescription` carries names and groups (`ADD-8`), a perception
 observation carries a `skeleton_id` whose topology lives in `mocap_core::topology`, and the
 addon mirrors neither. Points are what the data supports. The confidence overlay has the
 armature's own hierarchy available and still draws points, so that the two overlays are read
 the same way.
+
+The Physical Body is the case where the data *does* say what is connected to what: a capsule
+arrives as its two ends and a radius, a box as its centre, frame and half extents. Its
+wireframe is therefore those shapes and nothing inferred -- no link is joined to another,
+because the stream carries no hierarchy either.
 
 What is testable here, and what is not
 --------------------------------------
@@ -41,11 +46,14 @@ Measured on the Blender this addon is pinned to (5.2.3 LTS, `blender -b`):
   neither of. That one call is the uncovered part, and it is one call.
 
 The geometry is therefore separated from the drawing on purpose: `fused_points`,
-`confidence_colour` and `point_geometry` are plain Python over plain data and are asserted in
-`tests/test_overlay.py` outside Blender entirely.
+`confidence_colour`, `point_geometry` and the body's `shape_segments`, `body_segments` and
+`body_lines` are plain Python over plain data and are asserted in `tests/test_overlay.py`
+outside Blender entirely.
 """
 
 from __future__ import annotations
+
+import math
 
 import bpy
 
@@ -62,13 +70,23 @@ __all__ = [
     "LOW_CONFIDENCE",
     "HIGH_CONFIDENCE",
     "FUSED_COLOUR",
+    "BODY_COLOUR",
+    "PAD_COLOUR",
+    "CONTACT_COLOUR",
+    "CONTACT_LENGTH_M",
+    "RING_SEGMENTS",
+    "PRIMITIVE",
     "confidence_colour",
     "fused_points",
     "point_geometry",
+    "shape_segments",
+    "body_segments",
+    "body_lines",
     "batch_for",
     "enabled",
     "sync",
     "unregister_all",
+    "streams",
     "request_streams",
     "OVERLAY_STREAMS",
     "status_lines",
@@ -77,11 +95,14 @@ __all__ = [
 #: The overlay kinds, as the toggle each one follows is spelled on `MocapSettings`.
 CONFIDENCE = "show_confidence"
 FUSED = "show_fused_skeleton"
-#: Drawn by nothing; see the module docstring. Listed so the panel can name it.
 PHYSICAL = "show_physical_body"
 
-#: The two overlays that draw, in draw order.
-KINDS = (FUSED, CONFIDENCE)
+#: The overlays, in draw order: the body first, so the points land on top of its wireframe.
+KINDS = (PHYSICAL, FUSED, CONFIDENCE)
+
+#: What each overlay is drawn as. Points for the two that have no connectivity to draw, line
+#: segments for the body, whose shapes are stated (see the module docstring).
+PRIMITIVE = {PHYSICAL: "LINES", FUSED: "POINTS", CONFIDENCE: "POINTS"}
 
 #: Point size in pixels. One size for both overlays: these are diagnostics, and a size that
 #: differed per overlay would read as a difference in the data.
@@ -96,6 +117,22 @@ HIGH_CONFIDENCE = (0.1, 0.9, 0.2, 1.0)
 #: perception measurement's confidence is not the solved pose's, and one overlay showing two
 #: different confidences in one colour scheme would be unreadable.
 FUSED_COLOUR = (0.2, 0.6, 1.0, 1.0)
+
+#: The Physical Body's collision shapes, its contact pads and its ground contacts. Three
+#: colours because they are three different statements: where the body is, where it can touch
+#: beyond its shapes (`PHY-11`'s heel), and where it is touching now.
+BODY_COLOUR = (1.0, 0.75, 0.1, 1.0)
+PAD_COLOUR = (1.0, 0.45, 0.1, 1.0)
+CONTACT_COLOUR = (1.0, 0.1, 0.6, 1.0)
+
+#: How long a contact's normal is drawn, metres. **A fixed length, not the force**: the force
+#: is newtons, and a length that scaled with it would need a scale nobody has chosen, on a
+#: figure the kinematic stand-in does not measure at all.
+CONTACT_LENGTH_M = 0.1
+
+#: Segments per full circle of a wireframe ring. A multiple of four, so the four lines down a
+#: capsule's side start on ring vertices.
+RING_SEGMENTS = 12
 
 #: `SpaceView3D` draw handlers currently installed, by kind. The one place that knows whether
 #: an overlay is on, so `sync` is idempotent and `unregister_all` can leave nothing behind.
@@ -161,6 +198,185 @@ def point_geometry(positions, colours) -> dict:
     return {"pos": list(positions), "color": list(colours)}
 
 
+# -- the Physical Body's wireframe, in mocap-core's own axes ---------------------------
+#
+# Everything from here to `body_lines` works in the frame the stream is in -- right-handed,
+# Y-up, metres -- and `body_lines` converts each vertex once, at the end, through `convert`.
+# Building the wireframe in Blender's axes instead would mean converting a box's *frame*, which
+# is the conversion `ADD-12` found the hard way is not the one a pose delta takes.
+
+
+def _sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _add(a, b):
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def _scale(a, k):
+    return (a[0] * k, a[1] * k, a[2] * k)
+
+
+def _cross(a, b):
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _length(a):
+    return math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+
+
+def _basis(axis):
+    """Two unit vectors perpendicular to the unit vector `axis` and to each other."""
+    # Crossed with whichever world axis `axis` is furthest from, so the result never
+    # degenerates: a capsule along Y is the common case (a standing limb) and must not be the
+    # case that divides by nearly zero.
+    reference = (1.0, 0.0, 0.0) if abs(axis[0]) < 0.9 else (0.0, 1.0, 0.0)
+    u = _cross(axis, reference)
+    u = _scale(u, 1.0 / _length(u))
+    return u, _cross(axis, u)
+
+
+def _arc(centre, u, v, radius, start, steps):
+    """`steps` segments of a circle in the plane of `u` and `v`, from step `start`."""
+    points = []
+    for i in range(start, start + steps + 1):
+        angle = 2.0 * math.pi * i / RING_SEGMENTS
+        points.append(
+            _add(
+                centre,
+                _add(_scale(u, radius * math.cos(angle)), _scale(v, radius * math.sin(angle))),
+            )
+        )
+    return list(zip(points, points[1:]))
+
+
+def _sphere_segments(centre, radius):
+    """Three great circles, one per axis plane."""
+    x, y, z = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+    return (
+        _arc(centre, x, y, radius, 0, RING_SEGMENTS)
+        + _arc(centre, y, z, radius, 0, RING_SEGMENTS)
+        + _arc(centre, z, x, radius, 0, RING_SEGMENTS)
+    )
+
+
+def shape_segments(shape) -> list:
+    """The wireframe of one `protocol.BodyShape`: `[(start, end), ...]`, Y-up metres.
+
+    * a **capsule** is a ring at each end of its cylinder, four lines down its side and two
+      half circles over each cap; one whose ends coincide has no axis and is drawn as the
+      sphere it then is;
+    * a **box** is its twelve edges, along the axes its `rotation` states;
+    * a **sphere** is three great circles.
+
+    A shape of a kind this function does not know draws nothing. `protocol.body_shape` has
+    already declined to decode such a one, so none reaches here from the wire; the empty list
+    is for a caller that built a `BodyShape` by hand.
+    """
+    kind = shape.kind
+    if kind == protocol.BodyShape.SPHERE:
+        return _sphere_segments(shape.centre, shape.radius)
+    if kind == protocol.BodyShape.BOX:
+        axes = [
+            convert.quat_rotate(shape.rotation, axis)
+            for axis in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        ]
+
+        def corner(signs):
+            point = shape.centre
+            for sign, axis, half in zip(signs, axes, shape.half):
+                point = _add(point, _scale(axis, sign * half))
+            return point
+
+        segments = []
+        for along in range(3):
+            first, second = [i for i in range(3) if i != along]
+            for a in (-1.0, 1.0):
+                for b in (-1.0, 1.0):
+                    signs = [0.0, 0.0, 0.0]
+                    signs[first], signs[second] = a, b
+                    signs[along] = -1.0
+                    start = corner(signs)
+                    signs[along] = 1.0
+                    segments.append((start, corner(signs)))
+        return segments
+    if kind == protocol.BodyShape.CAPSULE:
+        span = _sub(shape.b, shape.a)
+        length = _length(span)
+        if length < 1e-9:
+            return _sphere_segments(shape.a, shape.radius)
+        axis = _scale(span, 1.0 / length)
+        u, v = _basis(axis)
+        segments = []
+        for end in (shape.a, shape.b):
+            segments += _arc(end, u, v, shape.radius, 0, RING_SEGMENTS)
+        for quarter in range(4):
+            angle = 0.5 * math.pi * quarter
+            offset = _add(
+                _scale(u, shape.radius * math.cos(angle)),
+                _scale(v, shape.radius * math.sin(angle)),
+            )
+            segments.append((_add(shape.a, offset), _add(shape.b, offset)))
+        half = RING_SEGMENTS // 2
+        back = _scale(axis, -1.0)
+        for side in (u, v):
+            # A half circle from `+side` over the cap to `-side`: outwards at `b`, and
+            # outwards the other way at `a`.
+            segments += _arc(shape.b, side, axis, shape.radius, 0, half)
+            segments += _arc(shape.a, side, back, shape.radius, 0, half)
+        return segments
+    return []
+
+
+def body_segments(body) -> tuple[list, list]:
+    """`(segments, colours)` for one `protocol.TrackBody`, Y-up metres, one colour per segment.
+
+    The links in `BODY_COLOUR`, the contact pads as spheres in `PAD_COLOUR`, and each ground
+    contact as its normal, `CONTACT_LENGTH_M` long, in `CONTACT_COLOUR`.
+    """
+    segments = []
+    colours = []
+
+    def extend(new, colour):
+        segments.extend(new)
+        colours.extend([colour] * len(new))
+
+    for shape in body.links:
+        extend(shape_segments(shape), BODY_COLOUR)
+    for centre, radius in body.pads:
+        extend(_sphere_segments(centre, radius), PAD_COLOUR)
+    for position, normal, _force in body.contacts:
+        size = _length(normal)
+        if size < 1e-9:
+            continue
+        tip = _add(position, _scale(normal, CONTACT_LENGTH_M / size))
+        extend([(position, tip)], CONTACT_COLOUR)
+    return segments, colours
+
+
+def body_lines(bodies, unit_scale: float = 1.0) -> tuple[list, list]:
+    """`(positions, colours)` for a `LINES` batch: every body's wireframe, in Blender's axes.
+
+    `bodies` is `runtime.bodies`' values. Two vertices per segment, each with the segment's
+    colour, which is the shape `batch_for_shader(shader, "LINES", ...)` wants. This is the one
+    place the body crosses the Y-up/Z-up and unit boundary, and it crosses through `convert`.
+    """
+    positions = []
+    colours = []
+    for body in bodies:
+        segments, segment_colours = body_segments(body)
+        for (start, end), colour in zip(segments, segment_colours):
+            positions.append(convert.position_to_blender(start, unit_scale))
+            positions.append(convert.position_to_blender(end, unit_scale))
+            colours.extend((colour, colour))
+    return positions, colours
+
+
 # -- the geometry each overlay draws, read off the scene -------------------------------
 
 
@@ -200,15 +416,36 @@ def fused_geometry(settings) -> tuple[list, list]:
     return points, [FUSED_COLOUR] * len(points)
 
 
+def physical_geometry(settings) -> tuple[list, list]:
+    """The Physical Body of every track in the newest frame that carried one, as line vertices.
+
+    Empty while no body has arrived -- before the first frame, and for the whole of a session
+    that does not align. In the session's world frame and the scene's units, like the fused
+    skeleton: this is where the simulation has the body, which is not a promise that it lies
+    on the character (`protocol.TrackBody`).
+    """
+    scene = bpy.context.scene
+    unit_scale = scene.unit_settings.scale_length if scene is not None else 1.0
+    bodies = [runtime.bodies[track] for track in sorted(runtime.bodies)]
+    return body_lines(bodies, unit_scale)
+
+
 #: Kind -> the function that answers "what would you draw now".
-GEOMETRY = {CONFIDENCE: confidence_geometry, FUSED: fused_geometry}
+GEOMETRY = {
+    PHYSICAL: physical_geometry,
+    CONFIDENCE: confidence_geometry,
+    FUSED: fused_geometry,
+}
 
 
 # -- the GPU half ----------------------------------------------------------------------
 
 
-def batch_for(positions, colours):
-    """Compile the flat-colour shader and build a POINTS batch; `None` for no points.
+def batch_for(positions, colours, primitive: str = "POINTS"):
+    """Compile the flat-colour shader and build a batch of `primitive`; `None` for no vertices.
+
+    `primitive` is `PRIMITIVE[kind]`: `"POINTS"`, or `"LINES"` for the Physical Body, whose
+    vertices come in pairs.
 
     `gpu` is imported here and not at module level: a draw handler can be installed with no GPU
     (measured), and the addon must register in a Blender that has not initialised one.
@@ -219,7 +456,7 @@ def batch_for(positions, colours):
     from gpu_extras.batch import batch_for_shader
 
     shader = gpu.shader.from_builtin("FLAT_COLOR")
-    return shader, batch_for_shader(shader, "POINTS", point_geometry(positions, colours))
+    return shader, batch_for_shader(shader, primitive, point_geometry(positions, colours))
 
 
 def draw(kind: str) -> None:
@@ -229,7 +466,7 @@ def draw(kind: str) -> None:
     if settings is None or not getattr(settings, kind, False):
         return
     positions, colours = GEOMETRY[kind](settings)
-    shader, batch = batch_for(positions, colours)
+    shader, batch = batch_for(positions, colours, PRIMITIVE[kind])
     if shader is None or batch is None:
         return
     import gpu
@@ -248,7 +485,7 @@ def enabled(kind: str) -> bool:
 
 
 def enable(kind: str) -> None:
-    """Install `kind`'s draw handler, once. `POST_VIEW`, because these are world-space points."""
+    """Install `kind`'s draw handler, once. `POST_VIEW`, because these are world-space."""
     if kind in HANDLERS:
         return
     HANDLERS[kind] = bpy.types.SpaceView3D.draw_handler_add(
@@ -287,16 +524,50 @@ def sync(settings) -> None:
 OVERLAY_STREAMS = (protocol.StreamKind.POSES, protocol.StreamKind.FRAMES)
 
 
-def request_streams() -> int | None:
-    """Ask the session for the Perception Stream as well, so the overlay has something to draw.
+def streams(settings) -> tuple:
+    """The whole subscription the toggles ask for, or `()` when no overlay needs a stream.
 
-    Returns the request id, or `None` when there is no session to ask -- which is not a failure:
-    the toggle is a scene setting and may be on before anything is connected. Nothing is
-    *unsubscribed* when the overlay is switched off, because the only way back is a `Subscribe`
-    naming the other streams, and a toggle that could cost the pose stream is worse than one
-    extra stream nobody draws.
+    One list for every overlay, because a `Subscribe` replaces: the fused skeleton's `Frames`
+    and the Physical Body's `Body` have to travel in the same message or the second toggle
+    would cancel the first. `Poses` is always in it, for `OVERLAY_STREAMS`' reason.
+
+    `Body` is named only when it can be answered:
+
+    * the daemon advertises `body_stream` -- one that does not cannot *decode* the name, so the
+      whole `Subscribe` would be lost rather than refused (`CORE-8`'s rule);
+    * and this session has not already refused it. A session that does not align has no body
+      (`DEC-41`), the daemon says so once, and asking again with every toggle would only
+      refuse the other streams along with it.
     """
-    return runtime.subscribe(OVERLAY_STREAMS)
+    if settings is None:
+        return ()
+    wanted = [protocol.StreamKind.POSES]
+    if settings.show_fused_skeleton:
+        wanted.append(protocol.StreamKind.FRAMES)
+    client = runtime.client
+    if (
+        settings.show_physical_body
+        and runtime.body_refusal is None
+        and client is not None
+        and client.supports(protocol.CAPABILITY_BODY_STREAM)
+    ):
+        wanted.append(protocol.StreamKind.BODY)
+    return tuple(wanted) if len(wanted) > 1 else ()
+
+
+def request_streams(settings) -> int | None:
+    """Ask the session for what the overlays draw: the Perception Stream, the body, or both.
+
+    Returns the request id, or `None` when there is nothing to ask for or no session to ask --
+    which is not a failure: a toggle is a scene setting and may be on before anything is
+    connected. Nothing is *unsubscribed* when an overlay is switched off, because the only way
+    back is a `Subscribe` naming the other streams, and a toggle that could cost the pose
+    stream is worse than one extra stream nobody draws.
+    """
+    wanted = streams(settings)
+    if not wanted:
+        return None
+    return runtime.subscribe(wanted)
 
 
 def unregister_all() -> None:
@@ -309,7 +580,8 @@ def status_lines(settings) -> list:
     """What the Debug panel says about the overlays: what is drawn, and what is not.
 
     A report, not a judgement: how many points each overlay has, how many observations could
-    not be drawn and why, and that the Physical Body has no stream behind it.
+    not be drawn and why, and -- for the Physical Body -- what each track's body is made of,
+    or the reason there is none, in the daemon's words where the daemon gave one.
     """
     lines = []
     if settings is None:
@@ -327,5 +599,25 @@ def status_lines(settings) -> list:
     if settings.show_confidence and not runtime.confidence:
         lines.append("confidence: no pose frame has carried one")
     if settings.show_physical_body:
-        lines.append("the Physical Body is not on the wire: no stream carries it")
+        lines.extend(_physical_lines())
     return lines
+
+
+def _physical_lines() -> list:
+    """Why the Physical Body overlay is drawing what it is drawing, most specific reason first."""
+    if runtime.bodies:
+        return [
+            f"Physical Body, {runtime.bodies[track].summary()}"
+            for track in sorted(runtime.bodies)
+        ]
+    client = runtime.client
+    if client is None:
+        return ["Physical Body: not connected"]
+    if not client.supports(protocol.CAPABILITY_BODY_STREAM):
+        return ["Physical Body: this daemon does not advertise body_stream, so it sends none"]
+    if runtime.body_refusal:
+        # The daemon's own words: a session that does not align has no body, and it says so.
+        return [f"Physical Body: {runtime.body_refusal}"]
+    if runtime.session is None:
+        return ["Physical Body: no session to ask for one"]
+    return ["Physical Body: no body has arrived; it exists only while the session aligns"]

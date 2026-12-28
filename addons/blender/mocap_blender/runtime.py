@@ -100,6 +100,28 @@ class Runtime:
         #: the daemon's own "all 1" (`PoseFrame.confidence`), so it is kept empty rather than
         #: filled with ones -- a flat curve would claim a measurement nobody made.
         self.confidence: tuple[float, ...] = ()
+        #: The Physical Body per track, as the last frame that carried one posed it
+        #: (`protocol.TrackBody`, `ADD-2`): what the Physical Body overlay draws. Only the
+        #: newest frame's bodies are kept, so a performer who has left the frame leaves the
+        #: viewport too -- see `_note_body`. Empty while no body has arrived, which is every
+        #: session that does not align.
+        self.bodies: dict[int, Any] = {}
+        #: The daemon's own refusal of a `Subscribe` that named `StreamKind.BODY`, verbatim, or
+        #: `None`. A session that does not align has no body and says so; the Debug panel shows
+        #: these words rather than a guess at why nothing is drawn.
+        self.body_refusal: str | None = None
+        #: The last subscription asked for, and the request that carried it when it named the
+        #: body stream -- so its refusal can be told from any other command's.
+        self._subscription: tuple[str, ...] = ()
+        self._body_request: int | None = None
+        #: Called with no arguments when a session has just been created, after everything
+        #: that belonged to the previous one was forgotten. The UI hangs the overlays' own
+        #: `Subscribe` here: a Debug toggle is a scene setting that may be on before any
+        #: session exists, and a subscription does not carry over to a new session, so without
+        #: this a toggle left on would draw nothing until it was switched off and on again.
+        #: Opaque, like the applier and the bake writer, so this module stays free of `bpy`;
+        #: it survives a disconnect because it is the UI's registration and not session state.
+        self.on_session = None
         #: Deformation channel names that have actually arrived, in sorted order: what the
         #: channel declaration is a declaration *of*. The addon holds no channel list of its
         #: own (the canonical one is rig data, which `ADD-8` stopped mirroring), so the only
@@ -185,6 +207,7 @@ class Runtime:
         self._rig_request = None
         self.frame = None
         self.confidence = ()
+        self._forget_body()
         # `channels_seen` is deliberately *not* cleared: a declaration the user has already
         # filled in survives a reconnect, and so must the list it was declared from.
         self.finish_bake()
@@ -228,9 +251,54 @@ class Runtime:
         """
         if self.client is None or self.session is None:
             return None
-        return self.client.request(
+        streams = tuple(streams)
+        request_id = self.client.request(
             protocol.Commands.subscribe(self.session, list(streams))
         )
+        self._subscription = streams
+        # Remembered only for a subscription naming the body stream: it is the one a session
+        # may refuse (`ADD-2`), and the refusal has to be recognised as *this* request's.
+        self._body_request = request_id if protocol.StreamKind.BODY in streams else None
+        return request_id
+
+    def _forget_body(self) -> None:
+        """Drop everything known about a session's body: it does not outlive the session."""
+        self.bodies = {}
+        self.body_refusal = None
+        self._subscription = ()
+        self._body_request = None
+
+    def _on_body_refused(self, reason: str) -> None:
+        """A `Subscribe` naming the body stream was refused: keep the words, keep the rest.
+
+        The daemon refuses the *whole* subscription and leaves the previous one in place, so
+        the other streams that request named -- the fused skeleton's frames, say -- were not
+        subscribed either. They are asked for again without the body, so that a toggle whose
+        stream this session cannot serve does not cost the overlays it can.
+        """
+        self.body_refusal = reason
+        self._body_request = None
+        rest = tuple(k for k in self._subscription if k != protocol.StreamKind.BODY)
+        if rest and self.client is not None and self.session is not None:
+            self.client.request(protocol.Commands.subscribe(self.session, list(rest)))
+            self._subscription = rest
+
+    def _note_body(self, payload) -> None:
+        """Keep one track's body, and only the newest frame's.
+
+        A frame's bodies arrive one event per track, so the dict is keyed by track -- and a
+        body from an earlier frame is dropped when a later frame's arrives, because the
+        aligner drops a track that has gone and nothing else would ever tell the overlay.
+        """
+        body = protocol.track_body(payload)
+        if body is None:
+            return
+        self.bodies = {
+            track: kept
+            for track, kept in self.bodies.items()
+            if kept.frame_index >= body.frame_index
+        }
+        self.bodies[body.track_id] = body
 
     @property
     def groups(self) -> tuple:
@@ -328,7 +396,13 @@ class Runtime:
             return
         if "Err" in result:
             self.last_error = result["Err"]
+            if request_id is not None and request_id == self._body_request:
+                self._on_body_refused(result["Err"])
             return
+        if request_id is not None and request_id == self._body_request:
+            # Accepted: this session aligns, so an earlier session's refusal no longer applies.
+            self.body_refusal = None
+            self._body_request = None
         reply = result.get("Ok")
         if not isinstance(reply, dict):
             return
@@ -336,9 +410,13 @@ class Runtime:
         body = protocol.variant_payload(reply)
         if name == "SessionCreated":
             self.session = body.get("session")
+            # A body, a refusal and a subscription all belong to the session they were for.
+            self._forget_body()
             # A session may drive a character of its own, whose skeleton is not the daemon's
             # (`CORE-11`), so the rig is asked for again naming it.
             self.describe_rig(self.session)
+            if self.on_session is not None:
+                self.on_session()
         elif name == "JobStarted":
             self.job = body.get("job")
         elif name == "Rig":
@@ -365,6 +443,10 @@ class Runtime:
             writer = self.bake
             if writer is not None and body.get("job") == self.job:
                 writer.adopt_keys(clip_mod.bake_keys(body))
+        elif name == "Body":
+            # The Physical Body of one track, for the overlay (`ADD-2`). Sent only to a
+            # subscriber of the stream, so one arriving means the session aligns.
+            self._note_body(body.get("body"))
         elif name == "Frame":
             # The Perception Stream's own frame. Kept rather than dropped, because it is what
             # the fused-skeleton overlay draws; nothing else reads it.

@@ -56,6 +56,16 @@ pub trait Mapper: Send {
     /// (`DMN-21`). The session calls it after every frame and sends each as an `Event::Assist`.
     /// A mapper that does not align has none; a wrapping mapper forwards it.
     fn drain_assists(&mut self, _out: &mut Vec<mocap_core::protocol::TrackAssist>) {}
+
+    /// Whether to keep each aligned track's Physical Body for [`Mapper::drain_bodies`]
+    /// (`ADD-2`). The session sets it before every frame from whether anyone is subscribed to
+    /// `StreamKind::Body`, so a body nobody draws is never posed. A mapper that does not align
+    /// has no body and ignores it; a wrapping mapper forwards it.
+    fn capture_bodies(&mut self, _on: bool) {}
+
+    /// Moves the bodies kept since the last call into `out`, one per aligned track per frame
+    /// while [`Mapper::capture_bodies`] is on. The session sends each as an `Event::Body`.
+    fn drain_bodies(&mut self, _out: &mut Vec<mocap_core::protocol::TrackBody>) {}
 }
 
 /// Canonical solve with the Canonical Rig (causal, Live solver). Style here is limited to what

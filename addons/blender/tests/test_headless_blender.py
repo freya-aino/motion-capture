@@ -1724,6 +1724,37 @@ try:
     for group in ("torso", "arm", "leg", "hand", "finger", "foot", "face"):
         assert group in groups, (group, sorted(groups))
 
+    # -- and the bone map against that description is the identity (`ADD-10`) ----------------
+    # The session's joints *are* this armature's bones, so the map the applier and the bake
+    # writer would drive by has to hand every joint its own bone, on the real daemon's own
+    # description. `properties.bone_names` is the applier's answer, read with the map on.
+    from mocap_blender import rigmap
+    from mocap_blender.ui import properties
+
+    settings.use_bone_map = True
+    driven = properties.bone_names(settings)
+    settings.use_bone_map = False
+    assert driven == list(described.names), [
+        (joint, bone) for joint, bone in zip(described.names, driven) if joint != bone
+    ]
+    # What the tolerant match alone makes of the same names, printed rather than pinned. On
+    # this metarig it is nothing: no bone is helper-named and no two share a stem, so the
+    # identity here is **not** evidence for `rigmap`'s exact-spelling rule. That rule's cases
+    # are `tests/test_rigmap.py`'s and the UI session's `Toe_End`; this is the measurement
+    # that says the real rig did not need it.
+    tolerant = rigmap.JointList(described.names)
+    collisions = {}
+    for name in described.names:
+        collisions.setdefault(tolerant.match(name), []).append(name)
+    contested = {j: n for j, n in collisions.items() if j is None or len(n) > 1}
+    helpers = [name for name in described.names if rigmap.is_helper(name)]
+    print(
+        "ARMATURE-MAP identity over %d joints; by the tolerant match alone: %d helper-named, "
+        "%d in a contested or unmatched stem" % (
+            len(driven), len(helpers), sum(len(n) for n in contested.values())
+        )
+    )
+
     # -- the roll, which no description can carry: two characters that differ only in it ------
     # The face chain is deleted for this pair and the reason is cost, measured: the retarget's
     # per-frame work grows with the bone count -- 10.2 s for the 159-bone rig against 1.7 s for

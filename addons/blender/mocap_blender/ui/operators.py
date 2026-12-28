@@ -217,6 +217,9 @@ class MOCAP_OT_create_session(bpy.types.Operator):
             return {"CANCELLED"}
         try:
             target = properties.session_target(context, runtime.client.supports)
+            # Physics alignment (`DMN-21`), which is what gives the session a Physical Body
+            # for the overlay to draw (`ADD-2`). Gated for the same reason, in the same place.
+            align = properties.session_align(settings, runtime.client.supports)
         except client_mod.Unsupported as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
@@ -230,6 +233,7 @@ class MOCAP_OT_create_session(bpy.types.Operator):
                         settings.engine_rate_hz if settings.mode == protocol.Mode.LIVE else None
                     ),
                     target=target,
+                    align=align,
                 )
             )
         )
@@ -498,8 +502,9 @@ class MOCAP_OT_map_bones(bpy.types.Operator):
     bl_idname = "mocap.map_bones"
     bl_label = "Map bones"
     bl_description = (
-        "Match the target armature's bone names to the Canonical Rig's joints and fill the "
-        "conformance report; the rows are then editable by hand"
+        "Match the target armature's bone names to the joints of the session's rig, as the "
+        "daemon described it, or to the Canonical Rig's while nothing is connected, and fill "
+        "the conformance report; the rows are then editable by hand"
     )
 
     def execute(self, context):
@@ -508,8 +513,19 @@ class MOCAP_OT_map_bones(bpy.types.Operator):
         if armature is None or armature.type != "ARMATURE":
             self.report({"ERROR"}, "no target armature")
             return {"CANCELLED"}
+        # The rows are written against the session's rig, so a description that was asked
+        # for and has not landed is waited for -- the Bake operator's rule, for its reason:
+        # mapping now would fill the rows against the Canonical Rig for this one press, and
+        # they would be about another rig the moment the answer arrived.
+        if runtime.rig_pending:
+            self.report({"ERROR"}, "waiting for the daemon's rig description; try again")
+            return {"CANCELLED"}
         names = list(armature.data.bones.keys())
-        mapping = rigmap.map_bones(names, properties.bone_overrides(settings))
+        # Against the session's own rig (`ADD-10`): one row per joint *it* has, at its indices.
+        joints = properties.session_joints()
+        mapping = rigmap.map_bones(
+            names, properties.bone_overrides(settings, joints), rig=joints
+        )
         settings.bone_map.clear()
         for joint, bone, state in mapping.rows():
             entry = settings.bone_map.add()

@@ -998,6 +998,151 @@ class RealDaemon(unittest.TestCase):
         self.assertEqual(rt.rig_session, None, "the first ask is about the daemon's own rig")
         self.assertIn("55 joints", rt.rig_line)
 
+    # -- the Physical Body (`ADD-2`) ---------------------------------------------------
+
+    def body_runtime(self, align) -> tuple:
+        """A `Runtime` on the real daemon with a capturing Push session; `(runtime, rig, pump)`.
+
+        `align` is `SessionOptions::align` as `protocol.align_request` builds it, or `None`.
+        Everything goes through `Runtime`'s own dispatch, because what is under test is what
+        the addon keeps of the daemon's answers and not a decoder called by hand.
+        """
+        self.serve()
+        rt = runtime_mod.Runtime()
+        self.addCleanup(rt.disconnect)
+        rt.connect(socket_path=self.socket)
+        rt.client.wait_until_connected(timeout=30.0)
+
+        def pump(done, what):
+            try:
+                waiting.until(rt.drain, done, what=what)
+            except waiting.Stalled as stalled:
+                self.fail(str(stalled))
+
+        pump(lambda: rt.rig_described, "the daemon's own rig")
+        rig = rt.rig
+        rt.client.request(
+            protocol.Commands.create_session(
+                protocol.session_options(
+                    mode=protocol.Mode.LIVE, source=protocol.source_push(), align=align
+                )
+            )
+        )
+        pump(lambda: rt.session is not None, "the session")
+        rt.client.request(protocol.Commands.start_capture(rt.session))
+        return rt, rig, pump
+
+    def standing_frame(self, rig, index: int) -> dict:
+        """The rig's own rest heads as frame `index`: a performer standing still.
+
+        Camera input is external to this workspace, so the frame is synthetic, as
+        `test_a_session_staged_by_the_scene_camera_...`'s are.
+        """
+        return {
+            "session_id": "body",
+            "frame_index": index,
+            "timestamp": index / 30.0,
+            "quality": 1.0,
+            "subjects": [
+                {
+                    "track_id": 1,
+                    "body": {
+                        "skeleton_id": protocol.CANONICAL_SKELETON,
+                        "space": "world",
+                        "joints": [
+                            {
+                                "joint_id": joint,
+                                "position": list(rig.bone(joint).head),
+                                "rotation": None,
+                                "confidence": 1.0,
+                            }
+                            for joint in range(len(rig))
+                        ],
+                    },
+                }
+            ],
+        }
+
+    def test_the_real_daemon_streams_the_body_its_alignment_simulates(self):
+        """End to end: an aligned session, `Subscribe` naming `Body`, and a body the addon
+        can draw -- every link in a shape this addon reads, out of the real daemon's bytes.
+
+        The kinematic stand-in, which every daemon has (`align_rapier` is the solver's and
+        this suite's daemon is built without it). So what arrives is the body *following* the
+        reference, which is all the stand-in does; that the solver's body does something else
+        is `crates/mocap-daemon/tests/protocol.rs`'s, with the `rapier` feature.
+        """
+        from mocap_blender.ui import overlay
+
+        rt, rig, pump = self.body_runtime(
+            protocol.align_request(protocol.AlignSimulator.KINEMATIC)
+        )
+        self.assertTrue(rt.client.supports(protocol.CAPABILITY_BODY_STREAM))
+        self.assertIsNotNone(rt.subscribe(["Poses", "Body"]))
+        poses = []
+        for index in range(3):
+            rt.client.push_frame(rt.session, self.standing_frame(rig, index))
+            try:
+                waiting.until(
+                    lambda: rt.drain(apply_pose=lambda _source, frame: poses.append(frame)),
+                    lambda index=index: (
+                        1 in rt.bodies and rt.bodies[1].frame_index == index
+                    ),
+                    what=lambda index=index: f"the body for pushed frame {index}",
+                )
+            except waiting.Stalled as stalled:
+                self.fail(str(stalled))
+        self.assertIsNone(rt.body_refusal)
+        self.assertEqual(sorted(rt.bodies), [1])
+        body = rt.bodies[1]
+        # Every link the daemon sent is one this addon reads: nothing was counted and skipped.
+        self.assertEqual(body.unreadable, 0, body.summary())
+        kinds = [shape.kind for shape in body.links]
+        self.assertEqual(set(kinds), set(protocol.BodyShape.KINDS))
+        self.assertEqual(
+            (len(body.links), len(body.pads)),
+            (52, 2),
+            "the canonical body: one link per joint it simulates, and a heel pad a foot",
+        )
+        # And it is where the performer is: the rest pose stands about 1.7 m tall on the
+        # ground, so the wireframe's vertices are inside a box around a standing person.
+        segments, colours = overlay.body_segments(body)
+        self.assertEqual(len(segments), len(colours))
+        heights = [vertex[1] for segment in segments for vertex in segment]
+        self.assertGreater(max(heights), 1.5, "the head is not where a standing head is")
+        self.assertLess(max(heights), 2.2)
+        self.assertGreater(min(heights), -0.2, "the body is under the floor")
+        self.assertLess(min(heights), 0.2, "the body is not standing on anything")
+        # The body does not replace the pose stream: both were subscribed, both arrived.
+        self.assertTrue(poses, "the pose stream stopped when the body was subscribed")
+
+    def test_a_session_that_does_not_align_refuses_the_body_and_keeps_its_other_streams(self):
+        """`DEC-41`: the body exists only while alignment refines a reference, so a session
+        that does not align has none, and the daemon says so by name.
+
+        The refusal is the daemon's and `Runtime` keeps its words. What it costs is asserted
+        too: the daemon refuses the whole `Subscribe`, so `Runtime` asks again for the streams
+        named beside the body -- and a pose for a frame pushed afterwards shows they flow.
+        """
+        rt, rig, pump = self.body_runtime(None)
+        self.assertIsNotNone(rt.subscribe(["Poses", "Body"]))
+        pump(lambda: rt.body_refusal is not None, "the refusal")
+        self.assertIn("does not align", rt.body_refusal)
+        self.assertIn("Physical Body", rt.body_refusal)
+        self.assertIn(f"session {rt.session}", rt.body_refusal)
+        self.assertEqual(rt.last_error, rt.body_refusal)
+        poses = []
+        rt.client.push_frame(rt.session, self.standing_frame(rig, 0))
+        try:
+            waiting.until(
+                lambda: rt.drain(apply_pose=lambda _source, frame: poses.append(frame)),
+                lambda: poses,
+                what="a pose from the subscription that was asked for again",
+            )
+        except waiting.Stalled as stalled:
+            self.fail(str(stalled))
+        self.assertEqual(rt.bodies, {})
+
     # -- a session -------------------------------------------------------------------
 
     def test_a_session_runs_through_the_real_daemon_and_closes(self):

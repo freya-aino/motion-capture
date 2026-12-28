@@ -49,6 +49,13 @@ pub mod capability {
     /// The daemon was built with a solver and can honour [`super::AlignSimulator::Rapier`].
     /// Without it, a session asking for Rapier is refused when it is created, by name.
     pub const ALIGN_RAPIER: &str = "align_rapier";
+    /// The daemon sends [`super::Event::Body`] to a subscriber of [`super::StreamKind::Body`]:
+    /// the Physical Body a session's alignment simulates, one per track per frame (`ADD-2`). A
+    /// client checks for it before subscribing to that stream, which an older daemon cannot
+    /// decode. It says the daemon *can* send the stream, not that a given session has a body:
+    /// one exists only while alignment refines a reference (`DEC-41`), so a `Subscribe` naming
+    /// the stream on a session that does not align is refused, by name.
+    pub const BODY_STREAM: &str = "body_stream";
 
     /// Every capability this module names, for a client that mirrors the list.
     pub const ADDITIVE: &[&str] = &[
@@ -57,6 +64,7 @@ pub mod capability {
         SESSION_ARMATURE,
         SESSION_ALIGN,
         ALIGN_RAPIER,
+        BODY_STREAM,
     ];
 }
 
@@ -219,6 +227,10 @@ pub enum StreamKind {
     /// session that aligns (`DMN-21`). Gated on [`capability::SESSION_ALIGN`]: a daemon that
     /// predates the variant cannot decode a `Subscribe` naming it.
     Assist,
+    /// The Physical Body physics alignment simulates, one [`Event::Body`] per track per frame
+    /// (`ADD-2`). Gated on [`capability::BODY_STREAM`] for the reason [`StreamKind::Assist`] is
+    /// gated, and refused for a session that does not align: there is no body to send.
+    Body,
 }
 
 /// The simulator a session's physics alignment runs on (`DMN-21`).
@@ -269,6 +281,91 @@ pub struct TrackAssist {
     /// The body left the reference and was restarted on it; the figures are the ones that
     /// diverged.
     pub diverged: bool,
+}
+
+/// One link's collision shape, **posed in world space**: this crate's conventions, right-handed,
+/// Y-up, metres (`ADD-2`).
+///
+/// Posed rather than described once and transformed per frame, because a client that draws the
+/// body should need nothing but this message: the link frames, the rule that a capsule spans its
+/// bone and a box sits on its centre of mass, and the body's own rig are all `mocap-physics`'
+/// and a client that mirrored them would be a second copy that can disagree. So whoever sends
+/// the stream resolves them, and each shape arrives as the points and the frame it occupies.
+///
+/// **Adding a shape is not additive.** A derived enum refuses a variant it has never heard of,
+/// and a body drawn with one link silently missing would be worse than a refusal, so a new shape
+/// needs a capability of its own rather than a quiet extra variant.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum BodyShape {
+    /// A cylinder from `a` to `b` capped with spheres of `radius`.
+    Capsule {
+        a: Vec3,
+        b: Vec3,
+        radius: f32,
+    },
+    /// A box at `centre`, its axes `rotation`'s, with half extents `half` along them.
+    Box {
+        centre: Vec3,
+        rotation: Quat,
+        half: [f32; 3],
+    },
+    Sphere {
+        centre: Vec3,
+        radius: f32,
+    },
+}
+
+/// A contact pad: a contact sphere a link carries beside its shape — the heel of a foot
+/// (`PHY-11`) — posed in world space like the shape it belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BodyPad {
+    /// Index into [`TrackBody::links`] of the link that carries it.
+    pub link: u32,
+    pub centre: Vec3,
+    pub radius: f32,
+}
+
+/// One contact between the body and the ground, as of the frame's last simulation step.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BodyContact {
+    /// Index into [`TrackBody::links`] of the link in contact.
+    pub link: u32,
+    /// World position of the contact, metres.
+    pub position: Vec3,
+    /// Contact normal, as the simulator reports it.
+    pub normal: Vec3,
+    /// Normal force, newtons.
+    pub force: f32,
+    /// Penetration depth, metres.
+    pub depth: f32,
+}
+
+/// One track's Physical Body after one frame of alignment: [`Event::Body`]'s payload (`ADD-2`).
+///
+/// It is the body **the simulation holds**, not the pose the session publishes: the pose goes on
+/// through post-processing and retarget-out onto the session's character, while this stays the
+/// canonical body at the subject's height, where the solver left it. On a frame that diverged
+/// that is the restart on the reference, the same state the frame's pose was read from.
+///
+/// The whole body every frame, shapes included, rather than a description once and transforms
+/// after: a subscriber may join mid-session, [`Command::Subscribe`] has no reply to carry a
+/// description, and the stream is a debug overlay's — its cost is recorded in README.md rather
+/// than bounded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackBody {
+    pub track_id: u64,
+    /// The frame this belongs to, as [`crate::pose::PoseFrame`] numbers it.
+    pub frame_index: u64,
+    pub timestamp: f64,
+    /// One shape per rigid link of the body, in the body's own link order.
+    pub links: Vec<BodyShape>,
+    /// The contact pads, if the body has any.
+    #[serde(default)]
+    pub pads: Vec<BodyPad>,
+    /// Ground contacts after the frame. Empty on a frame that (re)started the body: nothing
+    /// has been stepped yet.
+    #[serde(default)]
+    pub contacts: Vec<BodyContact>,
 }
 
 /// Schema version of a [`TargetCharacter`] description.
@@ -1109,6 +1206,13 @@ pub enum Event {
     Assist {
         session: SessionId,
         assist: TrackAssist,
+    },
+    /// The Physical Body of one track after one frame of alignment (`ADD-2`), sent only to a
+    /// subscriber of [`StreamKind::Body`] — so, like [`Event::Assist`], never to a client that
+    /// predates the variant.
+    Body {
+        session: SessionId,
+        body: TrackBody,
     },
 }
 

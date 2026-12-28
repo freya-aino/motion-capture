@@ -44,10 +44,16 @@ CAPABILITIES = [
     # `ADD-12`; the tests that care use their own handlers.
     "session_armature",
     # `DMN-21`: `SessionOptions::align` and the `Assist` stream. Advertised because the real
-    # daemon does, and **not** honoured: this mock aligns nothing and never sends an assist. No
-    # addon code path asks for alignment. `align_rapier` is absent, as it is from a daemon built
+    # daemon does, and **not** honoured: this mock aligns nothing and never sends an assist. The
+    # addon asks for alignment since `ADD-2` (the Mode panel's Physics alignment), and what the
+    # mock does with the request is whatever a test's handler does. `align_rapier` is absent, as it is from a daemon built
     # without the solver, which is the one this suite launches.
     "session_align",
+    # `ADD-2`: `StreamKind::Body` and `Event::Body`. Advertised because the real daemon does,
+    # and **not** honoured by this mock itself: it simulates no body. The UI session's handler
+    # sends one by hand, and a `capabilities=` list without this name is a daemon the addon
+    # must not name the stream to.
+    "body_stream",
 ]
 
 

@@ -65,7 +65,7 @@ class ExternallyTagged(unittest.TestCase):
     def test_stream_kinds_keep_rust_pascal_case(self):
         self.assertEqual(
             list(protocol.StreamKind.ALL),
-            ["Frames", "Poses", "Engine", "Governor", "Assist"],
+            ["Frames", "Poses", "Engine", "Governor", "Assist", "Body"],
         )
 
     def test_variant_helpers(self):
@@ -275,6 +275,105 @@ class RefusalCauses(unittest.TestCase):
         # An unknown cause is passed through: it is not Other, but it is not any kind this addon
         # branches on either, so it lands in the generic arm.
         self.assertNotIn(protocol.refusal_kind({"kind": "RateLimited"}), protocol.REFUSAL_KINDS)
+
+
+class PhysicsAlignment(unittest.TestCase):
+    """`SessionOptions::align` (`DMN-21`), which is what gives a session a Physical Body."""
+
+    def test_a_session_that_asks_for_nothing_sends_the_bytes_it_always_sent(self):
+        """The Rust field is `skip_serializing_if = "Option::is_none"`, and this builder omits
+        the key the same way rather than sending a null: the golden vectors above compare
+        whole structures, and they are evidence only while the unasked message is unchanged."""
+        options = protocol.session_options("live", protocol.source_push())
+        self.assertNotIn("align", options)
+        self.assertEqual(
+            options, protocol.session_options("live", protocol.source_push(), align=None)
+        )
+
+    def test_a_request_names_its_simulator_as_rust_spells_it(self):
+        self.assertEqual(protocol.AlignSimulator.ALL, ("Kinematic", "Rapier"))
+        options = protocol.session_options(
+            "live",
+            protocol.source_push(),
+            align=protocol.align_request(protocol.AlignSimulator.KINEMATIC),
+        )
+        self.assertEqual(options["align"], {"simulator": "Kinematic"})
+
+
+class ThePhysicalBody(unittest.TestCase):
+    """Decoding `Event::Body` (`ADD-2`). The real daemon's own bytes are decoded through these
+    same functions in `test_daemon_launch.py`; what is here is every branch of them."""
+
+    PAYLOAD = {
+        "track_id": 4,
+        "frame_index": 9,
+        "timestamp": 0.3,
+        "links": [
+            {"Capsule": {"a": [0, 1, 0], "b": [0, 0.5, 0], "radius": 0.05}},
+            {"Box": {"centre": [0, 0.05, 0.1], "rotation": [0, 0, 0, 1], "half": [0.05, 0.03, 0.1]}},
+            {"Sphere": {"centre": [0, 1.6, 0], "radius": 0.1}},
+        ],
+        "pads": [{"link": 1, "centre": [0, 0.03, -0.05], "radius": 0.03}],
+        "contacts": [
+            {"link": 1, "position": [0, 0, 0.1], "normal": [0, 1, 0], "force": 350.0, "depth": 0.002}
+        ],
+    }
+
+    def test_each_shape_keeps_its_own_fields_and_only_those(self):
+        body = protocol.track_body(self.PAYLOAD)
+        self.assertEqual((body.track_id, body.frame_index, body.timestamp), (4, 9, 0.3))
+        capsule, box, sphere = body.links
+        self.assertEqual(
+            capsule,
+            protocol.BodyShape("Capsule", a=(0.0, 1.0, 0.0), b=(0.0, 0.5, 0.0), radius=0.05),
+        )
+        self.assertEqual(
+            box,
+            protocol.BodyShape(
+                "Box", centre=(0.0, 0.05, 0.1), rotation=(0.0, 0.0, 0.0, 1.0), half=(0.05, 0.03, 0.1)
+            ),
+        )
+        self.assertEqual(sphere, protocol.BodyShape("Sphere", centre=(0.0, 1.6, 0.0), radius=0.1))
+        self.assertIsNone(capsule.centre)
+        self.assertIsNone(box.a)
+
+    def test_pads_and_contacts_are_positions_in_the_wires_own_frame(self):
+        body = protocol.track_body(self.PAYLOAD)
+        self.assertEqual(body.pads, (((0.0, 0.03, -0.05), 0.03),))
+        self.assertEqual(body.contacts, (((0.0, 0.0, 0.1), (0.0, 1.0, 0.0), 350.0),))
+        self.assertEqual(body.summary(), "track 4: 3 link(s), 1 pad(s), 1 contact(s)")
+
+    def test_a_body_of_links_alone_is_a_whole_body(self):
+        """`pads` and `contacts` are `#[serde(default)]` on the Rust side; so are they here."""
+        payload = {k: v for k, v in self.PAYLOAD.items() if k not in ("pads", "contacts")}
+        body = protocol.track_body(payload)
+        self.assertEqual(len(body.links), 3)
+        self.assertEqual((body.pads, body.contacts), ((), ()))
+
+    def test_a_shape_this_addon_cannot_read_is_counted_and_never_drawn_as_another(self):
+        payload = dict(self.PAYLOAD)
+        payload["links"] = list(self.PAYLOAD["links"]) + [
+            {"Cone": {"apex": [0, 1, 0], "radius": 0.1}},
+            {"Capsule": {"a": [0, 1, 0], "radius": 0.1}},
+            "Sphere",
+        ]
+        body = protocol.track_body(payload)
+        self.assertEqual(len(body.links), 3)
+        self.assertEqual(body.unreadable, 3)
+        self.assertIn("3 link(s) in a shape this addon cannot read", body.summary())
+        self.assertIsNone(protocol.body_shape({"Cone": {}}))
+
+    def test_a_pad_or_contact_with_no_position_is_dropped_rather_than_put_at_the_origin(self):
+        payload = dict(self.PAYLOAD)
+        payload["pads"] = [{"link": 1, "radius": 0.03}]
+        payload["contacts"] = [{"link": 1, "normal": [0, 1, 0], "force": 1.0}]
+        body = protocol.track_body(payload)
+        self.assertEqual((body.pads, body.contacts), ((), ()))
+
+    def test_something_that_is_not_a_body_is_none(self):
+        for payload in (None, "Body", {}, {"track_id": 1}):
+            with self.subTest(payload=payload):
+                self.assertIsNone(protocol.track_body(payload))
 
 
 class CiboriumGoldenBytes(unittest.TestCase):

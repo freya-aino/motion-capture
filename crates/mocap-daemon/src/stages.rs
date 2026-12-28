@@ -538,6 +538,14 @@ impl<M: Mapper> Mapper for PostMapper<M> {
         self.inner.drain_assists(out);
     }
 
+    fn capture_bodies(&mut self, on: bool) {
+        self.inner.capture_bodies(on);
+    }
+
+    fn drain_bodies(&mut self, out: &mut Vec<mocap_core::protocol::TrackBody>) {
+        self.inner.drain_bodies(out);
+    }
+
     fn map(&mut self, frame: &Frame, style: &Style) -> Vec<PoseFrame> {
         let poses = self.inner.map(frame, style);
         let (rig, opts, tracks) = (&self.rig, &self.opts, &mut self.tracks);

@@ -109,6 +109,16 @@ class MOCAP_PT_mode(_Base):
         if s.mode == "live":
             layout.prop(s, "tier")
             layout.prop(s, "engine_rate_hz")
+        layout.prop(s, "physics_align")
+        # Said only where it is a fact, as the armature toggle's warning is: with a handshake
+        # in hand and a request the daemon would silently drop.
+        if (
+            s.physics_align != "none"
+            and runtime.client is not None
+            and runtime.client.connected
+            and not runtime.client.supports(protocol.CAPABILITY_SESSION_ALIGN)
+        ):
+            layout.label(text="this daemon does not advertise session_align", icon="ERROR")
         layout.operator("mocap.create_session")
 
 
@@ -233,10 +243,21 @@ class MOCAP_PT_conformance(_Base):
         if not s.bone_map:
             layout.label(text="Run Map bones for the conformance report")
             return
+        # Against the session's own rig (`ADD-10`), which is what the rows were mapped
+        # against if Map bones ran in this session -- and may not be, if it ran before.
+        joints = properties.session_joints()
         mapping = rigmap.map_bones(
-            list(armature.data.bones.keys()), properties.bone_overrides(s)
+            list(armature.data.bones.keys()), properties.bone_overrides(s, joints), rig=joints
         )
         layout.label(text=mapping.report())
+        if {entry.joint for entry in s.bone_map} != set(joints.names):
+            # The rows are scene data and outlive the session they were mapped in. Rows for
+            # joints this rig does not have are ignored, and its other joints have no row to
+            # edit, so say so instead of showing a report the rows below do not add up to.
+            layout.label(
+                text="these rows were mapped against another rig; run Map bones again",
+                icon="ERROR",
+            )
         layout.prop(s, "show_mapped_joints")
         for entry in s.bone_map:
             if entry.state == "auto" and not s.show_mapped_joints:
@@ -418,9 +439,10 @@ class MOCAP_PT_debug(_Base):
         layout.prop(s, "show_physical_body")
         layout.prop(s, "show_fused_skeleton")
         layout.prop(s, "show_confidence")
-        # What each toggle is drawing, and what it cannot: the Physical Body has no stream
-        # (`ui/overlay.py`), an image-space observation is not viewport geometry, and an
-        # overlay with no frame yet says so instead of looking broken.
+        # What each toggle is drawing, and what it cannot: the Physical Body exists only
+        # while the session aligns (`ui/overlay.py`), an image-space observation is not
+        # viewport geometry, and an overlay with no frame yet says so instead of looking
+        # broken.
         for line in overlay_mod.status_lines(s):
             layout.label(text=line, icon="INFO")
         layout.label(text=f"{runtime.messages_seen} message(s) drained")

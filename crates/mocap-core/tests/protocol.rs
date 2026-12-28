@@ -13,12 +13,12 @@ use mocap_core::math::Quat;
 use mocap_core::mode::Mode;
 use mocap_core::pose::{Contact, Pose, PoseFrame};
 use mocap_core::protocol::{
-    ARMATURE_SCHEMA, AlignRequest, AlignSimulator, ArmatureBone, CameraView, ClientMessage,
-    Command, DaemonStatus, Event, GovernorStatus, JobOutcome, JointGroup, PROTOCOL_VERSION,
-    RefusalKind, Reply, RestBone, RigDescription, RigJoint, ServerMessage, SessionId, SessionInfo,
-    SessionOptions, SessionState, SourceSpec, StreamKind, Style, TARGET_SCHEMA, TakeSummary,
-    TargetArmature, TargetCharacter, TargetInsert, TargetProportions, TargetSpec, TrackAssist,
-    capability,
+    ARMATURE_SCHEMA, AlignRequest, AlignSimulator, ArmatureBone, BodyContact, BodyPad, BodyShape,
+    CameraView, ClientMessage, Command, DaemonStatus, Event, GovernorStatus, JobOutcome,
+    JointGroup, PROTOCOL_VERSION, RefusalKind, Reply, RestBone, RigDescription, RigJoint,
+    ServerMessage, SessionId, SessionInfo, SessionOptions, SessionState, SourceSpec, StreamKind,
+    Style, TARGET_SCHEMA, TakeSummary, TargetArmature, TargetCharacter, TargetInsert,
+    TargetProportions, TargetSpec, TrackAssist, TrackBody, capability,
 };
 use mocap_core::stream::{Frame, Subject, Transform, compatible};
 use mocap_core::wire::{decode, encode};
@@ -525,6 +525,7 @@ fn stream_kind_variant(k: &StreamKind) -> &'static str {
         StreamKind::Engine => "Engine",
         StreamKind::Governor => "Governor",
         StreamKind::Assist => "Assist",
+        StreamKind::Body => "Body",
     }
 }
 
@@ -537,9 +538,10 @@ fn every_stream_kind_survives_a_cbor_round_trip() {
             StreamKind::Engine,
             StreamKind::Governor,
             StreamKind::Assist,
+            StreamKind::Body,
         ],
         stream_kind_variant,
-        &["Frames", "Poses", "Engine", "Governor", "Assist"],
+        &["Frames", "Poses", "Engine", "Governor", "Assist", "Body"],
     );
 }
 
@@ -766,6 +768,43 @@ fn track_assist() -> TrackAssist {
     }
 }
 
+/// One shape of each kind, a pad and a contact: every field the body stream carries.
+fn track_body() -> TrackBody {
+    TrackBody {
+        track_id: 2,
+        frame_index: 41,
+        timestamp: 41.0 / 30.0,
+        links: vec![
+            BodyShape::Box {
+                centre: [0.0, 1.05, -0.03],
+                rotation: Quat([0.125, 0.0, 0.0, 0.992]),
+                half: [0.16, 0.09, 0.11],
+            },
+            BodyShape::Capsule {
+                a: [0.1, 0.98, 0.0],
+                b: [0.1, 0.53, 0.02],
+                radius: 0.07,
+            },
+            BodyShape::Sphere {
+                centre: [0.0, 1.85, 0.02],
+                radius: 0.1,
+            },
+        ],
+        pads: vec![BodyPad {
+            link: 1,
+            centre: [0.1, 0.03, -0.05],
+            radius: 0.03,
+        }],
+        contacts: vec![BodyContact {
+            link: 1,
+            position: [0.1, 0.0, -0.05],
+            normal: [0.0, 1.0, 0.0],
+            force: 412.5,
+            depth: 0.002,
+        }],
+    }
+}
+
 fn event_variant(e: &Event) -> &'static str {
     match e {
         Event::Frame { .. } => "Frame",
@@ -777,6 +816,7 @@ fn event_variant(e: &Event) -> &'static str {
         Event::Progress { .. } => "Progress",
         Event::JobFinished { .. } => "JobFinished",
         Event::Assist { .. } => "Assist",
+        Event::Body { .. } => "Body",
     }
 }
 
@@ -825,6 +865,10 @@ fn every_event_survives_a_cbor_round_trip() {
                 session: 1,
                 assist: track_assist(),
             },
+            Event::Body {
+                session: 1,
+                body: track_body(),
+            },
         ],
         event_variant,
         &[
@@ -837,6 +881,7 @@ fn every_event_survives_a_cbor_round_trip() {
             "Progress",
             "JobFinished",
             "Assist",
+            "Body",
         ],
     );
 }
@@ -1562,6 +1607,7 @@ fn describe_rig_is_gated_on_a_capability_because_an_older_daemon_cannot_read_it(
     assert_eq!(capability::SESSION_ARMATURE, "session_armature");
     assert_eq!(capability::SESSION_ALIGN, "session_align");
     assert_eq!(capability::ALIGN_RAPIER, "align_rapier");
+    assert_eq!(capability::BODY_STREAM, "body_stream");
     assert_eq!(
         capability::ADDITIVE,
         [
@@ -1569,7 +1615,8 @@ fn describe_rig_is_gated_on_a_capability_because_an_older_daemon_cannot_read_it(
             "describe_rig",
             "session_armature",
             "session_align",
-            "align_rapier"
+            "align_rapier",
+            "body_stream"
         ],
         "every capability this crate names"
     );
@@ -2380,4 +2427,148 @@ fn the_assist_stream_is_gated_on_its_capability() {
         session: 1,
         assist: track_assist(),
     });
+}
+
+// --------------------------------------------------------------------------------------------
+// `ADD-2`: the Physical Body as a stream
+// --------------------------------------------------------------------------------------------
+
+/// The body stream is additive in the way the assist stream was, and the proof is the same
+/// two halves. **Nothing that existed moves**: a `Subscribe` that does not name the stream is
+/// the bytes it always was, and every message a peer predating the variant could already read
+/// it still reads. **And the new name is gated**: that peer cannot decode a `Subscribe` naming
+/// `Body`, so a client looks for `body_stream` first — while the event goes only to that
+/// stream's subscribers, so a client that cannot subscribe never receives a variant it cannot
+/// decode.
+#[test]
+fn the_body_stream_is_gated_on_its_capability_and_moves_no_existing_bytes() {
+    /// `StreamKind` as of `DMN-21`, before this stream.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum EarlierStreamKind {
+        Frames,
+        Poses,
+        Engine,
+        Governor,
+        Assist,
+    }
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum EarlierCommand {
+        Subscribe {
+            session: SessionId,
+            streams: Vec<EarlierStreamKind>,
+        },
+    }
+    let then = EarlierCommand::Subscribe {
+        session: 1,
+        streams: vec![
+            EarlierStreamKind::Frames,
+            EarlierStreamKind::Poses,
+            EarlierStreamKind::Engine,
+            EarlierStreamKind::Governor,
+            EarlierStreamKind::Assist,
+        ],
+    };
+    let now = Command::Subscribe {
+        session: 1,
+        streams: vec![
+            StreamKind::Frames,
+            StreamKind::Poses,
+            StreamKind::Engine,
+            StreamKind::Governor,
+            StreamKind::Assist,
+        ],
+    };
+    assert_eq!(
+        encode(&now).unwrap(),
+        encode(&then).unwrap(),
+        "every stream that existed is spelled as it was"
+    );
+    assert_eq!(
+        decode::<EarlierCommand>(&encode(&now).unwrap()).unwrap(),
+        then
+    );
+
+    let new = Command::Subscribe {
+        session: 1,
+        streams: vec![StreamKind::Poses, StreamKind::Body],
+    };
+    assert!(
+        decode::<EarlierCommand>(&encode(&new).unwrap()).is_err(),
+        "an older daemon cannot read it, which is what the capability is for"
+    );
+
+    // The event an older client already reads is the bytes it was, beside the new variant.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum EarlierEvent {
+        Assist {
+            session: SessionId,
+            assist: TrackAssist,
+        },
+    }
+    let assist = Event::Assist {
+        session: 1,
+        assist: track_assist(),
+    };
+    assert_eq!(
+        encode(&assist).unwrap(),
+        encode(&EarlierEvent::Assist {
+            session: 1,
+            assist: track_assist(),
+        })
+        .unwrap()
+    );
+    let body = Event::Body {
+        session: 1,
+        body: track_body(),
+    };
+    assert!(decode::<EarlierEvent>(&encode(&body).unwrap()).is_err());
+    round_trip(&body);
+    round_trip(&ServerMessage::Event(body));
+}
+
+/// A body's pads and contacts are optional on the wire, because most frames of most bodies have
+/// neither a pad nor a contact to state: absent reads as none.
+#[test]
+fn a_body_with_no_pads_and_no_contacts_decodes_from_its_links_alone() {
+    #[derive(Serialize)]
+    struct Bare {
+        track_id: u64,
+        frame_index: u64,
+        timestamp: f64,
+        links: Vec<BodyShape>,
+    }
+    let full = track_body();
+    let bare = Bare {
+        track_id: full.track_id,
+        frame_index: full.frame_index,
+        timestamp: full.timestamp,
+        links: full.links.clone(),
+    };
+    let read = decode::<TrackBody>(&encode(&bare).unwrap()).unwrap();
+    assert_eq!(read.links, full.links);
+    assert!(read.pads.is_empty() && read.contacts.is_empty());
+}
+
+/// The three shapes are told apart by name, and each is posed in world space: a capsule by its
+/// two ends, a box and a sphere by their centre. A shape this build has never heard of is a
+/// decode error, not a link quietly left out — which is why adding one is not additive.
+#[test]
+fn a_body_shape_is_named_and_an_unknown_one_is_refused() {
+    #[derive(Serialize)]
+    enum LaterShape {
+        Cylinder {
+            a: [f32; 3],
+            b: [f32; 3],
+            radius: f32,
+        },
+    }
+    for shape in track_body().links {
+        round_trip(&shape);
+    }
+    let later = LaterShape::Cylinder {
+        a: [0.0; 3],
+        b: [0.0, 1.0, 0.0],
+        radius: 0.1,
+    };
+    assert!(decode::<BodyShape>(&encode(&later).unwrap()).is_err());
 }
