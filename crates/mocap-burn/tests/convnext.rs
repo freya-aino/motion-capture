@@ -1,13 +1,21 @@
-//! The ConvNeXt-V2 weight loader and the numerical parity harness around it.
+//! The ConvNeXt-V2 weight loader and its numerical parity against timm (`BURN-3`).
 //!
-//! Parity itself needs files that only a PyTorch environment can write
-//! (`tools/export_timm.py`, which `--random-init` is enough for), so
-//! [`matches_timm_golden_activations`] skips when they are absent. Everything *around* the
-//! comparison is still testable here, and is: the harness is factored into
-//! [`load_golden_pair`] and [`check_parity`], and exercised against synthetic golden files
-//! written by this test — self-consistent rather than authoritative, but enough to prove that
-//! the file names, the tensor names, the shape checks and the tolerance all work, so that a
-//! future environment with torch finds a harness that only has to produce the numbers.
+//! Golden files come from `tools/export_timm.py`, which needs PyTorch (`nix develop .#torch`).
+//! Two pairs are compared, and they are different claims:
+//!
+//! - **Random init, always run.** A small ConvNeXt-V2 (`convnextv2_tiny`: widths 4/8/16/32,
+//!   depths 1/1/2/1, randomly initialised with every constant tensor perturbed) is committed
+//!   under `tests/assets`, so [`matches_timm_on_the_committed_random_init_goldens`] runs
+//!   everywhere. It says the port computes the function timm computes.
+//! - **Pretrained atto, when present.** The released `convnextv2_atto.fcmae_ft_in1k` weights
+//!   are 15 MB and are not committed; [`matches_timm_golden_activations`] compares against them
+//!   when they are in `MOCAP_GOLDEN_DIR` (default `target/golden`) and otherwise says how to
+//!   produce them and skips.
+//!
+//! The harness is factored into [`load_golden_pair`] and [`check_parity`], and is itself tested
+//! against synthetic golden files written here — self-consistent rather than authoritative —
+//! to prove that a missing tensor, a wrong golden and a misshapen golden are each reported by
+//! name rather than passing.
 
 use burn::prelude::*;
 use mocap_burn::convert::{from_burn, to_burn};
@@ -198,8 +206,91 @@ fn golden_model() -> String {
 fn config_for(name: &str) -> ConvNextConfig {
     match name {
         "convnextv2_femto" => ConvNextConfig::femto(),
+        "convnextv2_tiny" => committed(),
         _ => ConvNextConfig::atto(),
     }
+}
+
+/// The directory of the small golden pairs that are committed.
+fn assets() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/assets")
+}
+
+/// The shape of the committed pair (`--dims 4,8,16,32 --depths 1,1,2,1`): every kind of layer
+/// the port has, in a file small enough to commit.
+fn committed() -> ConvNextConfig {
+    ConvNextConfig {
+        dims: [4, 8, 16, 32],
+        depths: [1, 1, 2, 1],
+    }
+}
+
+/// Largest deviation allowed on the committed random-init pair, as a fraction of the golden
+/// tensor's largest magnitude. Measured: 2.2e-7 at worst, which is one unit in the last place
+/// of the activations. The bound is set by what it has to catch rather than by a round number:
+/// a GRN epsilon of 1e-5 instead of 1e-6 moves this pair by 3.9e-6 and a LayerNorm epsilon of
+/// 1e-5 by 2.9e-4 (both measured by making the change), so both fail here.
+const COMMITTED_TOLERANCE: f32 = 3e-6;
+
+/// The same bound for the pretrained pair. Measured: 3.0e-6 at worst, on a deeper model with
+/// larger activations (up to 89 in magnitude against 0.65). The wrong GRN epsilon moves it by
+/// 2.0e-5 and the wrong LayerNorm epsilon by 1.9e-2.
+const PRETRAINED_TOLERANCE: f32 = 1e-5;
+
+/// How to produce the pretrained pair, for the skip message.
+const EXPORT_PRETRAINED: &str = "nix develop .#torch -c python3 tools/export_timm.py \
+     convnextv2_atto.fcmae_ft_in1k target/golden";
+
+/// How far one stage output is from its golden.
+#[derive(Clone, Debug, PartialEq)]
+struct Deviation {
+    name: String,
+    shape: Vec<usize>,
+    /// Largest absolute difference.
+    max_abs: f32,
+    /// Mean absolute difference.
+    mean_abs: f32,
+    /// Largest magnitude in the golden tensor.
+    scale: f32,
+}
+
+impl Deviation {
+    fn relative(&self) -> f32 {
+        self.max_abs / self.scale
+    }
+}
+
+impl std::fmt::Display for Deviation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {:?}: max abs {:e}, mean abs {:e}, scale {:e}, relative {:e}",
+            self.name,
+            self.shape,
+            self.max_abs,
+            self.mean_abs,
+            self.scale,
+            self.relative()
+        )
+    }
+}
+
+/// The exporter's provenance record (torch and timm versions, pretrained or random init), read
+/// from the safetensors header as text: `WeightMap` keeps tensors only.
+fn provenance(dir: &Path, name: &str) -> String {
+    let bytes = std::fs::read(dir.join(format!("{name}.golden.safetensors"))).unwrap_or_default();
+    let header = bytes
+        .get(..8)
+        .and_then(|n| usize::try_from(u64::from_le_bytes(n.try_into().ok()?)).ok())
+        .and_then(|n| bytes.get(8..8 + n))
+        .map(|h| String::from_utf8_lossy(h).into_owned())
+        .unwrap_or_default();
+    let key = "\"__metadata__\":";
+    let record = header.find(key).and_then(|at| {
+        let rest = &header[at + key.len()..];
+        rest.find('}').map(|end| rest[..=end].to_string())
+    });
+    record.unwrap_or_else(|| "no provenance record".into())
 }
 
 /// The `(weights, golden)` pair `tools/export_timm.py` writes for `name`, or a message saying
@@ -220,7 +311,7 @@ fn check_parity(
     weights: &WeightMap,
     golden: &WeightMap,
     tol: f32,
-) -> Result<Vec<f32>, String> {
+) -> Result<Vec<Deviation>, String> {
     let device = Device::flex();
     let input = golden
         .get("input")
@@ -247,11 +338,13 @@ fn check_parity(
             .iter()
             .fold(0f32, |m, v| m.max(v.abs()))
             .max(1e-6);
-        let worst = got
-            .data()
-            .iter()
-            .zip(want.data())
-            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let (mut worst, mut sum) = (0f32, 0f64);
+        for (a, b) in got.data().iter().zip(want.data()) {
+            let d = (a - b).abs();
+            // `max` drops a NaN, so a non-finite difference has to be kept by hand.
+            worst = if d.is_nan() { d } else { worst.max(d) };
+            sum += d as f64;
+        }
         let relative = worst / scale;
         if relative.is_nan() || relative >= tol {
             return Err(format!(
@@ -259,14 +352,21 @@ fn check_parity(
                  scale {scale:e})"
             ));
         }
-        errors.push(relative);
+        errors.push(Deviation {
+            name,
+            shape: want.shape().to_vec(),
+            max_abs: worst,
+            mean_abs: (sum / want.data().len().max(1) as f64) as f32,
+            scale,
+        });
     }
     Ok(errors)
 }
 
-/// Numerical parity against timm. Needs the files written by `tools/export_timm.py`
-/// (`MOCAP_GOLDEN_DIR`, default `target/golden`); skipped when they are absent, because there
-/// is no PyTorch environment here and the network is blocked.
+/// Numerical parity against timm on the pair in `MOCAP_GOLDEN_DIR` (default `target/golden`):
+/// the released pretrained weights, unless the exporter was told otherwise — the provenance
+/// line printed says which. Those files are too large to commit, so this skips when they are
+/// absent and says how to produce them; the committed random-init pair below always runs.
 #[test]
 fn matches_timm_golden_activations() {
     let _g = serial();
@@ -274,12 +374,42 @@ fn matches_timm_golden_activations() {
     let (weights, golden) = match load_golden_pair(&dir, &name) {
         Ok(pair) => pair,
         Err(why) => {
-            eprintln!("skipping: no golden files in {} ({why})", dir.display());
+            eprintln!(
+                "skipping: no golden files in {} ({why}). Produce them with:\n    \
+                 {EXPORT_PRETRAINED}",
+                dir.display()
+            );
             return;
         }
     };
-    let errors = check_parity(&config_for(&name), &weights, &golden, 1e-3).expect("parity");
-    eprintln!("{name}: relative errors {errors:?}");
+    eprintln!("{name}: {}", provenance(&dir, &name));
+    let deviations =
+        check_parity(&config_for(&name), &weights, &golden, PRETRAINED_TOLERANCE).expect("parity");
+    for d in &deviations {
+        eprintln!("{name}: {d}");
+    }
+}
+
+/// Numerical parity against timm on the committed pair: a small randomly initialised
+/// ConvNeXt-V2, exported by PyTorch. Not skippable — the files are in the repository — and not
+/// a statement about the pretrained weights, which the test above makes.
+#[test]
+fn matches_timm_on_the_committed_random_init_goldens() {
+    let _g = serial();
+    let (dir, name) = (assets(), "convnextv2_tiny");
+    let (weights, golden) = load_golden_pair(&dir, name).expect("the committed golden pair");
+    let record = provenance(&dir, name);
+    assert!(
+        record.contains("\"weights\":\"random-init\"") && record.contains("\"torch\":"),
+        "the committed pair must say PyTorch wrote it from random weights: {record}"
+    );
+    eprintln!("{name}: {record}");
+    let deviations =
+        check_parity(&config_for(name), &weights, &golden, COMMITTED_TOLERANCE).expect("parity");
+    assert_eq!(deviations.len(), 3, "three stage outputs are compared");
+    for d in &deviations {
+        eprintln!("{name}: {d}");
+    }
 }
 
 /// Writes a self-consistent golden pair: the fake timm weights, and the activations this port
@@ -336,7 +466,10 @@ fn the_parity_harness_runs_end_to_end_on_synthetic_golden_files() {
     // the loader, the file and tensor names, the shape checks and the comparison all work.
     let errors = check_parity(&cfg, &weights, &golden, 1e-9).expect("self parity");
     assert_eq!(errors.len(), 3, "three stage outputs are compared");
-    assert!(errors.iter().all(|e| *e == 0.0), "{errors:?}");
+    assert!(
+        errors.iter().all(|e| e.max_abs == 0.0 && e.mean_abs == 0.0),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -415,6 +548,11 @@ fn the_harness_reads_the_file_and_tensor_names_the_exporter_writes() {
         "\"input\"",
         "f\"feature.{i}\"",
         "--random-init",
+        "--dims",
+        "--depths",
+        "\"weights\": \"random-init\" if args.random_init else \"pretrained\"",
+        "\"torch\": torch.__version__",
+        "\"timm\": timm.__version__",
     ] {
         assert!(
             text.contains(needle),
@@ -426,6 +564,7 @@ fn the_harness_reads_the_file_and_tensor_names_the_exporter_writes() {
     // anything else falls back to atto rather than silently using the wrong widths.
     assert_eq!(config_for("convnextv2_atto"), ConvNextConfig::atto());
     assert_eq!(config_for("convnextv2_femto"), ConvNextConfig::femto());
+    assert_eq!(config_for("convnextv2_tiny"), committed());
     assert_ne!(ConvNextConfig::atto(), ConvNextConfig::femto());
     assert_eq!(config_for("anything unknown"), ConvNextConfig::atto());
 }
@@ -443,7 +582,10 @@ fn frozen_pretrained_backbone_trains_the_head() {
     let _g = serial();
     let dir = golden_dir();
     let Ok(w) = std::fs::read(dir.join("convnextv2_atto.safetensors")) else {
-        eprintln!("skipping: no golden files in {}", dir.display());
+        eprintln!(
+            "skipping: no golden files in {}. Produce them with:\n    {EXPORT_PRETRAINED}",
+            dir.display()
+        );
         return;
     };
     let size = 224;
@@ -492,12 +634,17 @@ fn frozen_pretrained_backbone_trains_the_head() {
     let mut t = BurnTrainer::new(cfg, Device::flex()).unwrap();
     let first = t.train_step(&batch, 0.02).unwrap().unwrap();
     let mut last = first;
-    for _ in 0..150 {
+    // The step count is measured, not guessed. This test could not run until the pretrained
+    // weights could be exported, and its first run failed the bar it was written with: 150
+    // steps and IoU 0.4, against 0.397 measured. The head was learning, on a plateau: IoU is
+    // 0.26 after 50 steps, 0.37 after 100, 0.40 after 150, 0.46 after 200, 0.79 after 250 and
+    // 0.94 after 300 (seed 0, `flex`).
+    for _ in 0..250 {
         last = t.train_step(&batch, 0.02).unwrap().unwrap();
     }
     eprintln!(
         "frozen head-only: iou {} -> {}, loss {} -> {}",
         first.iou, last.iou, first.loss, last.loss
     );
-    assert!(last.iou > 0.4, "iou {} -> {}", first.iou, last.iou);
+    assert!(last.iou > 0.5, "iou {} -> {}", first.iou, last.iou);
 }
