@@ -172,8 +172,12 @@ impl DeviceFacts {
 }
 
 /// Runs the check. Never panics: a panic anywhere in the backend becomes part of an outcome.
+///
+/// Probed once per process and remembered: the runtime registers once, so a second probe would
+/// be asking a different question from the first.
 pub fn check() -> Outcome {
-    probe()
+    static OUTCOME: std::sync::OnceLock<Outcome> = std::sync::OnceLock::new();
+    OUTCOME.get_or_init(probe).clone()
 }
 
 #[cfg(not(feature = "wgpu"))]
@@ -196,6 +200,29 @@ fn probe() -> Outcome {
     let init = caught(|| Device::wgpu_options().init_with_setup());
     let (device, setup) = match init {
         Ok(Ok(pair)) => pair,
+        // The runtime registers once per process, so a process that has already used a `wgpu`
+        // device — a second check, or a test that ran on the default device first — is refused
+        // here. That is a device that exists, not a platform without one: run the smoke
+        // operation on it. The adapter's facts belong to whoever initialised it.
+        Ok(Err(error)) if error.to_string().contains(ALREADY_INITIALISED) => {
+            let device = crate::backend::device(crate::backend::DeviceKind::Gpu);
+            let facts = DeviceFacts {
+                adapter: "not read: the wgpu runtime was already initialised in this process"
+                    .into(),
+                backend: backends,
+                device_type: "not read".into(),
+                driver: "not read".into(),
+                limits: Vec::new(),
+            };
+            return match caught(|| smoke_op(&device)) {
+                Ok(Ok(())) => Outcome::Constructed(facts),
+                Ok(Err(failure)) => Outcome::Failing { facts, failure },
+                Err(panic) => Outcome::Failing {
+                    facts,
+                    failure: format!("the operation panicked: {panic}"),
+                },
+            };
+        }
         Ok(Err(error)) => {
             return Outcome::NoDevice {
                 backends,
@@ -245,6 +272,11 @@ fn probe() -> Outcome {
         },
     }
 }
+
+/// What CubeCL's error says when the process already holds a `wgpu` runtime (cubecl 0.11.3's
+/// `ServiceCreationError`). Matched as text because the error type carries nothing else.
+#[cfg(feature = "wgpu")]
+const ALREADY_INITIALISED: &str = "already initialized";
 
 /// The smoke operation: a tensor round trip through [`crate::convert`] and one multiply-add.
 ///
@@ -317,6 +349,23 @@ mod tests {
             "a wgpu device constructed but failed the smoke operation:\n{}",
             outcome.report()
         );
+    }
+
+    /// The runtime registers once per process, and the suite's other tests run on the default
+    /// device, so the check is usually not the first to touch it. Found on the first machine
+    /// with a GPU: the check then reported "no device" beside tests that were using one.
+    #[test]
+    fn a_check_after_the_runtime_is_up_reaches_the_same_outcome() {
+        let first = check();
+        let second = check();
+        assert_eq!(
+            first.skip_reason().is_some(),
+            second.skip_reason().is_some(),
+            "first:\n{}\nsecond:\n{}",
+            first.report(),
+            second.report()
+        );
+        assert_eq!(first.is_failing(), second.is_failing());
     }
 
     /// Without the `wgpu` feature the answer is the build's, not the machine's, and must not be
