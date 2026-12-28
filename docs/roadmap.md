@@ -31,20 +31,21 @@ A large amount of work has landed, and almost none of it is *validated*. The sec
 say per milestone which exit criteria are met and which are not, and why. Per-component test
 counts and blockers are in [status](status.md).
 
-Two things account for nearly every unmet criterion: a blocker, and a GPU nothing has been
-measured on. A third, **no dynamics solver**, was
+One blocker accounts for nearly every unmet criterion: there is no data. A third, **no dynamics solver**, was
 cleared by `PHY-4`: the Rapier backend landed behind the non-default `rapier` feature, with
 articulated-body inertia and a constraint solve. The metrics have since been re-measured against
 it, and the first thing a solver found was that **the foot had no heel** (D13): no collision shape
 where the rig's heel marker is, so a heel the retargeter had planted could not be realised.
 `PHY-11` fixed it, and [DEC-41](adr/dec-41-physics-refines-motion.md) records what the finding
-was *not* — this simulation refines a reference and never balances from nothing. `PHY-9`'s second half (a policy reporting a `Measured` fall rate from a solver)
-is open. The two that remain are **no datasets** (pending in S3; `mocap-data` has an
-`S3Store` whose transport and request signing are unimplemented seams, `DATA-6`), and **a GPU
-with no figure measured on it**: since 2026-12-28 the flake's dev shell (`nix develop`) supplies the
-Vulkan loader that was missing, and `NN-2`'s smoke check opens the AMD Radeon RX 9070 over Vulkan.
-That proves one multiply-add and none of the figures this roadmap asks for, so the GPU-gated
-criteria below are unrun rather than unrunnable.
+was *not* — this simulation refines a reference and never balances from nothing. `PHY-9` has since closed: a fall rate comes back `Measured` from the solver, and a policy has been
+trained on it — one that does not yet beat the oracle it starts from (`RL-11`). What remains is
+**no datasets** (pending in S3; `mocap-data`'s `S3Store` now has a transport and a request signer,
+tested against a local server and never run against a service, `DATA-6`). The second was
+"no usable GPU", quoted here as what it was: since 2026-12-28 the flake's dev shell (`nix develop`) supplies
+the Vulkan loader that was missing, and the GPU track's first measurements have been made on the
+AMD Radeon RX 9070 — cross-backend agreement, throughput, VRAM and the op spike (`BURN-6`). They
+are figures about one loaded machine that is not a reference machine
+([DEC-11](adr/dec-11-reference-machine.md)), and the M1 gate they feed has no verdict.
 
 ### M0 — done
 Workspace, `legacy/`, crate skeletons, config system, and CI running fmt, clippy, tests,
@@ -66,13 +67,15 @@ default, and with it a from-scratch backbone overfits four synthetic rectangles 
 localisation**, not localisation as such.
 
 Exit criteria not met, and why:
-- *Forward-pass parity vs PyTorch on golden tensors* — the harness exists
-  (`mocap-burn/tests/convnext.rs`) and skips: no PyTorch environment and no network to fetch
-  weights. It runs end to end against synthetic goldens it writes itself, which is
-  self-consistent, not authoritative.
+- *Forward-pass parity vs PyTorch on golden tensors* — **met on 2026-12-28** (`BURN-3`), and so
+  listed here only until this section is next rewritten: ConvNeXtV2-atto on its released weights
+  agrees with timm to 3e-6 relative, and the Yolo backbone, the pyramid head and `Detection`
+  agree with the legacy modules to 4e-7 on random-init weights. The pretrained pair is too large
+  to commit, so that comparison skips in CI and is a measurement on one machine.
 - *Comparable val IoU* — no dataset.
-- *Perf gate vs the PyTorch baseline* — not run. A device opens since 2026-12-28 (above) and
-  nothing has been measured on it. The throughput gate, the cross-backend numeric
+- *Perf gate vs the PyTorch baseline* — **measured, and without a verdict.** Training throughput
+  on `wgpu` is about ten times `flex` on the one card it was run on (`BURN-6`), but no PyTorch
+  baseline has been measured and no factor agreed, and a gate needs both. The throughput gate, the cross-backend numeric
   agreement test, the VRAM footprint report and the deformable-attention op spike have no
   CPU-only stand-in.
 
@@ -121,12 +124,12 @@ What landed, none of it validated:
   bitwise over every subset of the stack and no `s == 0` bypass anywhere.
 
 Exit criteria not met:
-- *Policy tracks walk/run clips with low fall rate* — there is no trained policy (no corpus,
-  no GPU run) and **no policy can fall on `KinematicBackend`** at all, so `fall_rate` is
-  structurally unreachable until a real solver lands. The loop demonstrably learns on
-  procedural clips; that is a statement about wiring, not about motion.
-- *Deterministic eval* — met for the kinematic backend (bit-identical repeat runs), but it is
-  determinism of a stand-in, not of physics.
+- *Policy tracks walk/run clips with low fall rate* — not met, though it is now measurable. A
+  residual PPO policy trained on Rapier on the procedural `walk` reads a `Measured` fall rate of
+  0 and tracks at 0.0200 rad, **worse than the 0.0175 rad of the oracle it starts from**
+  (`RL-11`): one seed, one clip, no corpus. That is a statement about wiring, not about motion.
+- *Deterministic eval* — met for the kinematic backend (bit-identical repeat runs), which is
+  determinism of a stand-in; repeat runs on the solver have not been compared.
 - *End-to-end camera video → Blender animation* — there is no extraction model, so the chain
   has never been run from a camera. The `s = 0` path is complete and tested through the
   daemon's style and retarget stages.
@@ -193,8 +196,8 @@ Rapier-based pipeline working end to end, which it cannot yet be.
 | GPU articulated-body simulator effort | Schedule | Gated after a working pipeline; Rapier remains the reference |
 | Style generalisation and data scarcity | Weak stylisation | Procedural baseline first; keep `s = 0` guarantee |
 | Licences (AGPL snippets, research-only datasets/mocap) | Legal | Audit in M0/M1, record in 09 |
-| **No policy has been trained on the solver** (`PHY-9`) | Re-measuring the metrics against `RapierBackend` found D13 — the foot had no heel, fixed by `PHY-11` — and showed that every balance, falling and contact figure that rested on `KinematicBackend` rested on **D9**. Nothing yet shows a refiner holding a reference on the solver | The pose-space and contact figures are pinned by `mocap-physics`' tests so the artefact cannot come back; the first policy trained on the solver is `RL-11`, and [DEC-41](adr/dec-41-physics-refines-motion.md) bounds what it is asked for: tracking a reference, not balancing without one |
-| **No reference machine and no GPU figure** | A device opens since 2026-12-28 (`nix develop`, `NN-2`), but no probe reads it and no machine is named, so the 20 % budget has not been measured, so Live is permanently *undecided* rather than passing | `mocap bench` reports unmeasured figures as unmeasured, and the verdict is *undecided* rather than absent. Confirming a machine is **no longer the mitigation**: [DEC-11](adr/dec-11-reference-machine.md) ruled that none is named, so the risk is accepted and bounded by never quoting a Live figure as a verdict |
+| **No policy trained on the solver beats its oracle** (`RL-11`) | Re-measuring the metrics against `RapierBackend` found D13 — the foot had no heel, fixed by `PHY-11` — and showed that every balance, falling and contact figure that rested on `KinematicBackend` rested on **D9**. A policy has now been trained there and holds the reference no better than the oracle action alone — one seed, one procedural clip | The pose-space and contact figures are pinned by `mocap-physics`' tests so the artefact cannot come back; what `RL-11` still files is several seeds and clips, and [DEC-41](adr/dec-41-physics-refines-motion.md) bounds what it is asked for: tracking a reference, not balancing without one |
+| **No reference machine and no GPU figure** | A device opens since 2026-12-28 and a probe reads it (`CLI-2`), but the pipeline has no GPU stage to measure and no machine is named, so the 20 % budget has not been measured, so Live is permanently *undecided* rather than passing | `mocap bench` reports unmeasured figures as unmeasured, and the verdict is *undecided* rather than absent. Confirming a machine is **no longer the mitigation**: [DEC-11](adr/dec-11-reference-machine.md) ruled that none is named, so the risk is accepted and bounded by never quoting a Live figure as a verdict |
 | **Implemented-but-unvalidated code accumulating upstream of real data** | The first real dataset or solver may invalidate assumptions in several crates at once | Keep every spec's claim scoped to what was actually measured; prefer fixtures that record a defect over tests that assume correctness |
 
 ## Open questions

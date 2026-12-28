@@ -1,6 +1,6 @@
 # mocap-physics
 
-Status: implemented, unvalidated (no dynamics solver) · Owner: freya · Last revised: 2026-12-15
+Status: implemented, unvalidated (no dynamics solver) · Owner: freya · Last revised: 2026-12-28
 
 ## Physical Body
 The Physical Body **is the Canonical Rig** ([mocap-rig](../mocap-rig/SPEC.md)) plus physical properties (mass, inertia, collision shapes, actuators), so its bones and joints map one-to-one onto Canonical Motion and no mapping step sits between the IK-replicated target and the policy. The face is excluded. The rig's system bones are not simulated: `com` is read from the body state, and `root` follows the pelvis ground projection.
@@ -672,7 +672,6 @@ criterion is asserted by a test, not when the code exists.
 | Id | What is missing | Acceptance criterion | Depends on | Phase |
 | --- | --- | --- | --- | --- |
 | `PHY-10` | **The de Leva female column `PHY-5` measured against has not been checked against the paper.** Every figure in *Scaling the male table is the answer* is correct arithmetic over a table quoted from recollection, not from de Leva (1996) Table 4. Three in-repo checks stand in for the paper — the male column of the same source reproduces `data/body.toml` exactly (~40 figures), `Subject::default` is that table's male sample mean, and the female fractions sum to 1 within 9e-5 — which support the layout and column order, not the values. The trunk rows are the least certain and they carry the largest per-segment figures (pelvis +71.8 %, spine +41.7 %). | The female rows in `body`'s `de_leva_female` fixture are checked against the paper, and `PHY-5`'s recorded figures either reproduce or are corrected in place. The decision itself is unlikely to move: the whole-body figures are insensitive to the uncertain rows, so this verifies a cost, not an answer. | the paper | P4 |
-| `PHY-9` | **A backend now answers that a fall is reachable, and no policy has yet been trained on it.** The first half of this item landed with `PHY-4`: `RapierBackend` answers `FallReachability::Reachable`, asserted by `this_backend_declares_that_a_fall_is_reachable_in_it`, so `a_backend_that_cannot_fall_reports_no_fall_rate_rather_than_a_zero` is already a statement about `KinematicBackend` alone rather than about this workspace. What is missing is the other half: `Evaluation::fall_rate` has still never come back `Measured` from a solver, because no policy has been run on this backend — the `Reachable` arm is exercised only by `mocap-rl`'s kinematic replay, where the state *is* the clip. Recorded in `mocap-rl` as `RL-11`. | A saturated policy on `RapierBackend` reports a `Measured` fall rate. | a trained policy (`RL-11`) | P4 |
 | `PHY-6` | **Collision shapes fitted to the character mesh** rather than to bone length, which bears directly on D2 and would supersede the foot and toe extents `PHY-1` fitted by hand. | Deferred until the retargeter has meshes to fit against; the bone-length derivation stays the default and its error against a fitted shape is measured once there is one. | corpus / meshes | P4 |
 
 ## Open questions

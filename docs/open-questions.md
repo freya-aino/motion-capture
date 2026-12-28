@@ -44,7 +44,7 @@ be.
 
 ## ML / extraction
 - Live backbone bake-off result (DINOv3 ViT-S/16 vs DINOv3 ConvNeXt vs DINOv2 vs controls); wgpu attention efficiency; licences of DINOv3, Sapiens, ViTPose and SMPL-X. (mocap-vision)
-- Can Burn wgpu cover needed ops (deformable attention etc.) at acceptable speed? (mocap-burn/data/train, roadmap) — **answerable since 2026-12-28, and not yet answered**: inside the flake's dev shell (`nix develop`) `NN-2`'s smoke check opens the AMD Radeon RX 9070 over Vulkan (radv), so the op spike and the throughput gate can be run, and neither has been. This entry used to say `wgpu` could not be instantiated here at all; [retracted](retracted.md) records what replaced that.
+- Can Burn wgpu cover needed ops (deformable attention etc.) at acceptable speed? (mocap-burn/data/train, roadmap) — **answered on 2026-12-28 for inference, and not for training** (`BURN-6`): on the AMD Radeon RX 9070, deformable sampling runs on Burn's own `grid_sample` kernel at about a fifth of the cost of dense attention, so no custom kernel is needed to run it. Training through it is slower than the dense attention it would replace, because `burn-autodiff` 0.22.1 has no backward for that op. Nothing here trains through it yet, so the custom kernel is unwritten. This entry used to say `wgpu` could not be instantiated here at all; [retracted](retracted.md) records what replaced that.
 - Whether the legacy recipe localised only because of its pretrained backbone and lr 0.1. (mocap-burn)
 
 ## Rig / retargeting
@@ -88,7 +88,7 @@ Moved here rather than deleted, because other specs refer to them.
   visibility change — the envelope already expressed all of it. Residual, which is not the
   defect: a Live artefact is now *produced and valid* but has still **never been executed**
   outside this workspace's CPU backend, and the int8 artefact the exporter writes is weight-only
-  (the calibration pass `BURN-1` asked for exists; wiring it into `mocap export` is `BURN-8`). ([mocap-cli](../crates/mocap-cli/SPEC.md), [mocap-burn](../crates/mocap-burn/SPEC.md))
+  (the calibration pass `BURN-1` asked for exists; `CLI-9` wired it into `mocap export` and `BURN-8` made the envelope record it). ([mocap-cli](../crates/mocap-cli/SPEC.md), [mocap-burn](../crates/mocap-burn/SPEC.md))
 - **D7 — the exported `.glb` declared an unreferenced skin** — **fixed** (`IO-2`) by binding it,
   and the defect's framing was wrong in an important way: the skin was **not dead weight**. Deleting
   it was measured, by hand, in Blender 5.2.2 — without a skin there is no armature to build, so the
