@@ -134,14 +134,17 @@ pub fn frame_time_window_duration(rate_hz: f32) -> Duration {
 /// there is no reading a caller can mistake for a measured zero.
 ///
 /// **A real probe is one implementation of this.** It replaces [`NoGpu`] at the one place the
-/// daemon builds a probe (`DaemonConfig::gpu`) and nothing else changes. The utilisation and the
-/// per-process VRAM need a vendor or platform API (NVML, sysfs, Metal), none of which is in this
-/// workspace; the *total* cannot come from `mocap-nn`'s `smoke::DeviceFacts` either, whose limits
-/// are the adapter's advertised maxima — `max_buffer_size` is not a device's memory — and which
-/// says so itself. Until such an API is wired, a probe must report `None` rather than the closest
-/// number to hand.
+/// daemon builds a probe (`DaemonConfig::gpu`) and nothing else changes.
+/// [`LinuxGpu`](crate::gpu::LinuxGpu) is the one that exists: this process's share from its own
+/// DRM clients in `/proc/self/fdinfo`, the device's total from sysfs. The utilisation and the
+/// used VRAM are **this process's**, which is what the caps are on — a whole-device figure
+/// (sysfs `gpu_busy_percent`, `mem_info_vram_used`) includes every other program on the card, and
+/// a probe that has only that must answer `None` here rather than offer it. The *total* cannot
+/// come from `mocap-nn`'s `smoke::DeviceFacts`, whose limits are the adapter's advertised maxima
+/// — `max_buffer_size` is not a device's memory — and which says so itself. Where no API answers,
+/// a probe must report `None` rather than the closest number to hand.
 pub trait GpuProbe: Send {
-    /// GPU utilisation in `[0, 1]`, if measurable.
+    /// GPU utilisation by this process in `[0, 1]`, if measurable.
     fn utilisation(&mut self) -> Option<f32>;
     /// VRAM used by this process in bytes, if measurable.
     fn vram_used(&mut self) -> Option<u64>;

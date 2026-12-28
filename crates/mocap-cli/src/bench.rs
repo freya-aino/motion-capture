@@ -18,14 +18,26 @@
 //!   [`mocap_daemon::governor::CpuProbe`]. The daemon runs *in this process* for a benchmark
 //!   precisely so that this number means something.
 //!
-//! # What is not measured here, and why
-//! GPU utilisation and VRAM come from a [`mocap_daemon::governor::GpuProbe`], which the default
-//! CPU pipeline does not provide; and on a machine with no Vulkan ICD the wgpu backend cannot be
-//! instantiated at all, so there is nothing to probe. Those figures are therefore reported as
-//! **not measured**, never as zero, and a Live verdict that needs them says it could not be
-//! decided here. That is what "GPU parts run on a labelled runner" means in practice: the numbers
-//! have to come from a machine that is labelled as the reference one, and
-//! [docs/modes.md](../../../docs/modes.md) lists confirming that machine as an open question.
+//! # The GPU figures, and what each one is a measurement of
+//! The probe is real since `CLI-2`: [`mocap_daemon::gpu::LinuxGpu`], behind the daemon's
+//! [`mocap_daemon::governor::GpuProbe`] seam. It reads two different things and the report keeps
+//! them on different lines.
+//! * **`gpu` and `vram`** are *this process's share* — the engine time and resident VRAM of the
+//!   DRM clients this process holds, from `/proc/self/fdinfo`. These are what the caps are held
+//!   against. The daemon's reference pipeline is CPU-side and holds no DRM client, so on that
+//!   pipeline they are **not measured**, never zero: there is no GPU stage whose cost could be
+//!   read, and a zero would read as a satisfied cap.
+//! * **`device`** is the *whole card, every process on it* — sysfs `gpu_busy_percent`,
+//!   `mem_info_vram_used` and `mem_info_vram_total`. It is measured on any machine whose driver
+//!   publishes those counters, and it is context: the compositor and everything else on the card
+//!   are in it, so it is never held against a cap and never enters the verdict.
+//!
+//! # What this is not
+//! Not a Live verdict. [DEC-11](../../../docs/adr/dec-11-reference-machine.md) rules that no
+//! reference machine is named and that a Live verdict stays *undecided* until one is, so every
+//! figure here is a reading of the machine the command ran on and the report says so on its own
+//! line. "GPU parts run on a labelled runner" ([docs/modes.md](../../../docs/modes.md)) still
+//! stands: a real probe makes the figures measurable, not the machine a reference.
 
 use crate::session::{Attached, settle, wait_for};
 use mocap_core::mode::{LiveBudget, Mode};
@@ -33,8 +45,10 @@ use mocap_core::protocol::{
     Command, Event, GovernorStatus, Reply, SessionOptions, SessionState, SourceSpec, StreamKind,
 };
 use mocap_daemon::governor::CpuProbe;
+use mocap_daemon::gpu::LinuxGpu;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -89,6 +103,27 @@ pub fn percentiles(samples: &[f64]) -> Option<Percentiles> {
     })
 }
 
+/// The card the GPU probe read, **as a whole: every process on it**.
+///
+/// Context beside the figures the caps are held against, and never one of them. Nothing in
+/// [`verdict`] reads this, which is the point: a whole-device figure cannot be attributed to the
+/// pipeline under test, so it can neither break a cap nor satisfy one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceContext {
+    /// Which card, and why that one ([`LinuxGpu::describe`]).
+    pub card: String,
+    /// `gpu_busy_percent` as a fraction, read every [`DEVICE_SAMPLE_EVERY`] during the run.
+    pub busy: Vec<f32>,
+    /// VRAM in use on the device at the end of the run, by every process.
+    pub vram_used: Option<u64>,
+    pub vram_total: Option<u64>,
+    /// Why this process's own share was not measured, when it was not.
+    pub no_process_share: Option<&'static str>,
+}
+
+/// How often the whole-device busy figure is read during a run.
+const DEVICE_SAMPLE_EVERY: Duration = Duration::from_millis(250);
+
 /// Everything one benchmark run observed. Separated from [`Report`] so that the report, the
 /// verdict and the printing are pure functions of injected numbers: a test that asserted on a
 /// duration this machine produced would be a test of the machine's load.
@@ -104,9 +139,14 @@ pub struct Samples {
     pub dropped: u64,
     /// This process's CPU use as a fraction of all cores.
     pub cpu_util: Option<f32>,
+    /// **This process's** GPU utilisation, which is what the cap is on. Not the device's.
     pub gpu_util: Option<f32>,
+    /// **This process's** VRAM.
     pub vram_used: Option<u64>,
+    /// The device's total VRAM, the cap's denominator.
     pub vram_total: Option<u64>,
+    /// The whole device, every process on it, when a card was found. Never a cap input.
+    pub device: Option<DeviceContext>,
     /// Whether the source was paced by the Take's timestamps.
     pub paced: bool,
     /// The reference Take's own duration, which fixes the default camera rate.
@@ -133,7 +173,8 @@ impl Verdict {
 
     fn line(&self) -> String {
         if self.passes() {
-            return "within budget".into();
+            // "On this machine", because there is no other machine it could be about (DEC-11).
+            return "within budget on this machine".into();
         }
         let mut parts = vec![];
         if !self.over.is_empty() {
@@ -288,22 +329,8 @@ impl Report {
             Some(c) => println!("cpu     {:.1}% of all cores", 100.0 * c),
             None => println!("cpu     not measured (no /proc on this platform)"),
         }
-        match s.gpu_util {
-            Some(g) => println!("gpu     {:.1}%", 100.0 * g),
-            None => println!("gpu     not measured: no GPU probe attached to this pipeline"),
-        }
-        match (s.vram_used, s.vram_total) {
-            (Some(used), Some(total)) => println!(
-                "vram    {:.0} MiB of {:.0} MiB ({:.1}%)",
-                used as f64 / 1048576.0,
-                total as f64 / 1048576.0,
-                100.0 * used as f64 / total.max(1) as f64
-            ),
-            (Some(used), None) => println!(
-                "vram    {:.0} MiB, device total unknown",
-                used as f64 / 1048576.0
-            ),
-            _ => println!("vram    not measured: no GPU probe attached to this pipeline"),
+        for line in gpu_lines(s) {
+            println!("{line}");
         }
         if let Some(g) = &s.governor {
             println!(
@@ -315,10 +342,87 @@ impl Report {
             );
         }
         match &self.verdict {
-            Some(v) => println!("verdict {}", v.line()),
+            Some(v) => {
+                println!("verdict {}", v.line());
+                println!("scope   {SCOPE}");
+            }
             None => println!("verdict none: only Live has a resource budget"),
         }
     }
+}
+
+/// What a budget verdict printed here is about, said on every Live report.
+///
+/// [DEC-11](../../../docs/adr/dec-11-reference-machine.md): no reference machine is named, and
+/// nothing may quote a Live figure as a verdict until one is. A real GPU probe changes which
+/// figures are measured; it does not change which machine they were measured on.
+const SCOPE: &str = "this run on this machine, and not a Live verdict: no reference machine is \
+                     named (DEC-11), so the Live verdict stays undecided whatever was measured \
+                     here";
+
+/// The `gpu`, `vram` and `device` lines.
+///
+/// `gpu` and `vram` are this process's share and say so; `device` is every process on the card
+/// and says that. They are separate lines so that neither can be read as the other.
+fn gpu_lines(s: &Samples) -> Vec<String> {
+    const MIB: f64 = 1048576.0;
+    // Why the process's share is missing: the probe's own reason when there is one.
+    let why = s
+        .device
+        .as_ref()
+        .and_then(|d| d.no_process_share)
+        .unwrap_or("no GPU probe attached to this pipeline");
+    let mut lines = vec![];
+    lines.push(match s.gpu_util {
+        Some(g) => format!(
+            "gpu     {:.1}% (this process's DRM clients, busiest engine)",
+            100.0 * g
+        ),
+        None => format!("gpu     not measured as this process's share: {why}"),
+    });
+    lines.push(match (s.vram_used, s.vram_total) {
+        (Some(used), Some(total)) => format!(
+            "vram    {:.0} MiB of the device's {:.0} MiB ({:.1}%) (resident for this process's \
+             DRM clients)",
+            used as f64 / MIB,
+            total as f64 / MIB,
+            100.0 * used as f64 / total.max(1) as f64
+        ),
+        (Some(used), None) => format!(
+            "vram    {:.0} MiB (resident for this process's DRM clients), device total unknown",
+            used as f64 / MIB
+        ),
+        (None, _) => format!("vram    not measured as this process's share: {why}"),
+    });
+    let Some(d) = &s.device else {
+        return lines;
+    };
+    lines.push(format!("device  {}", d.card));
+    let busy = match d.busy.as_slice() {
+        [] => "busy not measured".to_string(),
+        b => format!(
+            "busy mean {:.1}%, max {:.1}% over {} reading(s)",
+            100.0 * b.iter().sum::<f32>() / b.len() as f32,
+            100.0 * b.iter().copied().fold(0.0, f32::max),
+            b.len()
+        ),
+    };
+    let vram = match (d.vram_used, d.vram_total) {
+        (Some(used), Some(total)) => format!(
+            "vram {:.0} MiB of {:.0} MiB ({:.1}%)",
+            used as f64 / MIB,
+            total as f64 / MIB,
+            100.0 * used as f64 / total.max(1) as f64
+        ),
+        (Some(used), None) => format!("vram {:.0} MiB, total not measured", used as f64 / MIB),
+        (None, Some(total)) => format!("vram used not measured, of {:.0} MiB", total as f64 / MIB),
+        (None, None) => "vram not measured".to_string(),
+    };
+    lines.push(format!(
+        "device  {busy}; {vram} — the whole card, every process on it: not this benchmark's \
+         cost and not held against a cap"
+    ));
+    lines
 }
 
 fn print_percentiles(what: &str, p: Option<Percentiles>) {
@@ -435,9 +539,17 @@ pub fn run(opts: &BenchOptions) -> Fallible<Report> {
     let budget = LiveBudget::default();
     // The daemon runs in this process so that the CPU figure measures the pipeline rather than
     // some other process's share of the machine.
-    let mut a = Attached::in_process_with("mocap bench", |c| c.budget = budget)?;
+    let mut a = Attached::in_process_with("mocap bench", |c| {
+        c.budget = budget;
+        // The real probe, at the one place the daemon takes one: the session's governor reads
+        // through it, and so does this benchmark.
+        c.gpu = Arc::new(|| Box::new(LinuxGpu::discover()));
+    })?;
     let probe = a.owned_gpu_probe();
-    let result = measure(&mut a, opts, paced(opts), probe);
+    // The same card again, held concretely: the whole-device figures are not on the seam,
+    // because nothing may decide on them.
+    let device = LinuxGpu::discover();
+    let result = measure(&mut a, opts, paced(opts), probe, &device);
     a.close();
     let samples = result?;
     let rate = match opts.rate {
@@ -473,6 +585,7 @@ fn measure(
     opts: &BenchOptions,
     paced: bool,
     mut gpu: Box<dyn mocap_daemon::governor::GpuProbe>,
+    device: &LinuxGpu,
 ) -> Fallible<Samples> {
     let c = &mut a.client;
     let path = opts.take.display().to_string();
@@ -508,11 +621,20 @@ fn measure(
     let mut cpu = CpuProbe::default();
     // The first sample only establishes the baseline; the second covers the run.
     cpu.sample();
+    // Likewise the GPU share, which is engine time between two readings.
+    gpu.utilisation();
+    let mut busy = vec![];
+    let mut busy_read = Instant::now();
+    busy.extend(device.device_load().busy);
     let started = Instant::now();
     let mut previous: Option<Instant> = None;
     let mut seen = 0usize;
     c.request(Command::StartCapture { session })?;
     wait_for(c, |e| {
+        if busy_read.elapsed() >= DEVICE_SAMPLE_EVERY {
+            busy_read = Instant::now();
+            busy.extend(device.device_load().busy);
+        }
         match e {
             Event::Pose { .. } => {
                 let now = Instant::now();
@@ -546,6 +668,17 @@ fn measure(
     samples.gpu_util = gpu.utilisation();
     samples.vram_used = gpu.vram_used();
     samples.vram_total = gpu.vram_total();
+    samples.device = device.card().map(|_| {
+        let load = device.device_load();
+        busy.extend(load.busy);
+        DeviceContext {
+            card: device.describe(),
+            busy,
+            vram_used: load.vram_used,
+            vram_total: load.vram_total,
+            no_process_share: device.why_no_process_share(),
+        }
+    });
     samples.frames_in = info.frames_in;
     samples.frames_out = info.frames_out;
     samples.dropped = info.dropped;
@@ -623,6 +756,7 @@ mod tests {
             gpu_util: Some(0.05),
             vram_used: Some(1024),
             vram_total: Some(1024 * 1024),
+            device: None,
             paced: false,
             governor: None,
             take_duration_s: 2.0,
@@ -674,7 +808,7 @@ mod tests {
             .expect("live verdict");
         assert_eq!(v, Verdict::default(), "nothing over, nothing unmeasured");
         assert!(v.passes());
-        assert_eq!(v.line(), "within budget");
+        assert_eq!(v.line(), "within budget on this machine");
     }
 
     #[test]
@@ -846,8 +980,11 @@ mod tests {
         let p = r.frame_time.expect("30 frames produce intervals");
         assert!(p.p50 <= p.p99);
         assert!(p.count > 0 && p.count < 30, "warmup was skipped: {p:?}");
-        assert!(r.samples.gpu_util.is_none(), "no GPU probe is attached");
-        assert!(r.samples.vram_used.is_none(), "no GPU probe is attached");
+        assert!(
+            r.samples.gpu_util.is_none() && r.samples.vram_used.is_none(),
+            "the reference pipeline holds no DRM client, so it has no share to read: {:?}",
+            r.samples
+        );
         assert!(r.verdict.is_none(), "transfer has no budget");
         r.print();
     }
@@ -881,6 +1018,164 @@ mod tests {
         );
         assert!(!v.passes(), "an undecided benchmark is not a pass");
         r.print();
+    }
+
+    /// A card that is busy and full with other programs' work, and a pipeline with no share of
+    /// its own to read.
+    fn busy_card() -> DeviceContext {
+        DeviceContext {
+            card: "card1 0000:03:00.0 [1002:7550] amdgpu".into(),
+            busy: vec![0.9, 0.7],
+            vram_used: Some(15 << 30),
+            vram_total: Some(16 << 30),
+            no_process_share: Some("this process holds no DRM client"),
+        }
+    }
+
+    /// The attribution rule, at the verdict: what the whole card is doing can neither break a
+    /// cap nor satisfy one. A card at 90 % with another program's work leaves the GPU figures
+    /// unmeasured, and so does an idle one.
+    #[test]
+    fn a_whole_device_figure_neither_breaks_a_cap_nor_satisfies_one() {
+        for busy in [vec![0.9, 0.7], vec![0.0], vec![]] {
+            let mut s = healthy();
+            s.gpu_util = None;
+            s.vram_used = None;
+            s.vram_total = Some(16 << 30);
+            s.device = Some(DeviceContext {
+                busy: busy.clone(),
+                ..busy_card()
+            });
+            let v = Report::new(s, Mode::Live, 30.0, LiveBudget::default())
+                .verdict
+                .expect("live verdict");
+            assert!(v.over.is_empty(), "{busy:?}: somebody else's load: {v:?}");
+            assert_eq!(v.unmeasured, vec!["gpu", "vram"], "{busy:?}");
+            assert!(!v.passes(), "{busy:?}: an unmeasured share is not a pass");
+        }
+        // And with the share measured, the device's figures still change nothing.
+        let mut s = healthy();
+        let without = Report::new(s.clone(), Mode::Live, 30.0, LiveBudget::default()).verdict;
+        s.device = Some(busy_card());
+        let with = Report::new(s, Mode::Live, 30.0, LiveBudget::default()).verdict;
+        assert_eq!(with, without);
+    }
+
+    /// The report's wording: the share and the device are different lines, each saying whose
+    /// figure it is, and an unmeasured share carries the probe's reason.
+    #[test]
+    fn the_report_says_whose_figure_each_gpu_line_is() {
+        let mut s = healthy();
+        s.gpu_util = None;
+        s.vram_used = None;
+        s.device = Some(busy_card());
+        let lines = gpu_lines(&s);
+        assert_eq!(lines.len(), 4, "{lines:#?}");
+        for l in &lines[..2] {
+            assert!(l.contains("not measured as this process's share"), "{l}");
+            assert!(l.contains("holds no DRM client"), "{l}");
+            assert!(!l.contains('%'), "no figure on an unmeasured line: {l}");
+        }
+        assert!(lines[2].starts_with("device  card1"), "{}", lines[2]);
+        let d = &lines[3];
+        assert!(
+            d.contains("busy mean 80.0%, max 90.0% over 2 reading(s)"),
+            "{d}"
+        );
+        assert!(d.contains("vram 15360 MiB of 16384 MiB"), "{d}");
+        assert!(d.contains("every process on it"), "{d}");
+        assert!(d.contains("not held against a cap"), "{d}");
+
+        // A measured share says it is the process's; with no card there is no device line.
+        let lines = gpu_lines(&healthy());
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(
+            lines[0].contains("5.0% (this process's DRM clients"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("this process's DRM clients"),
+            "{}",
+            lines[1]
+        );
+
+        // No probe at all: the old wording, and still not a zero.
+        let mut s = healthy();
+        s.gpu_util = None;
+        s.vram_used = None;
+        s.vram_total = None;
+        for l in gpu_lines(&s) {
+            assert!(l.contains("no GPU probe attached"), "{l}");
+        }
+
+        // A card whose driver publishes nothing is still named, with nothing invented for it.
+        s.device = Some(DeviceContext {
+            card: "card0".into(),
+            ..DeviceContext::default()
+        });
+        let lines = gpu_lines(&s);
+        assert!(
+            lines[3].contains("busy not measured; vram not measured"),
+            "{}",
+            lines[3]
+        );
+    }
+
+    /// DEC-11: no reference machine is named, so nothing printed here is a Live verdict, and
+    /// the report says so whatever was measured — including when every cap was respected.
+    #[test]
+    fn a_live_report_is_scoped_to_this_machine_and_is_not_a_live_verdict() {
+        assert!(SCOPE.contains("DEC-11"), "{SCOPE}");
+        assert!(SCOPE.contains("not a Live verdict"), "{SCOPE}");
+        assert!(SCOPE.contains("undecided"), "{SCOPE}");
+        assert!(!SCOPE.contains("the reference machine"), "{SCOPE}");
+        let pass = Verdict::default();
+        assert!(pass.line().ends_with("on this machine"), "{}", pass.line());
+    }
+
+    /// The real probe on the real machine: reported, and held only to what must be true
+    /// everywhere. The reference pipeline holds no DRM client, so its own share is unmeasured
+    /// whatever the card is doing; the whole-device line appears where a card exists.
+    #[test]
+    fn a_real_run_reads_the_real_card_and_keeps_its_load_out_of_the_verdict() {
+        let take = tmp("bench-device.take");
+        write_take(&take, 30);
+        let r = run(&BenchOptions {
+            take,
+            mode: Mode::Live,
+            rate: None,
+            realtime: false,
+            warmup: 0,
+        })
+        .expect("bench");
+        r.print();
+        let v = r.verdict.as_ref().expect("live is budgeted");
+        assert!(
+            v.unmeasured.contains(&"gpu") && v.unmeasured.contains(&"vram"),
+            "a CPU-side pipeline has no GPU share: {v:?}"
+        );
+        assert!(
+            !v.over
+                .iter()
+                .any(|o| o.starts_with("gpu") || o.starts_with("vram"))
+        );
+        let Some(d) = &r.samples.device else {
+            eprintln!("SKIP: no DRM card on this machine, so no whole-device line");
+            assert_eq!(r.samples.vram_total, None, "and no total from nowhere");
+            return;
+        };
+        assert!(d.no_process_share.is_some(), "{d:?}");
+        assert_eq!(
+            r.samples.vram_total, d.vram_total,
+            "the seam's total is the card's"
+        );
+        assert_ne!(d.vram_total, Some(0), "unmeasured is never zero");
+        if d.busy.is_empty() && d.vram_total.is_none() {
+            eprintln!("SKIP: {} publishes none of the counters", d.card);
+            return;
+        }
+        assert!(d.busy.iter().all(|b| (0.0..=1.0).contains(b)), "{d:?}");
     }
 
     #[test]
