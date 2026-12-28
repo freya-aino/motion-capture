@@ -30,8 +30,18 @@ exactly as the timer would.
 
 The daemon is `tests/mock_daemon.py` again -- no `mocap-daemon` binary, no `.take` file -- so
 what is asserted is the message the addon *sent*, not what a daemon would do with it. The
-daemon a launch starts here is a shell one-liner that creates the socket path, because there is
-no daemon binary to start; the launch failure paths are pinned in `test_daemon_launch.py`.
+daemon a launch starts here is a stand-in script that binds the socket it is given and answers
+nothing, because there is no daemon binary to start; the launch failure paths are pinned in
+`test_daemon_launch.py`.
+
+The rig this daemon describes (`ADD-10`)
+----------------------------------------
+`DESCRIBED_RIG` is a character rig and not a diagnostic: the Canonical Rig's own joints and
+rest geometry, read from `crates/mocap-rig/data`, **without its two toes** and with one joint
+appended. The point of the missing toes is the joint *order*: every joint after `foot_l` sits
+one index lower than the canonical list has it, so a bone map built against the canonical list
+drives the wrong bone from index 50 on, and this session asserts the map follows the
+description instead.
 """
 
 from __future__ import annotations
@@ -47,74 +57,143 @@ from pathlib import Path
 import blender_env
 from mock_daemon import CAPABILITIES as MOCK_CAPABILITIES
 
-#: A Mixamo export's bone names: the non-baseline rig `ADD-2` asks to be mapped through the UI.
-MIXAMO = [
-    "mixamorig:Hips",
-    "mixamorig:Spine",
-    "mixamorig:Spine1",
-    "mixamorig:Spine2",
-    "mixamorig:Neck",
-    "mixamorig:Head",
+#: A Mixamo export's bones, each beside the canonical joint it is -- the non-baseline rig
+#: `ADD-2` asks to be mapped through the UI. The pairing is written out here, by hand, so that
+#: it is an independent statement of the answer: the session asserts `rigmap`'s name match
+#: against it rather than against itself. `None` is a bone no joint is: the toe's end.
+MIXAMO_JOINTS = [
+    ("mixamorig:Hips", "pelvis"),
+    ("mixamorig:Spine", "spine"),
+    ("mixamorig:Spine1", "chest"),
+    ("mixamorig:Spine2", "upper_chest"),
+    ("mixamorig:Neck", "neck"),
+    ("mixamorig:Head", "head"),
 ]
-for _side in ("Left", "Right"):
-    MIXAMO += [
-        f"mixamorig:{_side}Shoulder",
-        f"mixamorig:{_side}Arm",
-        f"mixamorig:{_side}ForeArm",
-        f"mixamorig:{_side}Hand",
+for _side, _s in (("Left", "l"), ("Right", "r")):
+    MIXAMO_JOINTS += [
+        (f"mixamorig:{_side}Shoulder", f"clavicle_{_s}"),
+        (f"mixamorig:{_side}Arm", f"upper_arm_{_s}"),
+        (f"mixamorig:{_side}ForeArm", f"forearm_{_s}"),
+        (f"mixamorig:{_side}Hand", f"hand_{_s}"),
     ]
     for _finger in ("Thumb", "Index", "Middle", "Ring", "Pinky"):
-        MIXAMO += [f"mixamorig:{_side}Hand{_finger}{_i}" for _i in (1, 2, 3)]
-    MIXAMO += [
-        f"mixamorig:{_side}UpLeg",
-        f"mixamorig:{_side}Leg",
-        f"mixamorig:{_side}Foot",
-        f"mixamorig:{_side}ToeBase",
-        f"mixamorig:{_side}Toe_End",
+        MIXAMO_JOINTS += [
+            (f"mixamorig:{_side}Hand{_finger}{_i}", f"{_finger.lower()}_{_i}_{_s}")
+            for _i in (1, 2, 3)
+        ]
+    MIXAMO_JOINTS += [
+        (f"mixamorig:{_side}UpLeg", f"thigh_{_s}"),
+        (f"mixamorig:{_side}Leg", f"shin_{_s}"),
+        (f"mixamorig:{_side}Foot", f"foot_{_s}"),
+        (f"mixamorig:{_side}ToeBase", f"toe_{_s}"),
+        (f"mixamorig:{_side}Toe_End", None),
     ]
+MIXAMO = [bone for bone, _joint in MIXAMO_JOINTS]
 
-#: The rig this daemon describes when the addon asks (`Command::DescribeRig`, `ADD-8`). Short
-#: on purpose: the layer partition over the real 55 joints is `test_headless_blender.py`'s, and
-#: what the UI session is for is that the Bake panel says where the grouping came from and that
-#: the Bake operator takes it from the daemon rather than from a copy.
-#:
-#: Every joint carries `rest` (`CORE-12`), because the **proportion fit** is what makes the
-#: description measurable and the fit is `ADD-2`'s. The four joints are one per interesting case
-#: of it: a group the Mixamo armature maps (`torso`), a second one with a different ratio so a
-#: fit cannot be one number (`hand`), a group whose joint the armature has **no bone for**, so it
-#: must be declined rather than averaged (`face` -- Mixamo has no jaw), and a joint in a group
-#: this client cannot place, which is not a proportion group at all (`tail`). The lengths are
-#: round numbers against the armature's uniform 0.1 m bones, so the expected ratios are exact:
-#: 0.1/0.08 = 1.25 for the torso and 0.1/0.05 = 2.0 for the hand.
-#:
-#: Y-up metres, as the wire carries them, and `parent` indexes this same list. The `pelvis`
-#: tail-to-`hand_l` head step is deliberately not a bone length: nothing may infer one from it.
-DESCRIBED_RIG = {
-    "skeleton_id": "canonical55",
-    "joints": [
+#: How much longer than the described rig's this character's bones are, per joint group. The
+#: armature is built with exactly these ratios, so the proportion fit has a known answer that
+#: is **not one number** -- which is the point of a per-group fit -- and the session asserts
+#: the fit recovers each of them. `face` is absent: Mixamo has no jaw and no eyes.
+FACTORS = {
+    "torso": 1.25,
+    "head": 1.0,
+    "arm": 1.1,
+    "hand": 2.0,
+    "finger": 0.9,
+    "leg": 1.2,
+    "foot": 0.8,
+}
+
+_RIG_DATA = Path(__file__).resolve().parents[3] / "crates" / "mocap-rig" / "data"
+
+#: The two joints the described rig leaves out, and what that does to the order: `toe_l` is
+#: canonical index 50, so `thigh_r` -- canonical 51 -- is index 50 of this rig.
+DROPPED = ("toe_l", "toe_r")
+
+
+def _parent(name: str) -> str | None:
+    """The joint `name` hangs from, in a humanoid's plain hierarchy.
+
+    Written out because `canonical_rig.toml` states no parents. Nothing this session asserts
+    reads one -- a proportion fit is bone lengths -- but `RestBone.parent` is on the wire, so
+    the description carries a hierarchy rather than a row of roots.
+    """
+    spine = {
+        "pelvis": None,
+        "spine": "pelvis",
+        "chest": "spine",
+        "upper_chest": "chest",
+        "neck": "upper_chest",
+        "head": "neck",
+        "jaw": "head",
+        "eye_l": "head",
+        "eye_r": "head",
+    }
+    if name in spine:
+        return spine[name]
+    stem, side = name.rsplit("_", 1)
+    limb = {
+        "clavicle": "upper_chest",
+        "upper_arm": f"clavicle_{side}",
+        "forearm": f"upper_arm_{side}",
+        "hand": f"forearm_{side}",
+        "thigh": "pelvis",
+        "shin": f"thigh_{side}",
+        "foot": f"shin_{side}",
+    }
+    if stem in limb:
+        return limb[stem]
+    finger, segment = stem.rsplit("_", 1)
+    return f"hand_{side}" if segment == "1" else f"{finger}_{int(segment) - 1}_{side}"
+
+
+def _described_rig() -> dict:
+    """`Reply::Rig` for a character rig: the Canonical Rig's data, toe-less, plus one joint.
+
+    Names and groups are `canonical_rig.toml`'s and the rest geometry is `rest_pose.toml`'s --
+    Y-up metres, which is what the wire carries -- so nothing here is a copy that can drift
+    from the rig the daemon ships. Two departures, both deliberate:
+
+    * the two toes are dropped (`DROPPED`), which shifts every later index;
+    * a `tail` joint is appended in a group this client has never heard of, so that
+      `RigDescription.unplaceable` and the layer partition's catch-all stay exercised.
+
+    It is **not** claimed to be `Rig::toeless()`: that profile also folds the toe's length
+    into the foot, and this keeps the foot's own rest bone.
+    """
+    import tomllib
+
+    with open(_RIG_DATA / "canonical_rig.toml", "rb") as f:
+        bones = [b for b in tomllib.load(f)["bone"] if b["name"] not in DROPPED]
+    with open(_RIG_DATA / "rest_pose.toml", "rb") as f:
+        rest = {b["name"]: b for b in tomllib.load(f)["bone"]}
+    index = {bone["name"]: i for i, bone in enumerate(bones)}
+    joints = [
         {
-            "name": "pelvis",
-            "group": "torso",
-            "rest": {"head": [0.0, 1.0, 0.0], "tail": [0.0, 1.08, 0.0], "parent": None},
-        },
-        {
-            "name": "hand_l",
-            "group": "hand",
-            "rest": {"head": [0.2, 1.4, 0.0], "tail": [0.25, 1.4, 0.0], "parent": 0},
-        },
-        {
-            "name": "jaw",
-            "group": "face",
-            "rest": {"head": [0.0, 1.6, 0.02], "tail": [0.0, 1.57, 0.06], "parent": 0},
-        },
+            "name": bone["name"],
+            "group": bone["group"],
+            "rest": {
+                "head": rest[bone["name"]]["head"],
+                "tail": rest[bone["name"]]["tail"],
+                "parent": index.get(_parent(bone["name"])),
+            },
+        }
+        for bone in bones
+    ]
+    joints.append(
         {
             "name": "tail",
             "group": "tail",
-            "rest": {"head": [0.0, 1.0, 0.0], "tail": [0.0, 1.0, -0.3], "parent": 0},
-        },
-    ],
-    "face_set": "arkit52",
-}
+            "rest": {"head": [0.0, 1.0, -0.06], "tail": [0.0, 1.0, -0.36], "parent": 0},
+        }
+    )
+    return {"skeleton_id": "canonical55", "joints": joints, "face_set": "arkit52"}
+
+
+#: The rig this daemon describes when the addon asks (`Command::DescribeRig`, `ADD-8`), and so
+#: the rig every bone map, pose and proportion fit in this session is indexed by (`ADD-10`).
+#: Every joint carries `rest` (`CORE-12`), which is what makes the description measurable.
+DESCRIBED_RIG = _described_rig()
 
 #: A daemon that predates the additive command: the mock's list without `describe_rig`.
 OLDER_CAPABILITIES = [c for c in MOCK_CAPABILITIES if c != "describe_rig"]
@@ -126,6 +205,18 @@ OLDER_CAPABILITIES = [c for c in MOCK_CAPABILITIES if c != "describe_rig"]
 #: predating an additive *payload* -- the first name in `capability::ADDITIVE` to gate a field
 #: rather than a variant, which is why the addon has to look before it sends.
 NO_ARMATURE_CAPABILITIES = [c for c in MOCK_CAPABILITIES if c != "session_armature"]
+
+#: A daemon that predates `DMN-21`: it would decode a session that asks for alignment, skip
+#: the field, and create the session unaligned without a word.
+NO_ALIGN_CAPABILITIES = [c for c in MOCK_CAPABILITIES if c != "session_align"]
+
+#: What the real daemon says to a `Subscribe` naming `Body` on a session that does not align
+#: (`Session::subscribe`), which the Debug panel must show verbatim. The real daemon saying it
+#: to the real addon is `test_daemon_launch.py`'s; here it is the mock's line.
+BODY_REFUSAL = (
+    "session 4 does not align, so it has no Physical Body to stream: the body exists only "
+    "while physics alignment refines the session's motion"
+)
 
 #: The daemon's own refusal of a command, which the conformance panel must show verbatim.
 REFUSAL = "the rig has no jaw bone, and the face set needs one"
@@ -190,10 +281,26 @@ with open(os.environ["MOCAP_FIXTURE"]) as f:
     fixture = json.load(f)
 
 BONES = fixture["bones"]
+BONE_JOINTS = fixture["bone_joints"]
+FACTORS = fixture["factors"]
 REFUSAL = fixture["refusal"]
+BODY_REFUSAL = fixture["body_refusal"]
 DESCRIBED_RIG = fixture["rig"]
 OLDER_CAPABILITIES = fixture["older_capabilities"]
 NO_ARMATURE_CAPABILITIES = fixture["no_armature_capabilities"]
+NO_ALIGN_CAPABILITIES = fixture["no_align_capabilities"]
+
+#: The described rig, as the assertions below need it: its joint order is the order of
+#: `pose.rotations`, which is the whole of `ADD-10`.
+JOINTS = [joint["name"] for joint in DESCRIBED_RIG["joints"]]
+JOINT_INDEX = {name: index for index, name in enumerate(JOINTS)}
+GROUP_OF = {joint["name"]: joint["group"] for joint in DESCRIBED_RIG["joints"]}
+REST_LENGTH = {
+    joint["name"]: math.dist(joint["rest"]["head"], joint["rest"]["tail"])
+    for joint in DESCRIBED_RIG["joints"]
+}
+#: What the addon reads the groups as: the last joint's group is one it has never heard of.
+GROUPS = tuple(GROUP_OF[name] for name in JOINTS[:-1]) + (protocol.JointGroup.OTHER,)
 CALIBRATION_PATH = os.environ["MOCAP_CALIBRATION"]
 TAKE = os.environ["MOCAP_TAKE"]
 JOB = 11
@@ -319,21 +426,55 @@ def refuses(call, fragment, what):
 # -- the daemon --------------------------------------------------------------------------------
 
 
+#: What the last `CreateSession` asked for, which is all this mock knows about a session: the
+#: bones of an inline armature (`ADD-12`), or `None`, and whether it asked to be aligned.
+LAST_SESSION = {"armature": None, "aligned": False}
+
+
 def serve(daemon, message):
-    """Answer every request; refuse `SetStyle` with a message the UI has to show verbatim."""
+    """Answer every request; refuse `SetStyle` with a message the UI has to show verbatim.
+
+    Two answers follow the session that was last created, as the real daemon's do:
+
+    * `DescribeRig` describes **the armature's own bones** for a session created with an
+      inline armature (`CORE-13` builds the rig from it), and `DESCRIBED_RIG` otherwise. The
+      bones are given no group and no rest geometry, which is this mock declining to invent
+      either -- what the real daemon says of a real armature is `test_headless_blender.py`'s;
+    * `Subscribe` naming `Body` is refused unless the session asked for alignment, in the
+      daemon's own words (`BODY_REFUSAL`).
+    """
     if protocol.variant_name(message) != "Request":
         return
     body = protocol.variant_payload(message)
     command = protocol.variant_name(body["command"])
     if command == "CreateSession":
+        options = protocol.variant_payload(body["command"])
+        target = options.get("target")
+        inline = isinstance(target, dict) and "bones" in target
+        LAST_SESSION["armature"] = [b["name"] for b in target["bones"]] if inline else None
+        LAST_SESSION["aligned"] = options.get("align") is not None
         daemon.respond(body["id"], {"SessionCreated": {"session": 4}})
         return
     if command == "SetStyle":
         daemon.respond_err(body["id"], REFUSAL)
         return
+    if command == "Subscribe":
+        asked = protocol.variant_payload(body["command"])
+        if protocol.StreamKind.BODY in asked["streams"] and not LAST_SESSION["aligned"]:
+            daemon.respond_err(body["id"], BODY_REFUSAL)
+            return
     if command == "DescribeRig":
         asked = protocol.variant_payload(body["command"])
-        daemon.respond(body["id"], {"Rig": dict(DESCRIBED_RIG, skeleton_id=asked["skeleton_id"])})
+        described = DESCRIBED_RIG
+        if LAST_SESSION["armature"] is not None and asked.get("session") is not None:
+            described = {
+                "joints": [
+                    {"name": name, "group": protocol.JointGroup.OTHER}
+                    for name in LAST_SESSION["armature"]
+                ],
+                "face_set": DESCRIBED_RIG["face_set"],
+            }
+        daemon.respond(body["id"], {"Rig": dict(described, skeleton_id=asked["skeleton_id"])})
         return
     if command == "Bake":
         daemon.respond(body["id"], {"JobStarted": {"job": JOB}})
@@ -366,9 +507,14 @@ bpy.context.collection.objects.link(rig)
 bpy.context.view_layer.objects.active = rig
 bpy.ops.object.mode_set(mode="EDIT")
 for index, name in enumerate(BONES):
+    # A bone that is one of the described rig's joints is that joint's rest length times its
+    # group's factor, so the proportion fit below has a known answer per group. The others --
+    # the toes this rig has no joint for, and their ends -- are a plain 0.1 m.
+    joint = BONE_JOINTS[name]
+    length = FACTORS[GROUP_OF[joint]] * REST_LENGTH[joint] if joint in REST_LENGTH else 0.1
     bone = armature_data.edit_bones.new(name)
     bone.head = (0.1 * index, 0.0, 0.0)
-    bone.tail = (0.1 * index, 0.0, 0.1)
+    bone.tail = (0.1 * index, 0.0, length)
 bpy.ops.object.mode_set(mode="OBJECT")
 assert list(armature_data.bones.keys()) == BONES, list(armature_data.bones.keys())
 
@@ -474,9 +620,10 @@ refuses(bpy.ops.mocap.launch_daemon, "would not start", "launch_daemon with a ba
 assert time.monotonic() - started < 10.0, "the launch waited instead of reporting"
 assert runtime.daemon is None
 
-# There is no daemon binary to start, so the "daemon" is a shell script that creates the socket
-# path the addon waits for and then stays up. `tests/test_daemon_launch.py` covers a stand-in
-# that really binds, and every failure path.
+# There is no daemon binary to start, so the "daemon" is a script that binds the socket the
+# addon waits for and then stays up. It has to *bind*: readiness is a connect that succeeds
+# (`daemon.listening`, `DEC-25`), and a file merely created at the path is not a listener.
+# `tests/test_daemon_launch.py` covers every failure path.
 settings.daemon_path = os.environ["MOCAP_FAKE_DAEMON"]
 settings.daemon_timeout = 30.0
 assert bpy.ops.mocap.launch_daemon() == {"FINISHED"}
@@ -531,20 +678,25 @@ try:
     # The addon sends `DescribeRig` itself, because the handshake advertised it, and asks about
     # the session by name (`CORE-11`).
     pump(lambda: runtime.rig_described)
-    assert runtime.rig.names == ("pelvis", "hand_l", "jaw", "tail"), runtime.rig.names
-    assert runtime.groups == ("torso", "hand", "face", protocol.JointGroup.OTHER)
+    assert runtime.rig.names == tuple(JOINTS), runtime.rig.names
+    assert len(JOINTS) == 54, len(JOINTS)
+    assert runtime.groups == GROUPS, runtime.groups
     described = [protocol.variant_payload(c) for c in sent("DescribeRig")]
     assert described[-1]["session"] == 4, described
     assert described[-1]["skeleton_id"] == protocol.CANONICAL_SKELETON, described
     # A joint in a group the addon cannot place is said out loud, not placed anyway.
-    assert runtime.rig.unplaceable == (3,), runtime.rig.unplaceable
+    assert runtime.rig.unplaceable == (JOINT_INDEX["tail"],), runtime.rig.unplaceable
     bake_panel = draw_all("a described rig")["MOCAP_PT_bake"]
-    assert any("4 joints" in text for text in bake_panel.labels), bake_panel.labels
+    assert any("54 joints" in text for text in bake_panel.labels), bake_panel.labels
     assert any("does not know" in text for text in bake_panel.labels), bake_panel.labels
     options = protocol.variant_payload(sent("CreateSession")[0])
     assert options["mode"] == "live", options
     assert options["tier"] == "balanced", options
     assert options["engine_rate_hz"] == settings.engine_rate_hz, options
+    # Physics alignment is asked for only when the user asks (`DMN-21`): the default sends no
+    # `align` key at all, which is the message every session sent before the field existed.
+    assert settings.physics_align == "none"
+    assert "align" not in options, options
 
     for operator, name in (
         (bpy.ops.mocap.start_capture, "StartCapture"),
@@ -654,18 +806,39 @@ try:
     settings.face_mesh = face
     assert bpy.ops.mocap.check_character() == {"FINISHED"}
 
+    # The rows are written against the session's rig, so the operator waits for a description
+    # that is in flight rather than mapping against the fallback for one press (`ADD-10`).
+    runtime.describe_rig(runtime.session)
+    assert runtime.rig_pending, runtime.rig_line
+    refuses(bpy.ops.mocap.map_bones, "waiting for the daemon's rig description", "map_bones")
+    pump(lambda: runtime.rig_described)
     assert bpy.ops.mocap.map_bones() == {"FINISHED"}
     rows = {entry.joint: (entry.bone, entry.state) for entry in settings.bone_map}
-    assert len(rows) == len(rigmap.CANONICAL_NAMES), len(rows)
+    # One row per joint of the **session's** rig, in its order (`ADD-10`): 54 here, where the
+    # Canonical Rig the map used to be built against has 55 and no `tail`.
+    assert [entry.joint for entry in settings.bone_map] == JOINTS, len(rows)
+    assert len(rows) != len(rigmap.CANONICAL_NAMES), len(rows)
+    assert "toe_l" not in rows and "tail" in rows, sorted(rows)
     assert rows["upper_arm_l"] == ("mixamorig:LeftArm", "auto"), rows["upper_arm_l"]
     assert rows["thumb_2_r"] == ("mixamorig:RightHandThumb2", "auto"), rows["thumb_2_r"]
     assert rows["chest"] == ("", "missing"), rows["chest"]
     assert rows["jaw"] == ("", "missing"), rows["jaw"]
+    assert rows["tail"] == ("", "missing"), rows["tail"]
+    # Every automatic match is the pairing written out by hand in `MIXAMO_JOINTS`, so the name
+    # match is held to an answer it did not produce itself.
+    automatic = {joint: bone for joint, (bone, state) in rows.items() if state == "auto"}
+    for bone, joint in BONE_JOINTS.items():
+        if joint in automatic:
+            assert automatic[joint] == bone, (joint, automatic[joint], bone)
+    print(f"MAP-AUTO {len(automatic)}/{len(rows)}")
 
     # The conformance panel shows the report, the helper warning and the daemon's refusal.
     settings.show_mapped_joints = True
     report = draw_all("a mapped non-baseline rig")["MOCAP_PT_conformance"]
-    assert any("50/55 joints mapped" in text for text in report.labels), report.labels
+    print(f"MAP-REPORT {[t for t in report.labels if 'joints mapped' in t]}")
+    assert any("48/54 joints mapped" in text for text in report.labels), report.labels
+    # The rows were mapped against this session's rig, so the panel has nothing to warn about.
+    assert not any("another rig" in text for text in report.labels), report.labels
     assert any(
         "mixamorig:LeftToe_End: helper bone, never driven" == text for text in report.labels
     ), report.labels
@@ -673,37 +846,59 @@ try:
     # One editable row per joint that needs attention, and `prop_search` is what edits it.
     assert ("bone" in [name for _data, name in report.props]), report.props
 
-    # A user fills one of the gaps by hand; the map then reports it as `manual`.
+    # A user fills the gaps the names could not: Mixamo's three spine bones are the rig's
+    # `spine`, `chest` and `upper_chest`, and only the first is spelled so a match can tell.
+    # The map then reports the two as `manual`.
+    by_hand = {"chest": "mixamorig:Spine1", "upper_chest": "mixamorig:Spine2"}
     for entry in settings.bone_map:
-        if entry.joint == "chest":
-            entry.bone = "mixamorig:Spine1"
+        if entry.joint in by_hand:
+            entry.bone = by_hand[entry.joint]
     assert bpy.ops.mocap.map_bones() == {"FINISHED"}
     rows = {entry.joint: (entry.bone, entry.state) for entry in settings.bone_map}
     assert rows["chest"] == ("mixamorig:Spine1", "manual"), rows["chest"]
+    assert rows["upper_chest"] == ("mixamorig:Spine2", "manual"), rows["upper_chest"]
 
     # -- and the map is what the poses then follow ---------------------------------------
     settings.use_bone_map = True
     names = operators._bone_names(settings)
-    assert names[rigmap.CANONICAL_INDEX["upper_arm_l"]] == "mixamorig:LeftArm"
-    assert names[rigmap.CANONICAL_INDEX["chest"]] == "mixamorig:Spine1"
-    assert names[rigmap.CANONICAL_INDEX["jaw"]] == ""
+    # One entry per joint of the session's rig: entry `i` is what `pose.rotations[i]` drives.
+    assert len(names) == len(JOINTS), (len(names), len(JOINTS))
+    assert names[JOINT_INDEX["upper_arm_l"]] == "mixamorig:LeftArm"
+    assert names[JOINT_INDEX["chest"]] == "mixamorig:Spine1"
+    assert names[JOINT_INDEX["jaw"]] == ""
+    # `ADD-10`, at the index where the two joint lists part: this rig has no toes, so its
+    # `thigh_r` is rotation 50, which the canonical list calls `toe_l` and keeps `thigh_r` for
+    # 51. A map against the canonical list would send the right thigh's rotation to the left
+    # toe and the right shin's to the right thigh.
+    assert JOINT_INDEX["thigh_r"] == 50 and rigmap.CANONICAL_INDEX["thigh_r"] == 51
+    assert rigmap.CANONICAL_NAMES[50] == "toe_l"
+    assert names[50] == "mixamorig:RightUpLeg", names[50]
+    assert names[51] == "mixamorig:RightLeg", names[51]
 
     rotation = [0.0, 0.0, math.sin(0.25), math.cos(0.25)]
-    rotations = [[0.0, 0.0, 0.0, 1.0] for _ in rigmap.CANONICAL_NAMES]
-    rotations[rigmap.CANONICAL_INDEX["upper_arm_l"]] = rotation
+    rotations = [[0.0, 0.0, 0.0, 1.0] for _ in JOINTS]
+    rotations[JOINT_INDEX["upper_arm_l"]] = rotation
+    rotations[JOINT_INDEX["thigh_r"]] = rotation
     frame = {
         "frame_index": 0,
         "pose": {"root_position": [0.0, 1.0, 0.0], "rotations": rotations, "face": []},
     }
     operators._make_pose_applier(bpy.context)(1, frame)
     want = convert.rotation_to_blender_wxyz(tuple(rotation))
-    got = rig.pose.bones["mixamorig:LeftArm"].rotation_quaternion
-    for axis in range(4):
-        assert abs(got[axis] - want[axis]) < 1e-5, (axis, list(got), list(want))
+    for driven in ("mixamorig:LeftArm", "mixamorig:RightUpLeg"):
+        got = rig.pose.bones[driven].rotation_quaternion
+        for axis in range(4):
+            assert abs(got[axis] - want[axis]) < 1e-5, (driven, axis, list(got), list(want))
+    # The bones a canonical-indexed map would have driven with rotation 50 and with the thigh
+    # are both still at rest: the left toe, and whatever it had at `thigh_r`'s canonical 51.
+    for spared in ("mixamorig:LeftToeBase", "mixamorig:RightLeg"):
+        other = rig.pose.bones[spared].rotation_quaternion
+        for axis, component in enumerate((1.0, 0.0, 0.0, 0.0)):
+            assert abs(other[axis] - component) < 1e-5, (spared, list(other))
     # The bone at that *index* is a different bone, so this is the map and not the index zip.
-    assert rig.pose.bones[rigmap.CANONICAL_INDEX["upper_arm_l"]].name != "mixamorig:LeftArm"
+    assert rig.pose.bones[JOINT_INDEX["upper_arm_l"]].name != "mixamorig:LeftArm"
     for axis, component in enumerate((1.0, 0.0, 0.0, 0.0)):
-        other = rig.pose.bones[rigmap.CANONICAL_INDEX["upper_arm_l"]].rotation_quaternion
+        other = rig.pose.bones[JOINT_INDEX["upper_arm_l"]].rotation_quaternion
         assert abs(other[axis] - component) < 1e-5, "the index zip wrote the pose, not the map"
     # The root followed the map too: Mixamo's hips, not the first bone in the armature.
     assert abs(rig.pose.bones["mixamorig:Hips"].location[2] - 1.0) < 1e-5, (
@@ -724,31 +919,40 @@ try:
     assert fit is not None, "a described rig with geometry and a mapped armature fits"
     print(f"FIT {fit.report()}")
     print(f"FIT-GROUPS {dict(fit.group)}")
-    # Every bone of this armature is 0.1 m long, so the ratios are the rig's own lengths
-    # inverted: 0.1/0.08 for the 8 cm pelvis and 0.1/0.05 for the 5 cm hand. They are *not* one
-    # number, which is the point of a per-group fit.
-    bone_length = rig.data.bones["mixamorig:Hips"].length
-    for group, rig_length in (("torso", 0.08), ("hand", 0.05)):
-        got = fit.group[group]
-        want = bone_length / rig_length
-        assert abs(got - want) < 1e-6, (group, got, want)
-    assert abs(fit.group["torso"] - 1.25) < 1e-6, fit.group
-    assert abs(fit.group["hand"] - 2.0) < 1e-6, fit.group
-    # The face group is declined, not averaged: Mixamo has no jaw bone, so the one joint in it
-    # has no measurement and a ratio would be a claim about a bone that is not there.
+    # The armature was built with each mapped bone `FACTORS[group]` times the described
+    # joint's rest length, so every group that is fully mapped has to come back as its factor.
+    # They are *not* one number, which is the point of a per-group fit. Blender keeps a bone's
+    # length in single precision, which is the whole of the tolerance.
+    assert set(fit.group) == set(FACTORS), (sorted(fit.group), sorted(FACTORS))
+    for group, factor in FACTORS.items():
+        assert abs(fit.group[group] - factor) < 1e-5, (group, fit.group[group], factor)
+    # The torso is fitted only because the two spine bones were mapped by hand above: a group
+    # with one joint unmeasured is declined, not averaged over the ones that were.
+    torso = next(s for s in fit.spans if s.group == "torso")
+    assert (torso.measured, torso.joints) == (4, 4), torso
+    # The feet are complete *because this rig has no toes*: against the canonical 55 the group
+    # would count four joints, and the fit follows the description (`ADD-10`).
+    foot = next(s for s in fit.spans if s.group == "foot")
+    assert (foot.measured, foot.joints) == (2, 2), foot
+    # The face group is declined: Mixamo has no jaw and no eyes, so none of its three joints
+    # has a measurement and a ratio would be a claim about bones that are not there.
     assert "face" not in fit.group, fit.group
     face_span = next(s for s in fit.spans if s.group == "face")
-    assert (face_span.measured, face_span.joints) == (0, 1), face_span
+    assert (face_span.measured, face_span.joints) == (0, 3), face_span
     # `tail` is in a group this client cannot place, which is not a proportion group at all --
     # the Rust builder refuses `other`, so keying a ratio by it would be a refused session.
-    assert [s.group for s in fit.spans] == ["torso", "face", "hand"], fit.spans
+    assert [s.group for s in fit.spans] == [
+        g for g in protocol.JointGroup.PROPORTION if g in set(GROUPS)
+    ], fit.spans
+    assert protocol.JointGroup.OTHER not in [s.group for s in fit.spans], fit.spans
     # `scale` stays at the identity: see `proportions`' own docstring for why the groups carry
     # the whole answer.
     assert fit.proportions()["scale"] == 1.0, fit.proportions()
     proportions_panel = draw_all("a fitted character")["MOCAP_PT_proportions"]
     assert any("torso: 1.250x" in t for t in proportions_panel.labels), proportions_panel.labels
+    assert any("hand: 2.000x" in t for t in proportions_panel.labels), proportions_panel.labels
     assert any(
-        "face: not fitted, 0/1 joints measured" in t for t in proportions_panel.labels
+        "face: not fitted, 0/3 joints measured" in t for t in proportions_panel.labels
     ), proportions_panel.labels
 
     # -- and the fit has a route: `SessionOptions::target` (`CORE-10`) --------------------
@@ -764,7 +968,9 @@ try:
     assert target is not None, "the fit had no route"
     assert target["schema"] == protocol.TARGET_SCHEMA, target
     assert target["name"] == rig.name, target
-    assert abs(target["proportions"]["group"]["torso"] - 1.25) < 1e-6, target
+    assert set(target["proportions"]["group"]) == set(FACTORS), target
+    for group, factor in FACTORS.items():
+        assert abs(target["proportions"]["group"][group] - factor) < 1e-5, (group, target)
     # Proportions only: the fit does not decide which bone drives which joint (`ADD-6`).
     assert (target["names"], target["mapping"], target["drop"]) == ({}, {}, []), target
     settings.send_proportions = False
@@ -802,6 +1008,24 @@ try:
     assert all(len(b["rest_rotation"]) == 4 for b in target["bones"]), target["bones"]
     assert all("like" in b for b in target["bones"]), target["bones"]
 
+    # -- and the session then drives the armature's own bones, by name (`ADD-10`) ---------
+    # A session created with an inline armature describes *that armature's* bones as its
+    # joints, in the armature's order. The bone map against that description is the identity,
+    # and it has to be exactly that: the tolerant name match alone would set the toe's end
+    # aside as a helper bone "never driven", although this session's rig drives it.
+    pump(lambda: runtime.rig_described and runtime.rig.names == tuple(BONES))
+    assert rigmap.is_helper("mixamorig:LeftToe_End")
+    identity = operators._bone_names(settings)
+    assert identity == BONES, [(a, b) for a, b in zip(identity, BONES) if a != b]
+    # The rows on the scene are still the ones mapped against the last session's rig. They
+    # name joints this rig does not have, so they are ignored rather than applied to the
+    # wrong index, and the panel says the report and the rows are about different rigs.
+    stale = draw_all("an armature session and an older bone map")["MOCAP_PT_conformance"]
+    assert any(
+        text.startswith(f"{len(BONES)}/{len(BONES)} joints mapped") for text in stale.labels
+    ), stale.labels
+    assert any("mapped against another rig" in text for text in stale.labels), stale.labels
+
     # One field, one character (`CORE-13`): with both toggles on the armature wins, because it
     # *is* the character while the fit is a diff against a rig this character is not.
     settings.send_proportions = True
@@ -825,6 +1049,16 @@ try:
     assert len(sent("CreateSession")) == before_refusal, "a session was created anyway"
     settings.target_armature = rig
     settings.send_armature = False
+
+    # A plain session again, and the description -- and so the map -- is the daemon's rig's
+    # again: the rows mapped earlier are about this rig, and the panel stops warning.
+    plain = len(sent("CreateSession")) + 1
+    assert bpy.ops.mocap.create_session() == {"FINISHED"}
+    pump(lambda: len(sent("CreateSession")) == plain)
+    pump(lambda: runtime.rig_described and runtime.rig.names == tuple(JOINTS))
+    assert operators._bone_names(settings)[JOINT_INDEX["thigh_r"]] == "mixamorig:RightUpLeg"
+    restored = draw_all("a plain session after an armature session")["MOCAP_PT_conformance"]
+    assert not any("another rig" in text for text in restored.labels), restored.labels
 
     # -- the deformation-channel declaration (`ADD-2`) -----------------------------------
     # There is no channel list to offer until a channel has arrived: the canonical one is rig
@@ -940,6 +1174,10 @@ try:
     # The handlers go on the real `SpaceView3D`: `draw_handler_add` works with no window
     # (measured on 5.2.3), so which handlers a toggle installs is assertable here.
     assert not overlay.enabled(overlay.FUSED) and not overlay.enabled(overlay.CONFIDENCE)
+    assert not overlay.enabled(overlay.PHYSICAL)
+    # No toggle was on for any session created so far, so none of them was sent a `Subscribe`
+    # by the session hook: a session nobody is debugging is asked for nothing extra.
+    assert sent("Subscribe") == [], sent("Subscribe")
     # The guard runs with the toggle off and with no data, which are the two branches of the
     # handler body that do not reach the GPU. `batch.draw` itself needs a region and a view
     # matrix, so it is never called here -- see `ui/overlay.py`.
@@ -1017,33 +1255,130 @@ try:
     debug_panel = draw_all("the overlays on")["MOCAP_PT_debug"]
     assert "fused skeleton: 1 fused joint(s)" in debug_panel.labels, debug_panel.labels
 
-    # The shader and the batch, which `gpu.init()` makes reachable in `-b` (measured). The
+    # -- the Physical Body (`ADD-2`): the body alignment simulates, or the reason for none --
+    def subscriptions():
+        return [protocol.variant_payload(c)["streams"] for c in sent("Subscribe")]
+
+    def naming_body():
+        return [streams for streams in subscriptions() if protocol.StreamKind.BODY in streams]
+
+    # First on the session in hand, which did not ask to be aligned and so has no body
+    # (`DEC-41`). The toggle installs its handler and asks; the daemon refuses, in words.
+    settings.show_physical_body = True
+    assert overlay.enabled(overlay.PHYSICAL), "the toggle installed no draw handler"
+    pump(lambda: runtime.body_refusal is not None)
+    assert runtime.body_refusal == BODY_REFUSAL, runtime.body_refusal
+    # One message named all three streams, because a `Subscribe` replaces...
+    assert naming_body() == [["Poses", "Frames", "Body"]], subscriptions()
+    # ...and the refusal took the other two down with it, so they are asked for again alone.
+    pump(lambda: subscriptions()[-1] == ["Poses", "Frames"])
+    assert overlay.physical_geometry(settings) == ([], [])
+    overlay.draw(overlay.PHYSICAL)  # nothing to draw, and no GPU touched
+    refused_panel = draw_all("a session with no body")["MOCAP_PT_debug"]
+    assert f"Physical Body: {BODY_REFUSAL}" in refused_panel.labels, refused_panel.labels
+    # A session that said no is not asked again by the next toggle.
+    asked_so_far = len(subscriptions())
+    settings.show_physical_body = False
+    assert not overlay.enabled(overlay.PHYSICAL)
+    settings.show_physical_body = True
+    pump(lambda: len(subscriptions()) == asked_so_far + 2)
+    assert len(naming_body()) == 1, subscriptions()
+
+    # Then a session that asks to be aligned, from the Mode panel's own property.
+    mode_panel = draw_all("the mode panel")["MOCAP_PT_mode"]
+    assert "physics_align" in [name for _data, name in mode_panel.props], mode_panel.props
+    settings.physics_align = protocol.AlignSimulator.KINEMATIC
+    aligned = len(sent("CreateSession")) + 1
+    assert bpy.ops.mocap.create_session() == {"FINISHED"}
+    pump(lambda: len(sent("CreateSession")) == aligned)
+    options = protocol.variant_payload(sent("CreateSession")[-1])
+    assert options["align"] == {"simulator": "Kinematic"}, options
+    settings.physics_align = "none"
+    # The toggles were left on, and nothing was pressed: the new session is asked for their
+    # streams by the session hook, the body among them now that no refusal stands.
+    pump(lambda: len(naming_body()) == 2)
+    assert subscriptions()[-1] == ["Poses", "Frames", "Body"], subscriptions()
+    pump(lambda: runtime.rig_described and runtime.rig.names == tuple(JOINTS))
+    assert runtime.body_refusal is None, runtime.body_refusal
+
+    # The mock simulates nothing, so the body is sent by hand: one of each shape, a pad and a
+    # contact. What a real daemon's body is made of is `test_daemon_launch.py`'s.
+    daemon.event(
+        {
+            "Body": {
+                "session": 4,
+                "body": {
+                    "track_id": 1,
+                    "frame_index": 0,
+                    "timestamp": 0.0,
+                    "links": [
+                        {"Capsule": {"a": [0.1, 0.9, 0.0], "b": [0.1, 0.5, 0.05], "radius": 0.06}},
+                        {
+                            "Box": {
+                                "centre": [0.1, 0.04, 0.08],
+                                "rotation": [0.0, 0.0, 0.0, 1.0],
+                                "half": [0.05, 0.04, 0.12],
+                            }
+                        },
+                        {"Sphere": {"centre": [0.0, 1.6, 0.0], "radius": 0.1}},
+                    ],
+                    "pads": [{"link": 1, "centre": [0.1, 0.03, -0.04], "radius": 0.03}],
+                    "contacts": [
+                        {
+                            "link": 1,
+                            "position": [0.1, 0.0, 0.08],
+                            "normal": [0.0, 1.0, 0.0],
+                            "force": 380.0,
+                            "depth": 0.001,
+                        }
+                    ],
+                },
+            }
+        }
+    )
+    pump(lambda: runtime.bodies)
+    body = runtime.bodies[1]
+    segments, segment_colours = overlay.body_segments(body)
+    positions, colours = overlay.physical_geometry(settings)
+    # Two vertices a segment, in Blender's axes and the scene's units, through `convert`.
+    assert len(positions) == len(colours) == 2 * len(segments) > 0, len(positions)
+    unit_scale = bpy.context.scene.unit_settings.scale_length
+    assert positions[0] == convert.position_to_blender(segments[0][0], unit_scale)
+    assert positions[-1] == convert.position_to_blender(segments[-1][1], unit_scale)
+    assert {overlay.BODY_COLOUR, overlay.PAD_COLOUR, overlay.CONTACT_COLOUR} == set(colours)
+    print(f"BODY-LINES {len(segments)} segment(s), {len(positions)} vertices")
+    body_panel = draw_all("a body on the wire")["MOCAP_PT_debug"]
+    assert "Physical Body, track 1: 3 link(s), 1 pad(s), 1 contact(s)" in (
+        body_panel.labels
+    ), body_panel.labels
+
+    # The shader and the batches, which `gpu.init()` makes reachable in `-b` (measured). The
     # addon never calls `init` itself; a Blender that cannot give one is a printed reason.
+    # Both primitives are built: points for the fused skeleton, lines for the body.
+    fused = overlay.fused_geometry(settings)
+    assert fused[0], "the fused skeleton has nothing to build a batch from"
     try:
         import gpu
 
         gpu.init()
-        shader, batch = overlay.batch_for(*overlay.fused_geometry(settings))
+        shader, batch = overlay.batch_for(*fused)
+        assert shader is not None and batch is not None
+        shader, batch = overlay.batch_for(
+            positions, colours, overlay.PRIMITIVE[overlay.PHYSICAL]
+        )
         assert shader is not None and batch is not None
         print("OVERLAY-GPU-OK")
     except Exception as exc:  # no GPU here: a reason, not a failure
         print(f"OVERLAY-GPU-SKIPPED {type(exc).__name__}: {exc}")
 
-    # Switching an overlay off takes its handler away again.
+    # Switching an overlay off takes its handler away again, and only its own.
     settings.show_fused_skeleton = False
     assert not overlay.enabled(overlay.FUSED)
-    assert overlay.enabled(overlay.CONFIDENCE), "the other overlay was taken down too"
-
-    # The Physical Body is the toggle with no stream behind it: `StreamKind` is Frames, Poses,
-    # Engine and Governor, and none of them is a body state. It installs no handler, and the
-    # panel says the reason rather than leaving a control that quietly does nothing.
-    settings.show_physical_body = True
-    assert overlay.PHYSICAL not in overlay.KINDS
+    assert set(overlay.HANDLERS) == {overlay.CONFIDENCE, overlay.PHYSICAL}, sorted(
+        overlay.HANDLERS
+    )
+    settings.show_physical_body = False
     assert set(overlay.HANDLERS) == {overlay.CONFIDENCE}, sorted(overlay.HANDLERS)
-    physical_panel = draw_all("the physical body toggle on")["MOCAP_PT_debug"]
-    assert "the Physical Body is not on the wire: no stream carries it" in (
-        physical_panel.labels
-    ), physical_panel.labels
 
     # -- the Bake panel's own button, which no test had pressed before --------------------
     settings.bake_start = 0
@@ -1063,12 +1398,11 @@ try:
     assert runtime.bake is not None, "mocap.bake started no writer"
     assert runtime.bake.bone_names is not None, "the bake ignored the bone map"
     # The layer partition's joint groups are the daemon's answer, handed to the writer.
-    assert runtime.bake.groups == tuple(j["group"] for j in DESCRIBED_RIG["joints"][:3]) + (
-        protocol.JointGroup.OTHER,
-    ), runtime.bake.groups
-    assert (
-        runtime.bake.bone_names[rigmap.CANONICAL_INDEX["upper_arm_l"]] == "mixamorig:LeftArm"
-    )
+    assert runtime.bake.groups == GROUPS, runtime.bake.groups
+    assert runtime.bake.bone_names[JOINT_INDEX["upper_arm_l"]] == "mixamorig:LeftArm"
+    # The bake writer keys by the same list the applier drives by (`ADD-10`): the session's.
+    assert len(runtime.bake.bone_names) == len(JOINTS), len(runtime.bake.bone_names)
+    assert runtime.bake.bone_names[JOINT_INDEX["thigh_r"]] == "mixamorig:RightUpLeg"
     pump(lambda: runtime.last_bake is not previous)
     assert runtime.bake is None
     # This daemon streams no poses, so the bake is empty -- and says so rather than claiming a
@@ -1178,6 +1512,36 @@ try:
         settings.send_armature = False
     finally:
         blind.stop()
+    # -- a daemon that predates physics alignment: it is not asked for any (`ADD-2`) ------
+    # `SessionOptions::align` is an ignorable field, so an older daemon would decode the
+    # session, skip the request and create it unaligned -- and the Physical Body overlay would
+    # then sit empty with nothing said. The client refuses instead, before a byte goes out.
+    assert bpy.ops.mocap.disconnect() == {"FINISHED"}
+    unaligned = MockDaemon(handler=serve, capabilities=NO_ALIGN_CAPABILITIES).start()
+    try:
+        settings.socket_path = unaligned.socket_path
+        assert bpy.ops.mocap.connect() == {"FINISHED"}
+        runtime.client.wait_until_connected(timeout=30.0)
+        assert not runtime.client.supports(protocol.CAPABILITY_SESSION_ALIGN)
+        settings.physics_align = protocol.AlignSimulator.KINEMATIC
+        unaligned_panel = draw_all("a daemon that cannot align")["MOCAP_PT_mode"]
+        assert any(
+            "does not advertise session_align" in t for t in unaligned_panel.labels
+        ), unaligned_panel.labels
+        refuses(
+            bpy.ops.mocap.create_session,
+            "does not advertise 'session_align'",
+            "create_session asking an older daemon to align",
+        )
+        unaligned_sent = [
+            protocol.variant_name(protocol.variant_payload(m)["command"])
+            for m in unaligned.received
+            if protocol.variant_name(m) == "Request"
+        ]
+        assert "CreateSession" not in unaligned_sent, unaligned_sent
+        settings.physics_align = "none"
+    finally:
+        unaligned.stop()
     assert bpy.ops.mocap.disconnect() == {"FINISHED"}
     settings.socket_path = daemon.socket_path
 
@@ -1231,10 +1595,14 @@ class HeadlessUI(unittest.TestCase):
             json.dumps(
                 {
                     "bones": MIXAMO,
+                    "bone_joints": dict(MIXAMO_JOINTS),
+                    "factors": FACTORS,
                     "refusal": REFUSAL,
+                    "body_refusal": BODY_REFUSAL,
                     "rig": DESCRIBED_RIG,
                     "older_capabilities": OLDER_CAPABILITIES,
                     "no_armature_capabilities": NO_ARMATURE_CAPABILITIES,
+                    "no_align_capabilities": NO_ALIGN_CAPABILITIES,
                 }
             )
         )
@@ -1242,10 +1610,22 @@ class HeadlessUI(unittest.TestCase):
         calibration.write_text(json.dumps(CALIBRATION))
         take = work / "take.take"
         take.write_text("not a take: no operator here reads one")
-        # The stand-in daemon the launch operator starts: it creates the socket path it is
-        # given (`--socket <path>` is $1/$2 here) and stays up until it is stopped.
-        fake = work / "fake-daemon.sh"
-        fake.write_text('#!/bin/sh\ntouch "$2"\nexec sleep 300\n')
+        # The stand-in daemon the launch operator starts: it binds the socket it is given
+        # (`--socket <path>`) and stays up until it is stopped. Binding is the point: the
+        # launcher's readiness check is a connect that succeeds (`DEC-25`), so the earlier
+        # stand-in, which only created a file at the path, was never ready and this session
+        # stopped at the launch.
+        fake = work / "fake-daemon.py"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import socket, sys, time\n"
+            'path = sys.argv[sys.argv.index("--socket") + 1]\n'
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.bind(path)\n"
+            "s.listen(1)\n"
+            "while True:\n"
+            "    time.sleep(0.05)\n"
+        )
         fake.chmod(0o755)
         env = dict(
             os.environ,

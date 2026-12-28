@@ -34,8 +34,10 @@ __all__ = [
     "ADDON_PACKAGE",
     "preferences",
     "daemon_path",
+    "session_joints",
     "bone_overrides",
     "bone_names",
+    "session_align",
     "channel_targets",
     "proportion_fit",
     "scene_armature",
@@ -131,10 +133,10 @@ def _sync_overlays(_self, context) -> None:
 
     settings = context.scene.mocap if context.scene is not None else None
     overlay.sync(settings)
-    # The fused skeleton is the one overlay whose data has to be *asked* for: `Event::Frame` is
-    # the Perception Stream, which a session sends only to a subscriber.
-    if settings is not None and settings.show_fused_skeleton:
-        overlay.request_streams()
+    # Two overlays draw data that has to be *asked* for: `Event::Frame` is the Perception
+    # Stream and `Event::Body` the Physical Body, and a session sends either only to a
+    # subscriber. One `Subscribe` names both, because a `Subscribe` replaces.
+    overlay.request_streams(settings)
 
 
 class MocapSettings(bpy.types.PropertyGroup):
@@ -232,7 +234,9 @@ class MocapSettings(bpy.types.PropertyGroup):
         name="Use the bone map",
         description=(
             "Drive the bones named in the map instead of zipping poses onto pose bones by "
-            "index. Off keeps the baseline behaviour, which ADD-6 has yet to decide"
+            "index. The map is against the session's own rig as the daemon described it "
+            "(DEC-13), or the Canonical Rig's joints while nothing is connected. Off zips "
+            "by index, which is right only for an armature in the rig's own bone order"
         ),
         default=False,
     )
@@ -240,9 +244,8 @@ class MocapSettings(bpy.types.PropertyGroup):
         name="Send fitted proportions",
         description=(
             "Create the session with a target character carrying the proportion fit "
-            "(SessionOptions::target). Off by default for the same reason the bone map is: a "
-            "session driving a fitted character describes a rig of its own, and which bones of "
-            "a Rigify rig mocap should drive is still undecided (ADD-6)"
+            "(SessionOptions::target). Off by default: a session driving a fitted character "
+            "describes a rig of its own, which the bone map then follows (ADD-10)"
         ),
         default=False,
     )
@@ -314,15 +317,39 @@ class MocapSettings(bpy.types.PropertyGroup):
         default="BEZIER",
     )
 
-    # Debug overlays. Two draw (`ui/overlay.py`); the Physical Body has no stream to draw
-    # from, which the Debug panel says rather than leaving a dead toggle (`ADD-2`).
+    # Physics alignment (`DMN-21`), which is what gives a session a Physical Body at all.
+    physics_align: bpy.props.EnumProperty(
+        name="Physics alignment",
+        description=(
+            "Ask the daemon to play the solved motion on the Physical Body and refine it "
+            "(SessionOptions::align). A session that aligns is the only kind with a body for "
+            "the Debug panel's Physical Body overlay to draw"
+        ),
+        items=[
+            ("none", "Daemon default", "Ask for nothing; the daemon aligns only if it was started to"),
+            (
+                protocol.AlignSimulator.KINEMATIC,
+                "Kinematic",
+                "The dependency-free stand-in: the body follows the reference and cannot fall",
+            ),
+            (
+                protocol.AlignSimulator.RAPIER,
+                "Rapier",
+                "The multibody solver, on a daemon that advertises align_rapier",
+            ),
+        ],
+        default="none",
+    )
+
+    # Debug overlays (`ui/overlay.py`). All three draw, each from a stream of its own.
     show_physical_body: bpy.props.BoolProperty(
         name="Physical Body",
         description=(
-            "Nothing is drawn: no protocol stream carries the simulated body. StreamKind is "
-            "Frames, Poses, Engine and Governor, and none of them is a BodyState"
+            "Draw the body the session's physics alignment simulates (Event::Body) as a "
+            "wireframe of its collision shapes. It exists only while the session aligns"
         ),
         default=False,
+        update=_sync_overlays,
     )
     show_fused_skeleton: bpy.props.BoolProperty(
         name="Fused skeleton",
@@ -380,28 +407,90 @@ def daemon_path(context) -> str:
     return getattr(prefs, "daemon_path", "") or ""
 
 
-def bone_overrides(settings) -> dict:
-    """`{joint: bone}` from the editable bone map, skipping the rows nothing was picked for."""
+def session_joints() -> rigmap.JointList:
+    """The joints the bone map is built against: the session's own, as the daemon described them.
+
+    `ADD-10`, on [DEC-13]'s ruling that what the daemon describes is the contract. While a
+    description is in hand it is `runtime.rig` -- the answer to `DescribeRig` for the active
+    session, which is that session's character when it drives one of its own (`CORE-11`) and
+    the daemon's rig otherwise -- and its joint *order* is `PoseFrame.pose.rotations`' order,
+    which is the whole reason this matters: a 53-joint session's `thigh_r` is rotation 50, and
+    the canonical list hands index 50 to a toe.
+
+    With nothing described -- not connected, a daemon without `describe_rig`, or **an
+    answer still in flight** -- it is `rigmap.CANONICAL`, the fallback Character setup has
+    always worked against. The in-flight case is a window, not a state: a new session's
+    description is asked for the moment the session exists, and the operators that would
+    *record* something against the wrong list (Map bones, Bake) refuse while
+    `runtime.rig_pending`. A pose applied inside that window is mapped by the fallback. The one
+    function, so the panel, the operator, the applier, the bake writer, the confidence overlay
+    and the proportion fit cannot index by two different lists.
+    """
+    return rigmap.joint_list(runtime.rig)
+
+
+def bone_overrides(settings, joints=None) -> dict:
+    """`{joint: bone}` from the editable bone map, skipping the rows nothing was picked for.
+
+    `joints` is the `rigmap.JointList` the rows are read against: the session's by default
+    (`session_joints`). A row naming a joint that list does not have is skipped, which is how
+    a map edited against one rig degrades against another instead of driving a wrong index.
+    """
+    index = (session_joints() if joints is None else joints).index
     return {
         entry.joint: entry.bone
         for entry in settings.bone_map
-        if entry.bone and entry.joint in rigmap.CANONICAL_INDEX
+        if entry.bone and entry.joint in index
     }
 
 
 def bone_names(settings):
     """Pose-bone name per joint index, or `None` to zip poses onto pose bones by index.
 
-    `None` is the baseline behaviour and the default: which bones a Rigify rig should be driven
-    through is still `ADD-6`'s question, so turning the map on is the user's choice. The applier,
-    the bake writer and the confidence overlay all resolve bones through this one answer, so
-    they cannot disagree about which bone a joint is.
+    The index is the **session's rig's** (`session_joints`), so entry `i` is the bone
+    `pose.rotations[i]` drives whatever rig the session described (`ADD-10`). The applier, the
+    bake writer and the confidence overlay all resolve bones through this one answer, so they
+    cannot disagree about which bone a joint is.
+
+    `None` -- `use_bone_map` off, the default -- is the index zip, which is right only where
+    the armature's own bone order is the rig's.
     """
     armature = settings.target_armature
     if not settings.use_bone_map or armature is None or armature.type != "ARMATURE":
         return None
-    mapping = rigmap.map_bones(list(armature.data.bones.keys()), bone_overrides(settings))
+    joints = session_joints()
+    mapping = rigmap.map_bones(
+        list(armature.data.bones.keys()), bone_overrides(settings, joints), rig=joints
+    )
     return [name or "" for name in mapping.by_index]
+
+
+def session_align(settings, supports=None):
+    """`SessionOptions::align` for a new session: `protocol.align_request(...)`, or `None`.
+
+    `None` -- the default -- asks for nothing, so the daemon's own default decides and the
+    message is byte for byte what it was before the field existed.
+
+    A request is **gated on `session_align`** although the field is ignorable, and the reason
+    is the one `session_target` gives for the armature: an older daemon would skip the key and
+    create the session *unaligned*, and a user who asked for alignment must not silently get a
+    session without it -- the Physical Body overlay would then stay empty with no refusal to
+    show. So a caller that would send is refused with `client.Unsupported` and nothing is
+    sent. `supports=None` means no handshake is in hand (a preview), which is not a licence to
+    skip the check: the operator that sends always passes the client's own.
+
+    Which *simulator* the daemon has is not judged here. A daemon without the solver refuses
+    `Rapier` when the session is created, by name, and those are the words a user should read.
+    """
+    if settings.physics_align == "none":
+        return None
+    if supports is not None and not supports(protocol.CAPABILITY_SESSION_ALIGN):
+        raise client_mod.Unsupported(
+            "this daemon does not advertise 'session_align', so it would create the session "
+            "without physics alignment and say nothing. Update the daemon, or set Physics "
+            "alignment back to the daemon's default"
+        )
+    return protocol.align_request(settings.physics_align)
 
 
 def proportion_fit(context):
@@ -417,22 +506,25 @@ def proportion_fit(context):
     (a daemon predating `CORE-12`). `proportions.fit` makes the last call itself, so there is
     one place that decides "can I fit?" rather than two.
 
-    **The joint-to-bone answer is the bone map's, keyed by name.** `map_bones` is called with no
-    `rig`, exactly as every other caller in this package does, so the map is against
-    `rigmap.CANONICAL_NAMES`; the fit then looks each *described* joint's name up in it. That
-    works because the map is keyed by joint name throughout, and it is why a fit needs no change
-    to the UI's bone matching -- threading `runtime.rig` into `map_bones` is `ADD-10` and is not
-    decided here. Named consequence: a session whose character **renamed** its joints
-    (`CORE-10`) has joint names the canonical map has no entry for, so its groups are reported
-    *not fitted* rather than fitted against the wrong bones. The fit a user makes is against the
-    daemon's own rig, which the addon describes on connect and which spells the canonical names.
+    **The joint-to-bone answer is the bone map's, against the described rig** (`ADD-10`):
+    `map_bones` is handed `session_joints()`, the same joint list the applier and the bake
+    writer index by, so the bones a group's ratio is measured on are the bones that group's
+    joints drive. It used to be the canonical map, with each described joint's name looked up
+    in it -- which fitted nothing for a session whose character **renamed** its joints
+    (`CORE-10`), because the canonical list had no entry for those names. Against the described
+    rig the names are matched as that rig spells them, by the same tolerant rule, so a renamed
+    character is fitted wherever its armature's bones can be told to be its joints, and
+    declined group by group where they cannot.
     """
     settings = context.scene.mocap
     armature = settings.target_armature
     if armature is None or armature.type != "ARMATURE":
         return None
     bones = list(armature.data.bones)
-    mapping = rigmap.map_bones([bone.name for bone in bones], bone_overrides(settings))
+    joints = session_joints()
+    mapping = rigmap.map_bones(
+        [bone.name for bone in bones], bone_overrides(settings, joints), rig=joints
+    )
     return proportions_mod.fit(
         runtime.rig,
         mapping.matched,
@@ -462,7 +554,11 @@ def scene_armature(context):
         unit_scale=context.scene.unit_settings.scale_length,
         name=armature.name,
         source=f"{armature_mod.SOURCE} '{armature.name}'",
-        like=armature_mod.like_hints([bone.name for bone in bones], bone_overrides(settings)),
+        # Against the canonical list, never the session's: `like` has to name a bone
+        # `Rig::canonical()` has, whatever rig the session describes.
+        like=armature_mod.like_hints(
+            [bone.name for bone in bones], bone_overrides(settings, rigmap.CANONICAL)
+        ),
     )
 
 

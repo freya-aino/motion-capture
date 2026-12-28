@@ -249,7 +249,7 @@ class Dispatch(unittest.TestCase):
 
 
 class WhatTheOverlaysRead(unittest.TestCase):
-    """`ADD-2`: the two overlays that can draw read what the dispatch now keeps.
+    """`ADD-2`: what the dispatch keeps for the fused-skeleton and confidence overlays.
 
     Both were being dropped on the floor before this: `Event::Frame` was not handled at all,
     and a pose frame's `confidence` reached the applier and nowhere else.
@@ -331,6 +331,133 @@ class WhatTheOverlaysRead(unittest.TestCase):
         self.runtime.client = client
         self.assertIsNone(self.runtime.subscribe(["Poses"]))
         self.assertEqual(client.requests, [])
+
+
+def body_event(track, frame_index, session=3):
+    """An `Event::Body` whose body is one sphere, which is enough to tell bodies apart."""
+    return {
+        "Event": {
+            "Body": {
+                "session": session,
+                "body": {
+                    "track_id": track,
+                    "frame_index": frame_index,
+                    "timestamp": frame_index / 30.0,
+                    "links": [{"Sphere": {"centre": [0.0, 1.0, 0.0], "radius": 0.1}}],
+                },
+            }
+        }
+    }
+
+
+class ThePhysicalBody(unittest.TestCase):
+    """`ADD-2`: what the dispatch keeps of `Event::Body`, and what a refusal of it costs."""
+
+    def setUp(self):
+        self.runtime = Runtime()
+        self.client = self.runtime.client = FakeClient(
+            [], capabilities={protocol.CAPABILITY_BODY_STREAM}
+        )
+        self.runtime.session = 3
+
+    def test_a_body_is_kept_per_track(self):
+        self.client._messages += [body_event(1, 0), body_event(2, 0)]
+        self.runtime.drain()
+        self.assertEqual(sorted(self.runtime.bodies), [1, 2])
+        self.assertEqual(len(self.runtime.bodies[1].links), 1)
+
+    def test_a_track_that_stopped_arriving_goes_with_the_next_frame(self):
+        """A frame's bodies come one event per track and nothing announces a track that has
+        gone, so a body older than the newest frame is dropped when that frame's arrives."""
+        self.client._messages += [body_event(1, 0), body_event(2, 0), body_event(2, 1)]
+        self.runtime.drain()
+        self.assertEqual(sorted(self.runtime.bodies), [2])
+        self.assertEqual(self.runtime.bodies[2].frame_index, 1)
+
+    def test_something_that_is_not_a_body_changes_nothing(self):
+        self.client._messages += [
+            body_event(1, 0),
+            {"Event": {"Body": {"session": 3, "body": None}}},
+        ]
+        self.runtime.drain()
+        self.assertEqual(sorted(self.runtime.bodies), [1])
+
+    def test_a_refused_body_keeps_the_daemons_words_and_resubscribes_to_the_rest(self):
+        """The daemon refuses the whole `Subscribe` and leaves the previous subscription in
+        place, so the streams named beside `Body` were not subscribed either."""
+        request_id = self.runtime.subscribe(["Poses", "Frames", "Body"])
+        self.client._messages.append(
+            {"Response": {"id": request_id, "result": {"Err": "session 3 does not align"}}}
+        )
+        self.runtime.drain()
+        self.assertEqual(self.runtime.body_refusal, "session 3 does not align")
+        self.assertEqual(self.runtime.last_error, "session 3 does not align")
+        self.assertEqual(
+            self.client.requests,
+            [
+                protocol.Commands.subscribe(3, ["Poses", "Frames", "Body"]),
+                protocol.Commands.subscribe(3, ["Poses", "Frames"]),
+            ],
+        )
+
+    def test_a_refusal_of_another_command_is_not_the_bodys(self):
+        self.runtime.subscribe(["Poses", "Body"])
+        self.client._messages.append({"Response": {"id": 99, "result": {"Err": "nope"}}})
+        self.runtime.drain()
+        self.assertIsNone(self.runtime.body_refusal)
+        self.assertEqual(len(self.client.requests), 1)
+
+    def test_a_refusal_of_a_subscription_without_the_body_is_not_the_bodys(self):
+        request_id = self.runtime.subscribe(["Poses", "Frames"])
+        self.client._messages.append(
+            {"Response": {"id": request_id, "result": {"Err": "no session 3"}}}
+        )
+        self.runtime.drain()
+        self.assertIsNone(self.runtime.body_refusal)
+        self.assertEqual(len(self.client.requests), 1)
+
+    def test_an_accepted_body_clears_an_earlier_refusal(self):
+        self.runtime.body_refusal = "an earlier session did not align"
+        request_id = self.runtime.subscribe(["Poses", "Body"])
+        self.client._messages.append({"Response": {"id": request_id, "result": {"Ok": "Ok"}}})
+        self.runtime.drain()
+        self.assertIsNone(self.runtime.body_refusal)
+
+    def test_a_new_session_forgets_the_last_ones_body_and_its_refusal(self):
+        self.client._messages.append(body_event(1, 0))
+        self.runtime.drain()
+        self.runtime.body_refusal = "session 3 does not align"
+        self.client._messages.append(
+            {"Response": {"id": 50, "result": {"Ok": {"SessionCreated": {"session": 4}}}}}
+        )
+        self.runtime.drain()
+        self.assertEqual(self.runtime.bodies, {})
+        self.assertIsNone(self.runtime.body_refusal)
+
+    def test_a_new_session_is_announced_once_the_old_ones_state_is_gone(self):
+        """`on_session` is where the UI re-asks for the overlays' streams: a subscription does
+        not carry over to a new session, and the hook must see the new session's state."""
+        self.runtime.body_refusal = "session 3 does not align"
+        seen = []
+        self.runtime.on_session = lambda: seen.append(
+            (self.runtime.session, self.runtime.body_refusal)
+        )
+        self.client._messages.append(
+            {"Response": {"id": 50, "result": {"Ok": {"SessionCreated": {"session": 4}}}}}
+        )
+        self.runtime.drain()
+        self.assertEqual(seen, [(4, None)])
+        # The hook is the UI's registration, not session state: a disconnect keeps it.
+        self.runtime.disconnect()
+        self.assertIsNotNone(self.runtime.on_session)
+
+    def test_disconnecting_forgets_the_body(self):
+        self.client._messages.append(body_event(1, 0))
+        self.runtime.drain()
+        self.runtime.body_refusal = "x"
+        self.runtime.disconnect()
+        self.assertEqual(self.runtime.bodies, {})
+        self.assertIsNone(self.runtime.body_refusal)
 
 
 def rig_reply(request_id, joints, skeleton_id="canonical55", face_set="arkit52"):

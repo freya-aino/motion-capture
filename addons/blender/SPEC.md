@@ -1,6 +1,6 @@
 # 07 Blender Addon
 
-Status: Python layer implemented, UI and packaging exercised in a headless Blender, the rig asked for rather than mirrored, deformation channels declared, the overlays drawn, the character's proportions fitted, the scene camera staged and the character's own armature streamable · Owner: freya · Last revised: 2026-12-15
+Status: Python layer implemented, UI and packaging exercised in a headless Blender, the rig asked for rather than mirrored, deformation channels declared, the overlays drawn, the character's proportions fitted, the scene camera staged and the character's own armature streamable · Owner: freya · Last revised: 2026-12-28
 
 ## Principle
 A **thin, pure-Python addon** with no native code. All computation lives in `mocap-daemon`; the addon only manages UI, scene data and a socket connection. This keeps GPU contexts and long-running work out of Blender's process.
@@ -29,7 +29,7 @@ A **thin, pure-Python addon** with no native code. All computation lives in `moc
 | Character setup | Choose target armature; name matching maps what it can and the bone-mapping UI (the Conformance panel) is where the rest is filled in, with a conformance report that warns on twist/helper bones, which are never driven; face blendshape mapping, the **deformation-channel declaration** that says what each channel drives, and two ways to say what the session drives: the **proportion fit** -- one ratio per bone group, measured against the rest geometry the daemon describes -- and the **whole armature, inline**, bone frames and all, for a character the fit's diff cannot express. One field carries one of them (`SessionOptions::target`). See "Character setup, measured", "The proportion fit" and "The armature the addon stands on" |
 | Style | Temperature slider `s`, text prompt field, camera selector, toggle squash/stretch. **Two kinds of camera, and the message carries one of them.** A camera from the pushed calibration is a *name* and wins, because it is the only name the daemon can resolve (`DMN-6`); a **scene camera** travels as geometry -- position, look-at and lens as `Style::view` (`CORE-6`, `DMN-14`, `ADD-11`) -- and a session staged by it really does differ from one staged by the calibration. See "The camera the addon can honestly offer" |
 | Bake | Bake result to keyframes/Actions (including deformation channels as bone scale / shape keys) with range, step and interpolation options. Implemented as one Action per layer on its own NLA track, plus a confidence channel; see "The bake". Keys are **reduced** when the daemon advertises `bake_reduce`: the addon asks for a reduction and keys the key set the daemon's `reduce` resolved to, with confidence left dense. **Bone scale now lands**: a channel declared onto a bone keys that bone's three `scale` components, with the value `mocap-rig`'s own `bone_scales` defines -- see "The deformation-channel declaration". |
-| Debug | Toggles for the Physical Body, the fused skeleton and the confidence overlay. **Two of the three draw** (`ui/overlay.py`): the fused skeleton from `Event::Frame`'s own joints and the confidence from the pose stream's per-joint values. The **Physical Body draws nothing and cannot**: no stream carries a simulated body, which the panel says rather than leaving a dead toggle (`ADD-2`) |
+| Debug | Toggles for the Physical Body, the fused skeleton and the confidence overlay. **All three draw** (`ui/overlay.py`): the fused skeleton from `Event::Frame`'s own joints, the confidence from the pose stream's per-joint values, and the **Physical Body** from `Event::Body`, as a wireframe of the collision shapes the session's physics alignment simulates. The body exists only while a session aligns ([DEC-41](../../docs/adr/dec-41-physics-refines-motion.md)), so on any other session the daemon refuses the stream and the panel shows its words (`ADD-2`) |
 
 ## Data mapping
 - Coordinate conversion Y-up ↔ Z-up and unit handling in one place in the addon.
@@ -119,10 +119,10 @@ Blender, and that is where everything verified lives.
 | `rigmap.py` | Canonical-joint name matching for an arbitrary armature, with the conformance report the UI edits: tolerant of case, separators, side spelling, zero padding and a small explicit synonym table, and refusing to guess a numbered spine segment. See "Character setup, measured". |
 | `calibration.py` | Reads the capture system's calibration file into the `Calibration` `PushCalibration` carries, validates its shape field by field, and reports which cameras can actually stage. It never estimates anything. |
 | `daemon.py` | Launching the daemon as a subprocess: bounded waits, readiness as the *socket* rather than the process, and every failure a message. See "Launching the daemon". |
-| `runtime.py` | The process-wide connection state and the event dispatch the modal timer drives: the bake writer handed over when `Event::JobFinished` arrives, `Event::BakeKeys` handed to the bake in flight when it names this job, the session and job ids adopted from `Reply::SessionCreated`/`JobStarted`, the daemon's `Err` kept verbatim, the last `Event::Frame` and the last frame's `confidence` for the overlays, which deformation channels have been seen, and the handle of a daemon the addon itself started. `ClientLike` is the client surface it uses, as a structural `Protocol`, so a test's stand-in client is a `Runtime.client` a type checker accepts. |
+| `runtime.py` | The process-wide connection state and the event dispatch the modal timer drives: the bake writer handed over when `Event::JobFinished` arrives, `Event::BakeKeys` handed to the bake in flight when it names this job, the session and job ids adopted from `Reply::SessionCreated`/`JobStarted`, the daemon's `Err` kept verbatim, the last `Event::Frame`, the last frame's `confidence` and the newest frame's `Event::Body` per track for the overlays, the daemon's refusal of the body stream and the re-`Subscribe` that follows it, the `on_session` hook the UI re-asks for the overlays' streams from, which deformation channels have been seen, and the handle of a daemon the addon itself started. `ClientLike` is the client surface it uses, as a structural `Protocol`, so a test's stand-in client is a `Runtime.client` a type checker accepts. |
 | `ui/` | The eleven panels of the feature table plus the Conformance, Proportions and Deformation channels child panels, their twenty operators, the scene properties and the addon preferences. Declarative; `bpy` is imported only from `register()`. |
 | `ui/bake.py` | The bake writer: one Action per layer on its own NLA track, Faceit shape-key keyframes, deformation channels -- shape key, custom property or bone scale, as declared -- and the confidence channel. See "The bake" below. |
-| `ui/overlay.py` | The two debug overlays that can draw, and the one that cannot: the fused skeleton from `Event::Frame`, the confidence from the pose stream, and the Physical Body, which no stream carries. The geometry is plain Python and the GPU is touched only inside the draw handler. See "The debug overlays". |
+| `ui/overlay.py` | The three debug overlays: the fused skeleton from `Event::Frame` and the confidence from the pose stream, as points, and the Physical Body from `Event::Body`, as the wireframe of its collision shapes. Also the one `Subscribe` the toggles share. The geometry is plain Python and the GPU is touched only inside the draw handler. See "The debug overlays". |
 
 ### Classifying a refusal
 The handshake branches on `Refused`'s `RefusalKind`, not on its wording: an `IncompatibleVersion`
@@ -307,9 +307,16 @@ joining them needs a real daemon inside the Blender session, which is `ADD-1`'s 
 ### The UI, and what a headless run cannot see
 `tests/test_headless_ui.py` is the other half of the headless coverage: it registers the addon in
 `blender -b` and, against the same in-process mock daemon, runs **every operator** and calls
-**every panel's `draw`**. It also drives the three parts of `ADD-2` that have landed -- the
-deformation-channel declaration, the overlays' handlers and the proportion fit -- each in its own
-section above.
+**every panel's `draw`**. It also drives the parts of `ADD-2` -- the deformation-channel
+declaration, the three overlays and the proportion fit -- each in its own section, and it is
+where `ADD-10` is asserted: the mock describes a character rig whose joint order is **not** the
+canonical one, and the bone map, the applier, the bake writer and the fit are all held to that
+description ("The bone map follows the session's rig").
+
+One thing about the session itself: it had stopped running. Its stand-in for a launched daemon
+was a shell script that created a *file* at the socket path, and since `DEC-25` readiness is a
+connect that succeeds, so the launch timed out and nothing after it ran -- reproduced on the
+commit this work started from, before any change. The stand-in now binds the socket.
 
 Every operator, both ways round. Each one is run with nothing connected and has to refuse with a
 message -- Blender turns an operator's `{'ERROR'}` report into a `RuntimeError` when it is called
@@ -339,7 +346,7 @@ some state, so no operator is UI nobody can reach.
 | --- | --- | --- |
 | `MOCAP_OT_stream`'s `RUNNING_MODAL` path and `modal` | A modal operator needs `window_manager.event_timer_add(window=...)` and a window to deliver events; `blender -b` has neither. Its `invoke` refusal and its `cancel` *are* called directly. | The timer body is `runtime.drain(apply_pose=...)`, which both headless sessions drive on the main thread exactly as the timer would. |
 | Blender's layout engine | Laying out a region needs a window and a GPU. The recording layout above flattens `row`/`column`/`box`. | Nothing. What a `draw` asks for is asserted; whether Blender arranges it legibly is not. |
-| `GPUBatch.draw` for the two overlays | A draw needs a region and a view matrix. The handlers, the shader and the batch *are* built here, after the session's own `gpu.init()`; this one call is not made. | Everything above it: see "The debug overlays". |
+| `GPUBatch.draw` for the three overlays | A draw needs a region and a view matrix. The handlers, the shader and the batches -- a `POINTS` one and the body's `LINES` one -- *are* built here, after the session's own `gpu.init()`; this one call is not made. | Everything above it: see "The debug overlays". |
 | The addon preferences | `context.preferences.addons` has no entry for a checkout registered by calling `register()`. | `tests/test_packaging.py`, which installs the built zip and reads the preference through the real addon entry. |
 
 Two defects in `runtime.py` were found by running the operators and are fixed. `Reply::SessionCreated`
@@ -372,10 +379,71 @@ is the daemon's own message.
 **What the map changes, and what it deliberately does not.** With `use_bone_map` on, the applier
 writes each joint's rotation to the bone the map names and the root to the mapped root bone, and
 the bake writer is handed the same list so its keys land on the bones the poses were written to.
-Off -- the default -- both zip onto pose bones by index, exactly as before, because which bones a
-Rigify rig should be driven through was `ADD-6`'s question, decided by [DEC-13](../../docs/adr/dec-13-driven-bones.md) (the deform
-bones), and making the map the default is `ADD-10`'s wiring rather than this item's. The UI session asserts the difference: with the map on, a rotation lands on
-`mixamorig:LeftArm` by name while the bone at that joint's *index* stays at rest.
+Off -- the default -- both zip onto pose bones by index, which is right only for an armature whose
+own bone order is the rig's. Which bones a Rigify rig should be driven through was `ADD-6`'s
+question, decided by [DEC-13](../../docs/adr/dec-13-driven-bones.md) (the deform bones), and
+which *joint list* the map is built against is the next section. The default itself is left
+alone: turning the map on for every scene changes what existing scenes do, and that is the
+owner's switch to flip, not a side effect of wiring.
+
+### The bone map follows the session's rig
+`ADD-10`. The map used to be built against `rigmap.CANONICAL_NAMES` everywhere in the UI, whatever
+rig the session had described. It is now built against **the session's own rig** --
+`properties.session_joints()`, which is `runtime.rig` as `Reply::Rig` described it and the
+canonical list only while nothing is described -- by every caller that turns a joint into a bone:
+the Map bones operator, the Conformance panel, `properties.bone_names` (so the applier, the bake
+writer and the confidence overlay, which all take their bones from it) and the proportion fit.
+[DEC-13](../../docs/adr/dec-13-driven-bones.md) is the ruling: what the daemon describes is the
+contract.
+
+**Why it matters is an index.** `PoseFrame.pose.rotations` is in the described rig's order. A
+session driving the toe-less character has 53 joints, its `thigh_r` is rotation 50, and the
+canonical list calls index 50 `toe_l`. A canonical-indexed map sends the right thigh's rotation
+to the left toe and every later joint to its neighbour, with nothing raised.
+
+**Asserted in the UI session, on a fixture rebuilt for it.** The mock's described rig was four
+diagnostic joints; it is now the Canonical Rig's own joints and rest geometry, read from
+`crates/mocap-rig/data` at test time, **without the two toes** and with one joint appended in a
+group the addon has never heard of -- 54 joints whose order parts from the canonical one at
+index 50. (It is not `Rig::toeless()`: that profile also folds the toe into the foot, and the
+fixture keeps the foot's own rest bone.) Against it, on the Mixamo armature:
+
+- Map bones writes **54 rows in the described order**, and reports `48/54 joints mapped, 6
+  unmapped, 2 helper bone(s), never driven, 4 unused bone(s)` -- the two toe bones are bones this
+  rig has no joint for. Every automatic match is checked against a pairing written out by hand
+  in the test. With `chest` and `upper_chest` then picked by hand it is `50/54`.
+- The applier is given a rotation at index 50 and it lands on `mixamorig:RightUpLeg`; the left
+  toe, which the canonical list has at 50, and the right shin, which this rig has at the
+  canonical `thigh_r`'s 51, both stay at rest.
+- The bake writer's bone list is 54 long and has `mixamorig:RightUpLeg` at 50.
+- Map bones **refuses while a description is in flight**, as Bake does and for its reason: the
+  rows would be written against the fallback for that one press.
+
+**A session driving the armature's own bones gets the identity map.** For such a session
+(`ADD-12`) the described joints *are* the armature's bone names. The tolerant name match alone is
+wrong for that in two ways -- a bone the rig has under a helper's name would be set aside as
+*never driven* although the daemon drives it, and two bones that reduce to one stem would both
+claim one joint -- so `rigmap.map_bones` now takes **an exact spelling first**: a bone spelled
+exactly as this rig spells a joint is that joint, before the helper rule or the stem match is
+asked, and a tolerant match never takes a joint an exact one has. Both cases are in
+`tests/test_rigmap.py`, and the UI session has the mock describe the Mixamo armature's 54 bones
+and asserts the map is the identity, `mixamorig:LeftToe_End` included. On the **real** daemon's
+description of the 159-bone metarig the map is the identity too -- and the measurement there is
+that the tolerant match alone already gives it (0 helper-named bones, 0 contested stems), so
+that run shows the wiring and is not evidence for the rule.
+
+**Rows outlive the session they were mapped in**, because they are scene data. Rows naming
+joints the current rig does not have are skipped rather than applied to another index, and the
+Conformance panel says `these rows were mapped against another rig; run Map bones again`
+whenever the rows' joints are not the described rig's. Asserted across an armature session and
+back.
+
+**What this does not do.** `use_bone_map` and `send_proportions` still default to off. The `like`
+hints and `scene_armature` stay against the canonical list on purpose (see "The armature the
+addon stands on"). Inside the window between a session being created and its description arriving, a
+pose is mapped by the canonical fallback -- the operators that *record* something refuse, the
+applier does not. And no headless run shows a mapped character moving correctly in a viewport:
+what is asserted is which bone each index writes to.
 
 **The proportion fit was blocked and is now written**, and the thing that unblocked it is the
 reply: `CORE-12` put `RigJoint.rest` on `RigDescription`, so the rig's rest measurements arrive
@@ -401,12 +469,19 @@ tail per bone; the character's is `armature.data.bones[...].length`, in scene un
 `proportions.measure` turns into metres. One ratio per group is exactly the shape
 `TargetProportions.group` carries, so nothing is reshaped on the way to the wire.
 
-**Measured, on the UI session's non-baseline rig.** The Mixamo armature's bones are a uniform
-0.1 m, and the described rig's pelvis is 8 cm and its `hand_l` 5 cm, so the fit comes out
-`torso 1.2500000186264504` and `hand 2.000000029802323` -- the trailing digits are Blender's
-`Bone.length` being computed in `f32`, which is worth seeing rather than rounding away. They are
-deliberately **two different numbers**: a fit that collapsed to one would pass a test built on a
-uniformly scaled character and be wrong on every real one.
+**Measured, on the UI session's non-baseline rig.** The Mixamo armature is built with each
+mapped bone a known factor times the described joint's rest length, a different factor per
+group, and the fit has to recover all seven: `torso 1.25000000178664`, `head
+1.0000000234854396`, `arm 1.0999999912246652`, `hand 2.000000075518603`, `finger
+0.8999999909325536`, `leg 1.2000000378936344`, `foot 0.7999999799162901`, against factors of
+1.25, 1.0, 1.1, 2.0, 0.9, 1.2 and 0.8 -- the trailing digits are Blender's `Bone.length` being
+computed in `f32`, which is worth seeing rather than rounding away. They are deliberately
+**different numbers**: a fit that collapsed to one would pass a test built on a uniformly
+scaled character and be wrong on every real one. `face` is declined, `0/3`: Mixamo has no jaw
+and no eyes. The torso is fitted only because `chest` and `upper_chest` were mapped by hand
+first -- with one of its four joints unmeasured a group is declined, not averaged -- and the
+feet are complete because the described rig has no toes, which is the fit following the
+description rather than the canonical list.
 
 **Lengths, not positions, and the axis map does not enter.** `Rig::with_proportions` multiplies a
 joint's *length* by its group's factor, so a ratio of lengths is the quantity the daemon will
@@ -456,25 +531,23 @@ rig's root height. Fitting that is a second measurement ("how tall", which `CORE
 joint's `head[1]` for) and it is not made here. A uniformly larger character is therefore fitted as
 eight equal group ratios, which differs from a `scale` fit in exactly that one quantity.
 
-**The joint-to-bone answer is the bone map's, keyed by name.** `properties.proportion_fit` calls
-`rigmap.map_bones` with no `rig`, exactly as every other caller in this package does, and the fit
-looks each *described* joint's name up in the result. That works because the map is keyed by joint
-name throughout and only the index comes from a joint list, so a fit needed no change to the UI's
-bone matching -- threading `runtime.rig` into `map_bones` is `ADD-10` and is **not** decided here.
-Named consequence: a session whose character renamed its joints (`CORE-10`) has names the
-canonical map has no entry for, so its groups are reported *not fitted* rather than fitted against
-the wrong bones. The fit a user makes is against the daemon's own rig, which the addon describes
-on connect and which spells the canonical names.
+**The joint-to-bone answer is the bone map's, against the described rig** (`ADD-10`).
+`properties.proportion_fit` hands `rigmap.map_bones` the session's own joint list, the one the
+applier and the bake writer index by, so the bones a group's ratio is measured on are the bones
+that group's joints drive. It used to be the canonical map with each described joint's name
+looked up in it, which fitted nothing for a character that **renamed** its joints (`CORE-10`).
+Against the described rig those names are matched as that rig spells them, by the same tolerant
+rule, and a group whose bones still cannot be told is declined as before. A renamed character
+is not in any test here, so that it now fits is the code's reading and not a measurement.
 
 **The answer has a route, and it is opt-in.** `protocol.session_options` gained `target` and
 `protocol.target_character` builds a `TargetCharacter` -- every field spelled, including the
 empty ones, because the Rust struct is `#[serde(deny_unknown_fields)]` and a key got wrong is a
 refused session rather than a character quietly missing a difference. `send_proportions` is
-**off by default**, for the same reason `use_bone_map` is: a session driving a fitted character
-describes a rig of its own, and turning it on by default waits on `ADD-10`, the UI wiring
-[DEC-13](../../docs/adr/dec-13-driven-bones.md) unblocked. What the target carries is **proportions only**: no `names` and no `mapping`, because
-which bone drives which joint is that same undecided question and a fit must not answer it by
-sending one.
+**off by default**: a session driving a fitted character describes a rig of its own, which the
+bone map now follows (`ADD-10`), and whether a fit should be sent without being asked is the
+owner's default to set. What the target carries is **proportions only**: no `names` and no
+`mapping`, because a fit measures lengths and must not also claim which bone drives which joint.
 
 **Asserted at both ends.** `tests/test_proportions.py` is the arithmetic and every decline, in
 plain CPython; the UI session is the fit on a real armature through real `bpy`, with the panel's
@@ -545,8 +618,9 @@ per-bone parameters from -- group, joint limits, rotation order, optionality -- 
 armature file carries none of those. It is a hint and not an identity claim (`IO-6`), kept one by
 where it comes from: `rigmap`'s name match, the same source `mocap_io::bvh::armature` uses, taken
 against `rigmap.CANONICAL` and never against a described rig. The field has to name a bone
-`Rig::canonical()` has (anything else is `RigError::UnknownBone`), and reaching for `runtime.rig`
-here would be `ADD-10`, which `ADD-6`'s decision unblocked and which still needs a Blender run. Measured on the metarig: **50 of 159**
+`Rig::canonical()` has (anything else is `RigError::UnknownBone`), so this is the one caller
+`ADD-10` deliberately left on the canonical list: `runtime.rig` may be a character's own rig,
+whose joint names are not canonical bones. Measured on the metarig: **50 of 159**
 bones carry a hint -- the 50 of 55 canonical joints `rigmap` matches on that rig, a number
 `tests/test_rigmap.py` owns -- and the hint is not cosmetic: the session's description comes back
 spread over **seven** joint groups -- `torso`, `face`, `arm`, `hand`, `finger`, `leg`, `foot`
@@ -607,12 +681,12 @@ deleted, 67 bones, and the reason is cost rather than taste: the retarget's per-
 with the bone count (10.2 s for 159 bones against 1.7 s for 67, debug build), while the
 description the criterion rests on costs 0.2 s at either size. Whole session: **3.9 s**.
 
-**What this does not do, named rather than implied.** It says which character the *daemon*
-drives. It does not decide which of the armature's bones the *addon* keys when those poses come
-back: the applier and the bake writer still index by the joint order unless the bone map is
-turned on, and wiring either to `runtime.rig` is `ADD-10`, which `ADD-6`'s decision unblocked. A session driving its
-own armature is the case that makes that wiring worth having, and it is deliberately still
-outstanding.
+**What it did not do, and what does now.** It says which character the *daemon* drives. Which
+of the armature's bones the *addon* keys when those poses come back is `ADD-10`'s: with the bone
+map on, the applier and the bake writer index by the session's described rig, and for this
+session that is the armature's own bones, each mapped to itself -- asserted on this session's
+real description (159 joints, the identity). With the map off they zip by index, which for an
+armature session is the same answer, since the description is in the armature's own order.
 
 ### The deformation-channel declaration
 The "Data mapping" line above puts the mapping of deformation channels onto shape keys and
@@ -676,52 +750,120 @@ deleted first, so "it went to the bone instead" is a measurement. The bake then 
 `["mocap_stretch_torso"]` curve.
 
 ### The debug overlays
-Three toggles, and after `ADD-2` **two of them draw**. The difference is not a preference:
+Three toggles, and **all three draw**, each from a stream of its own:
 
 | Toggle | What it draws | Where the data comes from |
 | --- | --- | --- |
-| Fused skeleton | The Perception Stream's own fused joints, as world-space points | `Event::Frame` -> `subjects[].body.joints`, which the dispatch now keeps as `runtime.frame`. It was being dropped on the floor: nothing handled `Event::Frame` at all. |
+| Fused skeleton | The Perception Stream's own fused joints, as world-space points | `Event::Frame` -> `subjects[].body.joints`, which the dispatch keeps as `runtime.frame`. It was being dropped on the floor: nothing handled `Event::Frame` at all. |
 | Confidence | The driven bones' heads, coloured along a red-to-green ramp | `PoseFrame.confidence`, kept as `runtime.confidence`. It reached the applier and nowhere else. |
-| Physical Body | **Nothing, and it cannot.** | No stream carries a simulated body: `StreamKind` is `Frames`, `Poses`, `Engine`, `Governor`, and `BodyState` appears nowhere in `crates/mocap-core/src/protocol.rs`. |
+| Physical Body | The body the session's physics alignment simulates, as a wireframe: each link's collision shape, the contact pads, and each ground contact as its normal | `Event::Body` on `StreamKind::Body` (`body_stream`), kept per track as `runtime.bodies`. |
 
-**The Physical Body toggle stays, and says so.** The Features table above asks for it, so
-removing it would lose the requirement; drawing the solved character instead and calling it the Physical Body
-would be an invention. So the Debug panel draws the reason -- "the Physical Body is not on the
-wire: no stream carries it" -- next to the toggle, and the overlay module's `KINDS` does not
-contain it, which is what the session asserts.
+**The Physical Body used to draw nothing, because nothing carried one.** `StreamKind` was
+`Frames`, `Poses`, `Engine` and `Governor`, and the toggle stayed with the reason drawn beside
+it, since drawing the solved character and calling it the Physical Body would have been an
+invention. The stream now exists (`crates/mocap-core/README.md`, *the Physical Body, as a
+stream*) and what is drawn is the daemon's own body: a capsule arrives as its two ends and a
+radius, a box as its centre, frame and half extents, a sphere as its centre and radius, all
+already posed in world space, so the addon holds no copy of `mocap-physics`' body and infers
+nothing. A capsule is drawn as a ring at each end, four lines down its side and two half
+circles over each cap; a box as its twelve edges; a sphere as three great circles; a pad as a
+sphere in a second colour; a contact as its normal at a fixed 0.1 m in a third -- fixed, because
+a length scaled by the force would need a scale nobody has chosen, on a figure the kinematic
+stand-in does not measure. The wireframe is built in the stream's own Y-up frame and each
+vertex crosses into Blender once, through `convert`.
 
-**Points, not segments.** A skeleton is lines only if something says which joint is whose parent,
-and nothing the addon receives does: `RigDescription` carries names and groups, a perception
-observation carries a `skeleton_id` whose topology lives in `mocap_core::topology`, and the addon
-mirrors neither (`ADD-8`). The confidence overlay *does* have the armature's hierarchy and still
-draws points, so that the two are read the same way.
+**The body exists only while the session aligns**
+([DEC-41](../../docs/adr/dec-41-physics-refines-motion.md)), and the addon can now ask for
+that: the Mode panel has **Physics alignment** (the daemon's default, `Kinematic` or `Rapier`),
+sent as `SessionOptions::align`. Left at the default it sends no `align` key at all, so the
+message is the one every session sent before. A request is gated on `session_align` although
+the field is ignorable, because an older daemon would skip it and create the session unaligned
+without a word, and the overlay would then sit empty with nothing to say why.
+
+**A session with no body says so, in the daemon's words.** Subscribing to `Body` on a session
+that does not align is refused -- `session N does not align, so it has no Physical Body to
+stream: ...` -- and the Debug panel shows that sentence. The daemon refuses the whole
+`Subscribe` and leaves the connection's previous one in place, so `Runtime` asks again for the
+streams named beside the body, and does not name the body to that session a second time. The
+panel tells the other empty cases apart as well: not connected, a daemon that does not
+advertise `body_stream` (to which the name is never sent, since it could not decode the
+message), no session, and a session that has sent no body yet. A link in a shape the addon
+cannot read is counted and reported, never drawn as some other shape.
+
+**What it is a picture of.** The body *the simulation holds*, in the session's world frame: the
+canonical body, not the session's character. The pose stream goes on through post-processing
+and retarget-out; the body does not. On a character of other proportions the two will not
+coincide, and on `Kinematic` the body is the reference re-posed, which cannot fall -- so what
+the overlay shows there is that alignment is running and where it has the body, not a
+measurement of the motion.
+
+**Points for two, lines for the third.** A skeleton is lines only if something says which joint
+is whose parent, and nothing the addon receives does: `RigDescription` carries names and groups,
+a perception observation carries a `skeleton_id` whose topology lives in `mocap_core::topology`,
+and the addon mirrors neither (`ADD-8`). The confidence overlay *does* have the armature's
+hierarchy and still draws points, so that the two are read the same way. The body is the case
+where the data states its own geometry, and its wireframe is those shapes and nothing between
+them: no link is joined to another, because the stream carries no hierarchy either.
 
 **An image-space observation is counted, not projected.** `Space::Image` positions are
 `[u, v, depth]` in a camera's pixels, which is not viewport geometry; projecting one needs
 intrinsics, and this addon estimates nothing about cameras. The Debug panel reports the count, so
 an overlay that draws nothing because every observation was 2D says why.
 
-**The fused skeleton has to be asked for**, and that is the one place a toggle sends a message:
-`Event::Frame` reaches a subscriber only, so switching it on sends `Subscribe` naming
-`Poses` *and* `Frames`. Both, because `Session::subscribe` **replaces** the connection's
-subscriber rather than adding to it, so asking for `Frames` alone would stop the poses the
-character is driven from. Nothing is unsubscribed when the overlay goes off, for the same reason.
+**Two of the three have to be asked for**, and that is the one place a toggle sends a message:
+`Event::Frame` and `Event::Body` reach a subscriber only. `Session::subscribe` **replaces** the
+connection's subscriber rather than adding to it, so there is **one** `Subscribe` for all the
+toggles (`overlay.streams`): `Poses` always, because asking for anything else alone would stop
+the poses the character is driven from, `Frames` while the fused skeleton is on, `Body` while
+the Physical Body is on and can be answered. Nothing is unsubscribed when an overlay goes off,
+for the same reason. A subscription does not carry over to a new session, so the UI registers
+`runtime.on_session` and asks again when one is created: a toggle left on draws on the next
+session without being touched, and a session with no toggle on is sent no `Subscribe` it did
+not get before.
 
 **What is covered, measured on the pinned Blender (5.2.3 LTS, `blender -b`).** The split between
 what a headless run can see and what it cannot is sharper here than the old "an overlay is a GPU
 draw handler, which no headless test could exercise" suggested:
 
 - `bpy.types.SpaceView3D.draw_handler_add` / `draw_handler_remove` **work with no window**, so
-  which handler each toggle installs, that switching one off leaves the other, and that
+  which handler each toggle installs, that switching one off leaves the others, and that
   `unregister()` leaves none behind are asserted against the real `SpaceView3D`;
 - `gpu.shader.from_builtin` and `gpu_extras.batch.batch_for_shader` **work after `gpu.init()`**
   (without it: `SystemError: GPU functions for drawing requires the gpu module to be
-  initialized`), so the session compiles the shader and builds the batch too. The addon never
+  initialized`), so the session compiles the shader and builds both batches too -- `POINTS` for
+  the fused skeleton and `LINES` for a body of one capsule, one box, one sphere, a pad and a
+  contact, which is 137 segments and 274 vertices. The addon never
   calls `gpu.init()` -- a Blender with a window has one already -- so that call is the test's,
   and a Blender that cannot give a GPU context prints `OVERLAY-GPU-SKIPPED <reason>` instead of
   failing;
 - `GPUBatch.draw` is the uncovered remainder, and it is **one call**: it needs a region and a view
   matrix. The two guards above it (overlay off, nothing to draw) are called in the session.
+
+**The Physical Body, end to end.** Three layers, and which is which matters:
+
+- `tests/test_overlay.py`, plain CPython: the wireframe's geometry by its properties -- every
+  vertex of a capsule one radius from its axis, including along each world axis; a box's twelve
+  edges along its own rotated axes; the colours; the conversion; which streams the toggles ask
+  for and the reason shown for each empty case. `tests/test_protocol.py` and
+  `tests/test_runtime.py` are the decode and the dispatch.
+- `tests/test_headless_ui.py`, real Blender, **mock** daemon: the toggle installs the handler;
+  an unaligned session's refusal reaches the panel verbatim, the other streams are re-asked
+  and the body is not asked for twice; `Physics alignment` puts `{"simulator": "Kinematic"}`
+  in `CreateSession`; the new session is subscribed by the hook with the toggles untouched; a
+  body sent by hand becomes the geometry, the panel line and the `LINES` batch; and a daemon
+  without `session_align` is refused in the client with nothing sent. The mock simulates
+  nothing -- the body there is a fixture.
+- `tests/test_daemon_launch.py`, **real** `mocap serve`, no Blender: an aligned Push session is
+  sent three frames of the rig's own rest pose and `Runtime` ends up holding the daemon's body
+  -- 52 links (46 capsules, 5 boxes, 1 sphere) and 2 pads, every one in a shape the addon
+  reads, with its wireframe standing between the floor and a head's height -- while the pose
+  stream keeps flowing; and an unaligned session's refusal is the daemon's own sentence, after
+  which a pushed frame's pose still arrives on the re-asked subscription. That body is the
+  **kinematic** stand-in's: this suite's daemon is built without the solver.
+
+What no layer has: a real body drawn in a real viewport. The real daemon's body is decoded
+outside Blender, and the body drawn inside Blender is a fixture; `GPUBatch.draw` is not called
+for either. Nothing here measures the stream's cost to a session's frame rate.
 
 **One gap, stated rather than hidden**: the handlers are synced from the toggles' own `update`
 callback and from nothing else, so a toggle saved *on* in a .blend installs no handler until it
@@ -730,8 +872,9 @@ asserting it needs a file load inside the headless session, which would destroy 
 session builds.
 
 The geometry is therefore kept out of the GPU path on purpose -- `fused_points`,
-`confidence_colour` and `point_geometry` are plain functions over plain dicts, asserted in
-`tests/test_overlay.py` outside Blender -- and the bones the confidence overlay colours come from
+`confidence_colour`, `point_geometry` and the body's `shape_segments`, `body_segments` and
+`body_lines` are plain functions over plain data, asserted in `tests/test_overlay.py` outside
+Blender -- and the bones the confidence overlay colours come from
 `properties.bone_names`, the same answer the applier and the bake writer use, so the overlay
 cannot disagree with them about which bone a joint is.
 
@@ -1018,20 +1161,21 @@ against the Rust default separately in `tests/test_clip.py`.
   refusal and its `cancel` are exercised; its timer body is `runtime.drain`, which both headless
   sessions drive on the main thread. Blender's layout engine is in the same position -- a
   `draw`'s *decisions* are asserted against real RNA, its arrangement is not drawn anywhere.
-- The **Physical Body overlay** draws nothing, and no amount of work in this addon would change
-  that: no protocol stream carries a simulated body (see "The debug overlays"). The other two
-  overlays draw. What stays uncovered is `GPUBatch.draw`, one call that needs a region.
+- The **Physical Body overlay** draws the body a session's alignment simulates, and has not
+  been *seen* drawing it: `GPUBatch.draw` needs a region, the real daemon's body is decoded
+  outside Blender and the one drawn inside is a fixture (see "The debug overlays"). It is the
+  canonical body in the session's world frame, not retargeted onto the character.
 - The **proportion fit** has landed and the **root's rest height** is the one measurement it does
   not make: `TargetProportions.scale` carries that and the fit leaves it at the identity, because
   a non-unit `scale` would also stretch the groups the fit declined to measure. The reason and the
   cost are in "The proportion fit"; fitting it is a second measurement with its own criterion, not
   a gap in this one.
-- A **character that renamed its joints** is not fitted, because the bone map is keyed by canonical
-  names until `ADD-10` threads the described rig through it. The fit says *not fitted* per group
-  rather than fitting against the wrong bones.
+- A **character that renamed its joints** is matched against its own described names since
+  `ADD-10`, and no test here has one, so whether it then fits is unmeasured.
 - Which bones a bake keys is decided ([DEC-13](../../docs/adr/dec-13-driven-bones.md): the
-  deform bones) and not yet wired. The bone map makes a non-baseline rig drivable *by name*, but
-  it is off by default and the applier's index zip is still the baseline path until `ADD-10`.
+  deform bones) and the bone map follows the session's described rig (`ADD-10`). The map is
+  still **off by default**, so the applier's index zip remains the path a scene gets until
+  `use_bone_map` is switched on; changing that default is the owner's call.
 - **Camera sources** are a plain text field and there are no preview thumbnails, until the
   external capture system's listing is defined. The *staging* camera is no longer in that
   position: a scene camera stages today (`ADD-11`, "The camera the addon can honestly offer").

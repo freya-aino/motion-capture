@@ -360,6 +360,40 @@ class AgainstADescribedRig(unittest.TestCase):
         self.assertEqual(mapping.overridden, {})
         self.assertIn("toe.L", mapping.unmatched)
 
+    def test_a_bone_spelled_exactly_as_a_joint_is_that_joint_even_under_a_helpers_name(self):
+        """`ADD-10`: a session driving an armature's own bones describes those bones as its
+        joints. One the rig has under a helper's name is still a joint the daemon drives, so
+        the helper rule -- which is a guess about a name -- does not get to set it aside."""
+        names = ["Hips", "DEF-spine", "LeftToe_End", "MCH-roll"]
+        self.assertTrue(all(rigmap.is_helper(n) for n in names[1:]))
+        mapping = rigmap.map_bones(names, rig=names[:3])
+        self.assertEqual(mapping.by_index, names[:3])
+        # A helper-named bone the rig does *not* have as a joint is still a helper.
+        self.assertEqual(mapping.helpers, ["MCH-roll"])
+        self.assertEqual(mapping.report().split(",")[0], "3/3 joints mapped")
+
+    def test_an_exact_spelling_settles_two_bones_that_reduce_to_one_stem(self):
+        """Without the rule both bones claim whichever joint the shared stem finds first, and
+        the map leaves that joint ambiguous and the other one empty."""
+        names = ["thumb.01.L", "f_thumb.01.L", "hand.L"]
+        described = rigmap.JointList(names)
+        self.assertEqual(described.match("f_thumb.01.L"), described.match("thumb.01.L"))
+        mapping = rigmap.map_bones(names, rig=names)
+        self.assertEqual(mapping.by_index, names)
+        self.assertEqual(mapping.ambiguous, {})
+
+    def test_a_tolerant_match_never_takes_a_joint_an_exact_spelling_has(self):
+        names = ["thumb.01.L", "Thumb_01_L"]
+        mapping = rigmap.map_bones(names, rig=["thumb.01.L"])
+        self.assertEqual(mapping.by_index, ["thumb.01.L"])
+        self.assertEqual(mapping.ambiguous, {})
+        self.assertEqual(mapping.unmatched, ["Thumb_01_L"])
+
+    def test_the_exact_rule_changes_nothing_for_a_character_that_spells_canonically(self):
+        """The canonical names were already their own match; the rule is a no-op there."""
+        mapping = rigmap.map_bones(rigmap.CANONICAL_NAMES)
+        self.assertEqual(mapping.by_index, list(rigmap.CANONICAL_NAMES))
+
     def test_the_module_level_match_is_still_the_canonical_one(self):
         """`stem` and `match_name` are the fallback's, so a caller with no rig is unaffected."""
         self.assertEqual(rigmap.match_name("mixamorig:LeftToeBase"), "toe_l")
