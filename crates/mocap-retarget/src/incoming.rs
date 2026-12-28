@@ -620,9 +620,9 @@ mod tests {
         let (mut root, mut angle, mut name, mut relaxed) = (0.0f32, 0.0f32, String::new(), 0);
         for _ in 0..20 {
             let mut pose = random_pose(&src.rig, &mut rng, 0.3);
-            for i in 0..src.len() {
+            for (i, rotation) in pose.rotations.iter_mut().enumerate().take(src.len()) {
                 if src.source(i).is_none() {
-                    pose.rotations[i] = Quat::IDENTITY;
+                    *rotation = Quat::IDENTITY;
                 }
             }
             let input = frame(&src.rig, pose);

@@ -121,14 +121,9 @@ pub struct Body {
 pub fn rig_height(rig: &Rig) -> f32 {
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
-    for i in 0..rig.len() {
-        let h = rig.joints[i].rest_head;
-        let t = add(
-            h,
-            rig.joints[i]
-                .rest_rotation
-                .rotate([0.0, rig.joints[i].length, 0.0]),
-        );
+    for joint in &rig.joints {
+        let h = joint.rest_head;
+        let t = add(h, joint.rest_rotation.rotate([0.0, joint.length, 0.0]));
         lo = lo.min(h[1]).min(t[1]);
         hi = hi.max(h[1]).max(t[1]);
     }
