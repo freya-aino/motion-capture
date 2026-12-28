@@ -39,7 +39,7 @@ CI/test matrix: CPU `flex` (always), Vulkan (software or hardware runner), and m
 Strategy: reuse best-practice pretrained backbones rather than training from scratch.
 1. Pick a small set per tier: **Transfer** is backbone-agnostic by measurement (ConvNeXt V2, DINOv2/DINOv3 ViTs, Sapiens as options; ViT support needs attention, positional embeddings and large-token inference in Burn); **Live** is whichever candidate wins the robustness bake-off ([vision survey](../../docs/research/vision-survey.md)), DINO-pretrained small models first. CNN details: ([vision survey](../../docs/research/vision-survey.md)): **ConvNeXt V2** for Transfer (start: V2-atto as in the prototype) and a **re-parameterised RepViT-class or MobileNetV4-class** student for Live, distilled from it. Heads: RTMDet-Ins-style segmentation, RTMW-style keypoints (coordinate classification), Multi-HMR-style SMPL-X. Port architectures, not AGPL code.
 2. Port architecture to Burn; convert weights from timm/PyTorch via `safetensors` (preferred) or ONNX import; a one-off Python script in `tools/` does the export, the Rust side only reads files.
-3. Verify with a parity test: same input tensor → feature maps within tolerance of the PyTorch outputs (golden tensors stored in the repo/test assets). `tests/convnext.rs` holds the harness, factored into `load_golden_pair` and `check_parity`; it skips cleanly when the files are absent, which is the state here (no PyTorch environment, no network). What is asserted without them: the harness runs end to end against synthetic golden files the test writes itself — self-consistent rather than authoritative, but the same code path, file names, tensor names, shape checks and tolerance — and it reports the first missing tensor, a wrong golden and a misshapen golden by name rather than passing. Separately, dropping any one tensor `tools/export_timm.py` writes makes the loader fail and name it, so a renamed weight cannot leave a layer silently randomly initialised, and a test reads the exporter script to pin the names the two sides share. `--random-init` is enough to generate the files and needs no pretrained download.
+3. Verify with a parity test: same input tensor → feature maps within tolerance of the PyTorch outputs (golden tensors stored in the repo/test assets). **This runs since 2026-12-28 (`BURN-3`)**, against goldens PyTorch wrote; the measurements, the commands and what is not covered are in [Parity against PyTorch](#parity-against-pytorch-burn-3). `tests/convnext.rs` holds the harness, factored into `load_golden_pair` and `check_parity`. A small randomly initialised pair is committed and always compared; the pretrained ConvNeXtV2-atto pair is 15 MB, is not committed, and its test skips when the files are absent, printing the command that produces them. Around the comparison: the harness is run against synthetic golden files the test writes itself — self-consistent rather than authoritative — to show that it reports the first missing tensor, a wrong golden and a misshapen golden by name rather than passing. Separately, dropping any one tensor `tools/export_timm.py` writes makes the loader fail and name it, so a renamed weight cannot leave a layer silently randomly initialised, and a test reads the exporter script to pin the names the two sides share.
 4. Fine-tune with the **two-step recipe** from the prototype: (a) freeze backbone, train head until converged; (b) unfreeze and fine-tune the whole network with a lower learning rate.
 
 Fine-tuning modes: two-step freeze/unfreeze, frozen backbone with lightweight adapters, low-rank adapters for large ViTs, and distillation from ViT teachers into CNN students. Re-parameterisation: multi-branch blocks train and are folded into plain convolutions at export, so inference graphs are fixed and quantisation-friendly. Op coverage to verify in Burn/CubeCL: depthwise conv, LayerNorm, GELU, GRN, RoIAlign.
@@ -510,6 +510,124 @@ calibration batch is seeded noise at a brightness of 2.0 to 2.5, so the input si
 80% empty for a symmetric scheme and the picture would change with images normalised the way a
 real preprocessing step normalises them.
 
+## Parity against PyTorch (`BURN-3`)
+
+Run for the first time on 2026-12-28, when the flake gained a PyTorch shell. **No numerical
+mismatch was found**: every comparison below agreed the first time its numbers were computed,
+at the level of `f32` rounding. Nothing in the port was changed.
+
+**Environment.** `nix develop .#torch` — Python 3.14.11, torch 2.15.0 (CPU build,
+`torch.cuda.is_available()` is false), timm 1.0.32, safetensors 0.8.0, all from the binary
+cache at the nixpkgs revision `flake.lock` pins. The Burn side is `flex`, as everywhere else
+in this file. Each golden file carries the versions that wrote it in its safetensors metadata,
+and the tests print that record.
+
+**What is compared, and on which weights.** Deviation is the absolute difference between the
+port's output and PyTorch's; *relative* divides the largest deviation by the largest magnitude
+in the PyTorch tensor, and is what the tests bound.
+
+| Module | PyTorch side | Weights | Output | Max abs | Mean abs | Relative |
+| --- | --- | --- | --- | --- | --- | --- |
+| `ConvNextV2` atto | timm `convnextv2_atto.fcmae_ft_in1k` | **pretrained**, downloaded | stride 8, `[2, 80, 28, 28]` | 1.5258789e-5 | 2.0798416e-7 | 8.33172e-7 |
+| | | | stride 16, `[2, 160, 14, 14]` | 2.670288e-4 | 9.74833e-7 | 2.9904677e-6 |
+| | | | stride 32, `[2, 320, 7, 7]` | 2.336502e-5 | 5.100589e-7 | 2.8681377e-6 |
+| `ConvNextV2`, widths 4/8/16/32, depths 1/1/2/1 | timm `convnextv2_atto` with those overrides | random init | stride 8, `[2, 8, 8, 8]` | 8.940697e-8 | 1.6680133e-8 | 1.6156065e-7 |
+| | | | stride 16, `[2, 16, 4, 4]` | 1.1920929e-7 | 2.2326276e-8 | 1.8310273e-7 |
+| | | | stride 32, `[2, 32, 2, 2]` | 1.1920929e-7 | 3.6816346e-8 | 2.2244667e-7 |
+| `YoloBackbone(32, 1, 3)` | legacy `model.Backbone` | random init | three maps | 1.7881393e-7 | 1.745957e-8 | 4.049068e-7 |
+| `PyramidTransformerHead` (16 channels, 5x5, 2 slots of 4, 2 heads) | legacy `model.PyramidTransformerHead` | random init | four predictions | 1.5497208e-6 | 3.3527613e-7 | 4.3056153e-7 |
+| `Detection(8, 2, 3)` | legacy `components.convolution.Detection` | random init | boxes and logits | 1.4901161e-7 | 2.3739972e-8 | 2.3162654e-7 |
+
+For the three legacy modules the row gives the worst output of each column, which are not
+always the same output. The inputs are `[2, 3, 224, 224]` uniform noise in `[0, 1]` for
+pretrained atto, `[2, 3, 64, 64]` for the small ConvNeXt and the backbone, and standard-normal
+feature maps for the two heads.
+
+**Two different claims.** The pretrained row says the port reproduces a released checkpoint:
+the name mapping, the layouts and the arithmetic, on weights someone trained. The random-init
+rows say only that the port computes the same function as the PyTorch code. For the legacy
+modules that is all that can be said — no trained legacy checkpoint exists — and it is what
+"forward-pass parity" of a ported block means. The three legacy modules between them contain
+every ported block: `ConvBlock`, `BottleneckBlock`, `C2f`, `Sppf`, `AttentionBlock`,
+`PyramidTransformer`, `LlLmAttention`. The eight sinusoidal tables of the head are *not* loaded
+from PyTorch: the port keeps its own and each is compared with the exported one (largest
+difference 4.7683716e-7), so the swapped-argument quirk below is confirmed as ported faithfully.
+
+**What is committed and what is not.** The four random-init pairs are committed under
+`tests/assets` (683 kB together) and their tests run everywhere, with no PyTorch:
+<!-- pinned-by: matches_timm_on_the_committed_random_init_goldens -->
+<!-- pinned-by: the_pyramid_transformer_head_matches_the_legacy_pytorch_head_on_exported_random_weights -->
+the pretrained atto pair is 15 MB of weights and 2 MB of goldens, is written to `target/golden`
+and is not committed, so `matches_timm_golden_activations` skips on a machine that has not
+exported it. The pretrained numbers above are therefore a measurement on one machine, not
+something default CI asserts.
+
+**Tolerances, and what they catch.** The bounds are relative: 3e-6 for the committed ConvNeXt
+pair, 1e-5 for pretrained atto, 1e-5 for the legacy modules. They were set by changing the port
+and measuring, because a tolerance that the likely mistakes fit under checks nothing:
+
+| Change made to the port | Pair | Relative deviation | Caught |
+| --- | --- | --- | --- |
+| LayerNorm epsilon 1e-5 instead of 1e-6 | pretrained atto | 1.9343128e-2 | yes |
+| | committed ConvNeXt | 2.9414808e-4 | yes |
+| GRN epsilon 1e-5 instead of 1e-6 | pretrained atto | 1.9550163e-5 | yes |
+| | committed ConvNeXt | 3.892817e-6 | yes, by a factor of 1.3 |
+| Head upsampling with `align_corners = false` | legacy head | 3.156511e-2 | yes |
+
+For the two LayerNorm rows the figure is the first output to fail, which is where the harness
+stops. The GRN row is the thin one: the committed pair distinguishes the two epsilons by a factor of
+1.3 over its bound, and the bound is 13 times the deviation measured on this machine, so a
+machine whose `flex` kernels round differently could fail it without the port being wrong.
+The upsampling row needed the exporter to change: at PyTorch's initial scale the attention
+output is a small correction to the residual it is added to, and the same mistake moved the
+head's outputs by only 3.8340488e-5. `tools/export_legacy.py` therefore scales the attention
+projections by 4, which is what makes that row 3.2e-2.
+
+**A test that could never run, ran, and failed.** `frozen_pretrained_backbone_trains_the_head`
+— step one of the two-step recipe, head-only training on the frozen pretrained atto — needs the
+pretrained weights, so it had only ever skipped. Its first run missed the bar it was written
+with: IoU 0.39668804 after 150 steps against a required 0.4. The head was learning and had not
+finished: on that fixed batch of four rectangles (seed 0, lr 0.02, `flex`) IoU is 0.26 after 50
+steps, 0.37 after 100, 0.40 after 150, 0.46 after 200, 0.79 after 250 and 0.94 after 300. The
+test now trains 250 steps and requires 0.5, against 0.7861071 measured. That is a finding about
+a step budget nobody had been able to measure, not about parity; it is also the only evidence
+here that the head learns from pretrained ConvNeXt features, and it is one batch of synthetic
+rectangles. The test takes minutes in a debug build and still skips without the pretrained pair.
+
+**Commands.**
+
+```sh
+# the pretrained pair (anonymous download from the Hugging Face hub), then the tests
+nix develop .#torch -c python3 tools/export_timm.py convnextv2_atto.fcmae_ft_in1k target/golden
+nix develop -c cargo test -p mocap-burn --test convnext -- --nocapture
+
+# regenerate the committed pairs (seeded; only needed if an exporter changes)
+nix develop .#torch -c python3 tools/export_timm.py convnextv2_atto crates/mocap-burn/tests/assets \
+    --random-init --name convnextv2_tiny --dims 4,8,16,32 --depths 1,1,2,1 --size 64
+nix develop .#torch -c python3 tools/export_legacy.py crates/mocap-burn/tests/assets
+nix develop -c cargo test -p mocap-burn --test legacy -- --nocapture
+```
+
+**Not covered.**
+- **Eval mode only.** BatchNorm runs on its running statistics (perturbed in the export so they
+  are not the identity) and stochastic depth is off. Training-mode behaviour is not compared.
+- **One input per pair, one backend.** Seeded noise, not photographs, at 224 for pretrained
+  atto; `flex` only. Nothing here says a `wgpu` forward pass agrees with PyTorch.
+- **`ConvNextConfig::femto` has never been compared with timm**; the harness accepts
+  `MOCAP_GOLDEN_MODEL=convnextv2_femto` and nobody has run it.
+- **Only the three maps the head consumes** (stages 1 to 3). The stem and stage 0 are compared
+  only through them, and the classifier head is not ported.
+- **Not the losses or the optimiser.** Wise-IoU is tested against this workspace's own oracle
+  and SAM by its own tests, neither against the legacy PyTorch implementations. `VqVae` in
+  `mocap-nn` ports the legacy architecture rather than its code and was not compared.
+- **`legacy/` does not import as it stands**: `motion_capture.utils.torchhelpers` imports
+  `quaternion` (numpy-quaternion), which the torch shell does not have and none of the exported
+  modules use. `tools/export_legacy.py` stubs that one module instead of editing `legacy/`.
+  `legacy/motion_capture/components/special.py` imports a `..core` package that does not exist
+  and was not needed.
+- The legacy `LL_LM_Attention` accepts `num_heads` and builds both its attention blocks with one
+  head regardless; the port does the same, and parity now confirms it.
+
 ## Known legacy quirks found while porting
 - The sinusoidal tables of `PyramidTransformer`/`LL_LM_Attention` are built with `d_model = length` and the sinusoid running over channels (argument order swapped). Ported faithfully (`mocap_vision::posenc::pyramid_positional_table`); whether to fix it is a modelling decision.
 - The head's initial predictor uses `C2f(..., 2, ...)` where the third argument is the kernel size, so the feature map shrinks by 4 in total; the deepest map must be at least 5x5 (validated).
@@ -622,7 +740,8 @@ than both sides scoring nothing.
 **What has never happened.** No distillation has ever run against a real teacher or real data.
 Both sides of every assertion above are this crate's own `BurnTrainer` on seeded-noise
 images carrying one fixed box, on `flex`. There is no Transfer teacher
-with converted pretrained weights (`BURN-3`'s goldens still skip) and, more to the point, the
+built from converted pretrained weights (the converted ConvNeXtV2-atto weights reproduce timm's
+activations since `BURN-3` ran, and nothing has distilled from them) and, more to the point, the
 Live student that would need distilling **does not exist**: the re-parameterised RepViT/MobileNetV4
 class student the `Backbones` section plans is unbuilt, the heads it would carry are `BURN-5`, and
 which backbone it should be is `VIS-7`'s bake-off. Nothing here says distillation produces a
@@ -645,7 +764,12 @@ because most of them need a device and a trained-for-a-few-steps model:
   usable, that a teacher weight of zero is a plain training step, and the zero self-gap. Around
   five seconds.
 - `checkpoint.rs` — the BatchNorm round trip and its failure mode.
-- `convnext.rs` — the weight loader and the parity harness (parity itself skips).
+- `convnext.rs` — the weight loader, the parity harness, parity with timm on the committed
+  random-init pair, and parity on the pretrained atto pair when it has been exported (it
+  skips otherwise and prints the command).
+- `legacy.rs` — parity of `YoloBackbone`, `PyramidTransformerHead` and `Detection` with the
+  legacy PyTorch modules, on committed random-init pairs, through a state-dict loader that
+  lives in the test and refuses a missing tensor by name.
 - `vit.rs` — the ViT backbone: the candidate configurations and their token shapes at full
   size, the two positional tables, the timm loader for all four layouts, parity against timm
   from committed goldens (which does not skip) and that a wrong port fails it, the pyramid, the
