@@ -44,6 +44,127 @@ Strategy: reuse best-practice pretrained backbones rather than training from scr
 
 Fine-tuning modes: two-step freeze/unfreeze, frozen backbone with lightweight adapters, low-rank adapters for large ViTs, and distillation from ViT teachers into CNN students. Re-parameterisation: multi-branch blocks train and are folded into plain convolutions at export, so inference graphs are fixed and quantisation-friendly. Op coverage to verify in Burn/CubeCL: depthwise conv, LayerNorm, GELU, GRN, RoIAlign.
 
+### ViT backbones (`BURN-4`)
+The bake-off's ViT candidates ([vision survey](../../docs/research/vision-survey.md): DINOv3
+ViT-S/16 and DINOv2 ViT-S/14) are one encoder, `vit::Vit`, under four configurations. They
+differ in how position enters and in a handful of timm tensor names, and in nothing else:
+
+| `VitConfig::` | timm model | Patch | Prefix tokens | Position | Query/key/value bias |
+| --- | --- | --- | --- | --- | --- |
+| `dinov3_vits16()` | `vit_small_patch16_dinov3` | 16 | class + 4 registers | axial rotary, temperature 100 | none |
+| `dinov3_vits16_qkvb()` | `vit_small_patch16_dinov3_qkvb` | 16 | class + 4 registers | axial rotary, temperature 100 | query and value |
+| `dinov2_vits14(grid)` | `vit_small_patch14_dinov2` | 14 | class | learned table, with a class entry | fused |
+| `dinov2_vits14_reg4(grid)` | `vit_small_patch14_reg4_dinov2` | 14 | class + 4 registers | learned table, patches only | fused |
+
+All four are width 384, depth 12, 6 heads, MLP ratio 4, pre-norm blocks with layer scale, and
+take images in `[0, 1]` (ImageNet normalisation is inside, as for `ConvNextV2`). The widths,
+names and LayerNorm epsilons (1e-5 for DINOv3, 1e-6 for DINOv2) were read off timm 1.0.32's own
+models, not recalled. Only the small size has a preset because only the small size is a Live
+candidate; a larger one is the same struct with other numbers.
+
+**Both positional schemes are required, so both are here.** The two families cannot share one:
+- **DINOv3: rotary** (`PosEmbed::Rope`). Nothing is learned or stored. Patch centres are
+  normalised per axis to `[-1, 1]`, and the per-head queries and keys of the *patch* tokens are
+  rotated in every block; the class and register tokens are not. The table is a function of the
+  grid (`vit::rope_table`), so one loaded model runs at any input that is a whole number of
+  patches — which is what makes a 224 px Live input and a 448 px one the same weights. Only the
+  inference-time table is ported: the coordinate shift/jitter/rescale DINOv3 *trains* with is
+  not, so fine-tuning here is without that augmentation.
+- **DINOv2: a learned absolute table** (`PosEmbed::Learned`), added once after the patch
+  embedding. The released table is 37x37 (518 px); `Vit::from_weights` resamples it **once, at
+  load time, in plain Rust** to the grid the config names (`vit::resample_pos_embed`: separable
+  bicubic, antialiased, corners not aligned — timm's `resample_abs_pos_embed`). The inference
+  graph therefore carries a fixed table and no interpolation op, and the resampled table is
+  bit-identical on every backend; the cost is that a DINOv2 model is built for one grid and
+  refuses another by name rather than re-interpolating per call. A class-embedded table's class
+  entry is folded into the class token at load: timm adds the two before the first block and
+  nothing else reads either.
+
+Attention is written out in `vit` rather than taken from `burn::nn::attention`: timm stores one
+fused `qkv` projection, and rotary position has to act between that projection and the dot
+product, which Burn's `MultiHeadAttention` does not expose. The blocks stay in this crate beside
+`ConvNextV2`'s rather than in `mocap-nn`, because their field layout is timm's checkpoint layout
+and not a framework-generic block; `mocap_nn::blocks::AttentionBlock` is post-norm with separate
+projections and could not load these weights.
+
+**What the heads get.** `Vit::forward` returns `VitTokens`: the prefix tokens, the patch tokens
+and the grid, with `map()` giving the `[B, 384, rows, cols]` map at the patch stride and
+`sequence()` timm's `forward_features` layout. A plain ViT has no hierarchy, and every head here
+takes three maps, so `VitBackbone` adds `VitPyramid` — ViTDet's simple feature pyramid reduced
+to one layer per level: a stride-2 transposed convolution, a 1x1 convolution and a stride-2
+convolution, giving half, one and two patch strides (8/16/32 at patch 16, 7/14/28 at patch 14)
+at the head's `C/4, C/2, C` widths. **That adapter is this crate's own and is never part of a
+checkpoint**; it is not DEIMv2's Spatial Tuning Adapter, and whether one layer per level is
+enough is a bake-off question, not something asserted here. `BackboneSpec::Vit` puts it under
+`Detector` and `BurnTrainer`. Freezing means something slightly different for it: for the two
+convolutional backbones the three maps are detached, for a ViT the *encoder's tokens* are, so
+the adapter still trains (`freezing_the_encoder_still_trains_the_pyramid_adapter`: the tokens
+move by exactly 0 when frozen and the deepest map still moves).
+
+**Weights and parity.** `Vit::from_weights` reads timm's names from a `WeightMap`
+(`tools/export_timm.py` handles any `vit_*` model: `<name>.safetensors` plus a golden pair of
+`input` and `tokens`). Dropping any one tensor a timm ViT holds makes the loader fail and name
+it, for all four layouts. Unlike `BURN-3`'s ConvNeXt parity, **this parity does not skip**:
+`tests/assets/vit/` holds four golden pairs written by timm itself (`--random-init --tiny`:
+timm's real DINOv2/DINOv3 classes at width 16 and depth 2, about 0.5 MB in all), and
+`matches_timm_golden_tokens_for_every_committed_tiny_variant` holds the port to them at a
+relative tolerance of 1e-4. Measured: **9.1e-7, 7.3e-7, 9.1e-7 and 6.9e-7** of the largest
+golden magnitude, for the four rows of the table in order. Between them the four pairs exercise
+rotary position on a non-square 2x3 grid, the separate query/value bias, a class-embedded table
+shrunk 7x7 to 2x3 and a patch-only table enlarged 2x2 to 3x4. At full ViT-S size the same
+comparison reads pairs from `target/golden` and skips when they are absent, as they are in a
+fresh checkout (86-88 MB each, not committed); generated here with `--random-init --size 224`
+they measured **9.4e-7, 1.5e-6, 1.4e-6 and 1.1e-6**.
+
+What that parity is and is not: it is this port against timm 1.0.32 on **randomly initialised**
+weights. No released DINOv2 or DINOv3 checkpoint has been loaded — there is no network here, and
+DINOv3's licence is an open audit item — so "the pretrained weights load and reproduce their
+features" is inferred from the names and shapes being timm's, not observed.
+
+One thing the goldens taught: the first set **matched at the wrong rotary temperature**. timm
+initialises its matrices at a standard deviation of 0.02, which leaves every attention logit
+near zero and the attention uniform, so queries, keys and rotary position changed nothing and a
+port wrong in any of them would have passed. The exporter now draws the matrices at fan-in scale
+under `--random-init`, and `the_committed_goldens_tell_a_wrong_port_apart` breaks the port four
+ways — the temperature, the missing bias, the table's class entry, one patch entry — and
+requires each golden to notice. (Its own first draft perturbed every channel of a token by the
+same amount, which each LayerNorm removes; it perturbs half of them now.)
+
+**Learning.** `a_detector_on_a_vit_backbone_overfits_four_rectangles` is
+`detector_overfits_four_rectangles` with a 2-block rotary ViT under the head: mean IoU
+**0.051 to 0.934** and loss 1.300 to 0.165 over 400 steps on `flex`, against a control run of
+the same loop from the same seed at learning rate 0 whose IoU stays at exactly 0.0509. As with
+every learned assertion here it is a decrease on four synthetic rectangles, not a quality bar.
+
+**On the GPU** (`tests/vit_wgpu.rs`, `cargo test -p mocap-burn --features wgpu --test vit_wgpu
+-- --nocapture`; it reports and skips without the feature or without an adapter, by
+`mocap_nn::smoke`'s convention). Run on 2026-12-28 on the development machine's AMD Radeon RX
+9070 (Vulkan, radv Mesa 26.3.2), with synthetic weights at the candidates' real size:
+- **Agreement.** The same weights and the same 2x3x224x224 input give tokens on `flex` and on
+  `wgpu` that differ by at most **7.7e-7** (DINOv3 ViT-S/16, 201 tokens) and **8.9e-7** (DINOv2
+  ViT-S/14 with registers, 261 tokens) against largest magnitudes of 0.87 and 0.91 — relative
+  8.9e-7 and 9.9e-7. The test asserts under 1e-3. This is the encoder only; the pyramid
+  adapter's three convolutions are not compared across backends here.
+- **Forward latency**, batch 1, encoder only, each pass timed until the patch tokens are read
+  back to the host, median / fastest in ms (3 runs on `flex`, 30 after 5 warm-up on `wgpu`):
+
+  | Model | Input | Tokens | `flex` | `wgpu` |
+  | --- | --- | --- | --- | --- |
+  | DINOv3 ViT-S/16 | 224 | 201 | 213.8 / 209.6 | 24.98 / 13.79 |
+  | DINOv2 ViT-S/14 reg4 | 224 | 261 | 286.3 / 265.2 | 24.52 / 15.93 |
+  | DINOv3 ViT-S/16 | 448 | 789 | 1234.7 / 1170.0 | 39.18 / 22.08 |
+  | DINOv2 ViT-S/14 reg4 | 448 | 1029 | 1799.5 / 1684.3 | 36.69 / 31.42 |
+
+  These are one run's figures and are **not a Live verdict**. The machine is not a named
+  reference machine ([DEC-11](../../docs/adr/dec-11-reference-machine.md)); other jobs were
+  building and using the same GPU at the time, which is why median and fastest are far apart
+  and why an earlier run of the same test read 40.1 / 15.4 for the first row; the binary is the
+  test profile (this crate unoptimised, dependencies at opt-level 2); and the weights are
+  synthetic. What they do show is that attention over about a thousand tokens runs on `wgpu`
+  at all, and in tens of milliseconds rather than seconds. Nothing is asserted about them.
+  Not measured: VRAM, batch throughput, f16, the detector end to end on a ViT, any training
+  step on `wgpu`.
+
 ## Heads and layers to port
 See the port table in [roadmap](../../docs/roadmap.md).
 
@@ -51,7 +172,8 @@ See the port table in [roadmap](../../docs/roadmap.md).
 `mocap_nn::blocks`, re-exported from `layers`); `PyramidTransformer` and `LlLmAttention` (in
 `layers`, because they name `mocap_vision::posenc`); `PyramidTransformerHead`, the YOLOv8-style
 `Detection` and the three M2 heads below — `SegmentationHead`, `SimccHead`, `SmplxHead` (all in
-`head`); `YoloBackbone` and `ConvNextV2` (in `backbone`, `convnext`); positional encodings as
+`head`); `YoloBackbone`, `ConvNextV2` and the plain `Vit` with its pyramid adapter (in `backbone`,
+`convnext`, `vit` — [ViT backbones](#vit-backbones-burn-4)); positional encodings as
 constant tables in `mocap_vision::posenc`. Shape contracts and a gradient-flow assertion for the
 blocks and the two box heads are in `tests/layers.rs`; the three M2 heads are in `tests/heads.rs`.
 
@@ -506,6 +628,14 @@ because most of them need a device and a trained-for-a-few-steps model:
   five seconds.
 - `checkpoint.rs` — the BatchNorm round trip and its failure mode.
 - `convnext.rs` — the weight loader and the parity harness (parity itself skips).
+- `vit.rs` — the ViT backbone: the candidate configurations and their token shapes at full
+  size, the two positional tables, the timm loader for all four layouts, parity against timm
+  from committed goldens (which does not skip) and that a wrong port fails it, the pyramid, the
+  detector on a ViT, its overfit with the learning-rate-0 control, and what freezing detaches.
+  Around half a minute, most of it the two full-size forward passes and the overfit.
+  `vit_common/mod.rs` holds the synthetic timm-named weights it shares with the next file.
+- `vit_wgpu.rs` — `flex` against `wgpu` for the ViT candidates, and forward latency, reported.
+  Skips with its reason without the `wgpu` feature or an adapter.
 - `heads.rs` — the three M2 heads: that each one's shapes are the ones its `mocap-vision`
   config declares, that `SimccHead`'s slots are the declared topologies in count and order and
   that `SmplxHead`'s pose rows are the canonical deform bones, that each refuses a config the

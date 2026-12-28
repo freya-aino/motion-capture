@@ -13,6 +13,7 @@ pub mod iou;
 pub mod layers;
 pub mod model;
 pub mod trainer;
+pub mod vit;
 
 /// The framework seam, re-exported: these moved to `mocap-nn` so the mapper side can
 /// share them without depending on an extraction crate.
